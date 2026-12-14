@@ -1,0 +1,144 @@
+//! Rendezvous / message exchange: `Signal` trait with in-memory and MQTT implementations.
+
+mod mqtt;
+
+pub use mqtt::{default_brokers, BrokerAddr, MqttSignal};
+
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SignalError {
+    #[error("connect failed: {0}")]
+    Connect(String),
+    #[error("signal closed")]
+    Closed,
+    #[error("{0}")]
+    Other(String),
+}
+
+#[async_trait]
+pub trait Signal: Send + Sync {
+    async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<(), SignalError>;
+    async fn subscribe(&self, topic: &str) -> Result<mpsc::Receiver<Vec<u8>>, SignalError>;
+}
+
+/// In-process Signal for tests. Messages published with no subscriber are discarded.
+pub struct MemorySignal {
+    subs: Mutex<HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>>,
+}
+
+impl MemorySignal {
+    pub fn new() -> Arc<MemorySignal> {
+        Arc::new(MemorySignal {
+            subs: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl Signal for MemorySignal {
+    async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<(), SignalError> {
+        let mut subs = self.subs.lock().unwrap();
+        if let Some(list) = subs.get_mut(topic) {
+            // Drop closed receivers; a full receiver just misses the message.
+            list.retain(|tx| match tx.try_send(payload.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            });
+            if list.is_empty() {
+                subs.remove(topic);
+            }
+        }
+        Ok(())
+    }
+
+    async fn subscribe(&self, topic: &str) -> Result<mpsc::Receiver<Vec<u8>>, SignalError> {
+        let (tx, rx) = mpsc::channel(64);
+        self.subs
+            .lock()
+            .unwrap()
+            .entry(topic.to_string())
+            .or_default()
+            .push(tx);
+        Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn memory_pubsub_delivers() {
+        let s = MemorySignal::new();
+        let mut rx = s.subscribe("t").await.unwrap();
+        s.publish("t", b"hello".to_vec()).await.unwrap();
+        let got = timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(got, b"hello");
+    }
+
+    #[tokio::test]
+    async fn memory_ignores_before_subscribe() {
+        let s = MemorySignal::new();
+        s.publish("t", b"early".to_vec()).await.unwrap();
+        let mut rx = s.subscribe("t").await.unwrap();
+        assert!(timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+        s.publish("t", b"late".to_vec()).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), b"late");
+    }
+
+    #[tokio::test]
+    async fn memory_topics_isolated() {
+        let s = MemorySignal::new();
+        let mut a = s.subscribe("a").await.unwrap();
+        let mut b = s.subscribe("b").await.unwrap();
+        s.publish("a", b"x".to_vec()).await.unwrap();
+        assert_eq!(a.recv().await.unwrap(), b"x");
+        assert!(timeout(Duration::from_millis(100), b.recv()).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mqtt_live_roundtrip() {
+        let brokers = default_brokers();
+        let a = MqttSignal::connect(&brokers).await.unwrap();
+        let b = MqttSignal::connect(&brokers).await.unwrap();
+        let topic = format!("remote-test/{:016x}", rand::random::<u64>());
+        let r = timeout(Duration::from_secs(10), async {
+            let mut rx = b.subscribe(&topic).await.unwrap();
+            a.publish(&topic, b"ping".to_vec()).await.unwrap();
+            rx.recv().await
+        })
+        .await
+        .expect("timeout")
+        .expect("closed");
+        assert_eq!(r, b"ping");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mqtt_live_wss_roundtrip() {
+        let brokers: Vec<_> = default_brokers()
+            .into_iter()
+            .filter(|b| matches!(b, BrokerAddr::Wss { .. }))
+            .collect();
+        let a = MqttSignal::connect(&brokers).await.unwrap();
+        let b = MqttSignal::connect(&brokers).await.unwrap();
+        let topic = format!("remote-test/{:016x}", rand::random::<u64>());
+        let r = timeout(Duration::from_secs(10), async {
+            let mut rx = b.subscribe(&topic).await.unwrap();
+            a.publish(&topic, b"ping".to_vec()).await.unwrap();
+            rx.recv().await
+        })
+        .await
+        .expect("timeout")
+        .expect("closed");
+        assert_eq!(r, b"ping");
+    }
+}

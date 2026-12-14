@@ -1,0 +1,12 @@
+[package]
+name = "signal"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+async-trait = "0.1"
+rumqttc = { version = "0.25.1", default-features = false, features = ["websocket", "use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rand.workspace = true
+thiserror.workspace = true
