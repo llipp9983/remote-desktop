@@ -150,6 +150,11 @@ impl KeyState {
             }
             return d;
         }
+        if vk == VK_G && self.hotkey_g_down {
+            // Auto-repeat of the hotkey's G: keep swallowing, don't re-fire.
+            d.pass_local = false;
+            return d;
+        }
         if vk == VK_G && self.mods.ctrl && self.mods.alt && self.mods.shift {
             self.hotkey_g_down = true;
             d.hotkey = true;
@@ -204,7 +209,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         }
                     }
                     if d.hotkey {
-                        (st.on_hotkey)();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (st.on_hotkey)()));
                     }
                     // Receiver gone: don't swallow keys nobody will receive.
                     !d.pass_local && ok
@@ -226,7 +231,8 @@ pub struct KeyboardHook {
 
 impl KeyboardHook {
     /// `on_hotkey` runs on the hook thread when Ctrl+Alt+Shift+G is pressed
-    /// (mode != 0); it must be cheap and non-blocking (e.g. set a flag / send
+    /// (mode != 0, once per press, not on auto-repeat); it must not panic (a
+    /// panic is caught and ignored) and must be cheap and non-blocking (e.g. set a flag / send
     /// on a channel). When the mode drops to 0, keys still held on the remote
     /// are released on the next keyboard event.
     pub fn install(
@@ -375,6 +381,19 @@ mod tests {
         // Later modifier releases were already sent to the remote; local only.
         let d = k.on_key(1, VK_LCONTROL, 0x1D, false, false);
         assert!(d.pass_local && d.forward.is_empty());
+    }
+
+    #[test]
+    fn hotkey_does_not_refire_on_auto_repeat() {
+        let mut k = KeyState::default();
+        for (vk, sc) in [(VK_LCONTROL, 0x1D), (VK_LMENU, SC_ALT), (VK_LSHIFT, 0x2A)] {
+            k.on_key(1, vk, sc, false, true);
+        }
+        assert!(k.on_key(1, VK_G, 0x22, false, true).hotkey);
+        let d = k.on_key(1, VK_G, 0x22, false, true);
+        assert!(!d.hotkey && !d.pass_local && d.forward.is_empty());
+        k.on_key(1, VK_G, 0x22, false, false);
+        assert!(k.on_key(1, VK_G, 0x22, false, true).hotkey);
     }
 
     #[test]
