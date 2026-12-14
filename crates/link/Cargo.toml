@@ -1,0 +1,28 @@
+[package]
+name = "link"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# Exposes `link::testutil` (a connected host/viewer `Link` pair over MemorySignal +
+# loopback) for other crates' tests: `link = { path = "../link", features = ["testutil"] }`.
+testutil = ["dep:tempfile"]
+
+[dependencies]
+proto = { path = "../proto" }
+pairing = { path = "../pairing" }
+signal = { path = "../signal" }
+uuid.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+async-trait = "0.1"
+# ring only: aws-lc-rs cannot build under the non-ASCII project path (NASM).
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
+link = { path = ".", features = ["testutil"] }
+tokio = { version = "1", features = ["test-util"] }
+tempfile.workspace = true

@@ -1,4 +1,5 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::net::SocketAddr;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -38,6 +39,37 @@ pub enum Control {
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     Bye { reason: ByeReason },
+}
+
+/// Messages exchanged over the rendezvous `Signal` (MQTT topics).
+/// Only `SpakeHello`/`SpakeReply` carry key-exchange data in the clear; `Rejected`,
+/// `RateLimited` and `WrongCode` carry nothing but the session id. Everything else
+/// travels inside `Sealed.body` (an AEAD-sealed, postcard-encoded `SealedBody`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignalMsg {
+    SpakeHello { session: u64, reply_topic: String, msg: Vec<u8> },
+    SpakeReply { session: u64, msg: Vec<u8> },
+    Sealed { session: u64, from: Option<Uuid>, reply_topic: Option<String>, body: Vec<u8> },
+    Rejected { session: u64 },
+    RateLimited { session: u64 },
+    WrongCode { session: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectReason {
+    NotTrusted,
+    Denied,
+}
+
+/// Plaintext of `SignalMsg::Sealed.body`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SealedBody {
+    Offer { device_id: Uuid, name: String, fingerprint: [u8; 32], candidates: Vec<SocketAddr> },
+    Answer { device_id: Uuid, name: String, fingerprint: [u8; 32], candidates: Vec<SocketAddr> },
+    PendingApproval,
+    Reject { reason: RejectReason },
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
 }
 
 #[derive(Debug, Error)]
@@ -85,6 +117,38 @@ mod tests {
         for r in [ByeReason::User, ByeReason::NotTrusted, ByeReason::Error] {
             rt(Control::Bye { reason: r });
         }
+    }
+
+    #[test]
+    fn signal_msgs_roundtrip() {
+        rt(SignalMsg::SpakeHello { session: 1, reply_topic: "rmt/v1/r/ab".into(), msg: vec![1, 2] });
+        rt(SignalMsg::SpakeReply { session: 2, msg: vec![3] });
+        rt(SignalMsg::Sealed {
+            session: 3,
+            from: Some(Uuid::new_v4()),
+            reply_topic: None,
+            body: vec![9; 40],
+        });
+        rt(SignalMsg::Rejected { session: 4 });
+        rt(SignalMsg::RateLimited { session: 5 });
+        rt(SignalMsg::WrongCode { session: u64::MAX });
+    }
+
+    #[test]
+    fn sealed_bodies_roundtrip() {
+        let cands = vec!["192.168.0.5:5000".parse().unwrap(), "[::1]:7".parse().unwrap()];
+        rt(SealedBody::Offer {
+            device_id: Uuid::new_v4(),
+            name: "뷰어".into(),
+            fingerprint: [7; 32],
+            candidates: cands.clone(),
+        });
+        rt(SealedBody::Answer { device_id: Uuid::nil(), name: "호스트".into(), fingerprint: [1; 32], candidates: cands });
+        rt(SealedBody::PendingApproval);
+        rt(SealedBody::Reject { reason: RejectReason::NotTrusted });
+        rt(SealedBody::Reject { reason: RejectReason::Denied });
+        rt(SealedBody::Ping { nonce: 42 });
+        rt(SealedBody::Pong { nonce: 42 });
     }
 
     #[test]

@@ -1,0 +1,757 @@
+//! Connection establishment: signaling (SPAKE2 / sealed offers), STUN, hole
+//! punching and fingerprint-pinned QUIC.
+pub mod punch;
+pub mod quic;
+pub mod stun;
+
+pub use punch::{local_candidates, punch};
+pub use stun::stun_public_addr;
+
+use async_trait::async_trait;
+use pairing::{
+    key_from_pair_secret, open, seal, Identity, Peer, RateLimiter, SessionKeys, Spake, Store,
+    TrustedDevice,
+};
+use proto::{decode, device_topic, encode, DeviceCode, RejectReason, SealedBody, SignalMsg};
+use signal::Signal;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+/// Public STUN servers resolved by `LinkConfig::default()`.
+pub const DEFAULT_STUN_SERVERS: &[&str] = &["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+/// How long the host waits for the user's answer; no answer = deny.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Viewer's wait limit once the host reported `PendingApproval`.
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(70);
+/// Direct (QUIC over punched UDP) connection limit; beyond it => `NoRoute`.
+pub const QUIC_TIMEOUT: Duration = Duration::from_secs(5);
+const STUN_TIMEOUT: Duration = Duration::from_millis(1500);
+const REPLY_PREFIX: &str = "rmt/v1/r/";
+const PENDING_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING: usize = 64;
+const RATE_MAX_FAILURES: u32 = 5;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub conn: quinn::Connection,
+    pub peer_id: Uuid,
+    pub peer_name: String,
+}
+
+#[async_trait]
+pub trait Approver: Send + Sync {
+    async fn approve(&self, peer_name: &str, peer_id: Uuid) -> bool;
+}
+
+/// `connect_timeout` bounds the signaling phase of every connect, measured from the
+/// call (so an offline peer is reported within it); STUN uses part of it. Tests pass
+/// an empty `stun_servers` so only local candidates (incl. 127.0.0.1) are offered.
+#[derive(Debug, Clone)]
+pub struct LinkConfig {
+    pub stun_servers: Vec<SocketAddr>,
+    pub connect_timeout: Duration,
+}
+
+impl Default for LinkConfig {
+    /// Resolves [`DEFAULT_STUN_SERVERS`] now (blocking DNS, IPv4 only; unresolvable
+    /// names are skipped) and uses a 10 s connect timeout.
+    fn default() -> Self {
+        let stun_servers = DEFAULT_STUN_SERVERS
+            .iter()
+            .filter_map(|h| h.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4))
+            .collect();
+        LinkConfig {
+            stun_servers,
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectError {
+    #[error("코드가 맞지 않습니다")]
+    WrongCode,
+    #[error("컴퓨터가 꺼져 있거나 연결할 수 없습니다")]
+    Offline,
+    #[error("이 컴퓨터에서 등록이 해제되었습니다. 코드로 다시 연결하세요")]
+    NotTrusted,
+    #[error("잠시 후 다시 시도하세요")]
+    RateLimited,
+    #[error("상대 컴퓨터에서 접속을 허용하지 않았습니다")]
+    Denied,
+    #[error("이 네트워크에선 직접 연결이 막혀 있습니다. 중계 서버를 설정하세요")]
+    NoRoute,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<RejectReason> for ConnectError {
+    fn from(r: RejectReason) -> Self {
+        match r {
+            RejectReason::NotTrusted => ConnectError::NotTrusted,
+            RejectReason::Denied => ConnectError::Denied,
+        }
+    }
+}
+
+fn other<E: std::fmt::Display>(e: E) -> ConnectError {
+    ConnectError::Other(e.to_string())
+}
+
+// ---------------------------------------------------------------- shared helpers
+
+fn new_reply_topic() -> String {
+    format!("{REPLY_PREFIX}{:016x}", rand::random::<u64>())
+}
+
+async fn send(signal: &dyn Signal, topic: &str, msg: &SignalMsg) -> Result<(), ConnectError> {
+    signal.publish(topic, encode(msg)).await.map_err(other)
+}
+
+fn sealed(
+    key: &[u8; 32],
+    session: u64,
+    from: Option<Uuid>,
+    reply_topic: Option<String>,
+    body: &SealedBody,
+) -> SignalMsg {
+    SignalMsg::Sealed {
+        session,
+        from,
+        reply_topic,
+        body: seal(key, &encode(body)),
+    }
+}
+
+fn open_body(key: &[u8; 32], body: &[u8]) -> Option<SealedBody> {
+    decode(&open(key, body).ok()?).ok()
+}
+
+/// Next decodable signal message, or `None` once `deadline` passes (or the
+/// subscription ends).
+async fn recv_until(rx: &mut mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<SignalMsg> {
+    loop {
+        let bytes = tokio::time::timeout_at(deadline, rx.recv()).await.ok()??;
+        if let Ok(m) = decode::<SignalMsg>(&bytes) {
+            return Some(m);
+        }
+    }
+}
+
+/// A fresh UDP socket for one session plus the candidates the peer should try:
+/// the STUN-mapped public address (if any) and the local candidates.
+async fn session_socket(
+    stun: &[SocketAddr],
+    stun_timeout: Duration,
+) -> Result<(UdpSocket, Vec<SocketAddr>), ConnectError> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .map_err(other)?;
+    let port = sock.local_addr().map_err(other)?.port();
+    let mut cands = Vec::new();
+    if let Some(public) = stun_public_addr(&sock, stun, stun_timeout).await {
+        cands.push(public);
+    }
+    for c in local_candidates(port) {
+        if !cands.contains(&c) {
+            cands.push(c);
+        }
+    }
+    Ok((sock, cands))
+}
+
+fn stun_budget(deadline: Instant) -> Duration {
+    STUN_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()) / 2)
+}
+
+/// Viewer half of the direct connection: punch, then dial every host candidate.
+async fn viewer_quic(
+    sock: UdpSocket,
+    me: &Identity,
+    host_fp: [u8; 32],
+    targets: &[SocketAddr],
+) -> Result<quinn::Connection, ConnectError> {
+    punch(&sock, targets).await;
+    let ep = quic::client_endpoint(sock, quic::client_config(me, host_fp).map_err(other)?)
+        .map_err(other)?;
+    quic::connect_any(&ep, targets, QUIC_TIMEOUT)
+        .await
+        .ok_or(ConnectError::NoRoute)
+}
+
+// ---------------------------------------------------------------- host
+
+/// Running host listener. Dropping it stops listening (sessions already being
+/// set up finish on their own; established connections are unaffected).
+pub struct HostHandle {
+    incoming: mpsc::Receiver<Link>,
+    code_changed: mpsc::UnboundedSender<()>,
+    task: JoinHandle<()>,
+}
+
+impl HostHandle {
+    /// Connections that completed (code registration or saved device).
+    pub fn incoming(&mut self) -> &mut mpsc::Receiver<Link> {
+        &mut self.incoming
+    }
+
+    /// Call after `identity_mut().regenerate_code()`: the listener drops the old code
+    /// topic and subscribes to the new one (asynchronously, shortly after this returns).
+    pub fn code_changed(&self) {
+        let _ = self.code_changed.send(());
+    }
+}
+
+impl Drop for HostHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Host {
+    store: Arc<Mutex<Store>>,
+    signal: Arc<dyn Signal>,
+    approver: Arc<dyn Approver>,
+    cfg: LinkConfig,
+    incoming: mpsc::Sender<Link>,
+    limiter: Mutex<RateLimiter>,
+}
+
+/// A code session between `SpakeReply` and the viewer's sealed `Offer`.
+struct Pending {
+    keys: SessionKeys,
+    reply_topic: String,
+    born: Instant,
+}
+
+/// Starts listening on both the code topic and the device topic. Async so both
+/// subscriptions are active when it returns. The store lock (std `Mutex`) is only
+/// ever held briefly and never across an `.await`.
+pub async fn host_listen(
+    store: Arc<Mutex<Store>>,
+    signal: Arc<dyn Signal>,
+    approver: Arc<dyn Approver>,
+    cfg: LinkConfig,
+) -> HostHandle {
+    let (code_topic, dev_topic) = {
+        let s = store.lock().unwrap();
+        (
+            s.identity().code.topic(),
+            device_topic(&s.identity().device_id),
+        )
+    };
+    let code_rx = signal.subscribe(&code_topic).await.ok();
+    let dev_rx = signal.subscribe(&dev_topic).await.ok();
+    let (tx, incoming) = mpsc::channel(8);
+    let (code_changed, cmd_rx) = mpsc::unbounded_channel();
+    let host = Arc::new(Host {
+        store,
+        signal,
+        approver,
+        cfg,
+        incoming: tx,
+        limiter: Mutex::new(RateLimiter::new(RATE_MAX_FAILURES, RATE_WINDOW)),
+    });
+    let task = tokio::spawn(host.run(code_rx, dev_rx, cmd_rx));
+    HostHandle {
+        incoming,
+        code_changed,
+        task,
+    }
+}
+
+/// Next message of an optional subscription; pends forever if absent or closed.
+async fn recv_opt(rx: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
+    if let Some(r) = rx.as_mut() {
+        if let Some(m) = r.recv().await {
+            return m;
+        }
+    }
+    *rx = None;
+    std::future::pending().await
+}
+
+impl Host {
+    async fn run(
+        self: Arc<Self>,
+        mut code_rx: Option<mpsc::Receiver<Vec<u8>>>,
+        mut dev_rx: Option<mpsc::Receiver<Vec<u8>>>,
+        mut cmd_rx: mpsc::UnboundedReceiver<()>,
+    ) {
+        let mut pending: HashMap<u64, Pending> = HashMap::new();
+        loop {
+            tokio::select! {
+                m = recv_opt(&mut code_rx) => self.on_code_msg(&m, &mut pending).await,
+                m = recv_opt(&mut dev_rx) => self.on_device_msg(&m).await,
+                cmd = cmd_rx.recv() => {
+                    if cmd.is_none() {
+                        return;
+                    }
+                    let topic = self.store.lock().unwrap().identity().code.topic();
+                    drop(code_rx.take()); // unsubscribe the old code first
+                    pending.clear();
+                    code_rx = self.signal.subscribe(&topic).await.ok();
+                }
+            }
+        }
+    }
+
+    fn identity(&self) -> Identity {
+        self.store.lock().unwrap().identity().clone()
+    }
+
+    fn record_failure(&self) {
+        self.limiter
+            .lock()
+            .unwrap()
+            .record_failure(std::time::Instant::now());
+    }
+
+    async fn reply(&self, topic: &str, msg: &SignalMsg) {
+        let _ = send(&*self.signal, topic, msg).await;
+    }
+
+    async fn on_code_msg(self: &Arc<Self>, bytes: &[u8], pending: &mut HashMap<u64, Pending>) {
+        match decode::<SignalMsg>(bytes) {
+            Ok(SignalMsg::SpakeHello {
+                session,
+                reply_topic,
+                msg,
+            }) => {
+                if !reply_topic.starts_with(REPLY_PREFIX) {
+                    return; // never publish to arbitrary topics on a stranger's behalf
+                }
+                if self
+                    .limiter
+                    .lock()
+                    .unwrap()
+                    .check(std::time::Instant::now())
+                    .is_err()
+                {
+                    self.reply(&reply_topic, &SignalMsg::RateLimited { session })
+                        .await;
+                    return;
+                }
+                let code = self.identity().code;
+                let (spake, mine) = Spake::start(&code);
+                match spake.finish(&msg) {
+                    Ok(keys) => {
+                        pending.retain(|_, p| p.born.elapsed() < PENDING_TTL);
+                        if pending.len() >= MAX_PENDING {
+                            if let Some(oldest) =
+                                pending.iter().min_by_key(|(_, p)| p.born).map(|(k, _)| *k)
+                            {
+                                pending.remove(&oldest);
+                            }
+                        }
+                        pending.insert(
+                            session,
+                            Pending {
+                                keys,
+                                reply_topic: reply_topic.clone(),
+                                born: Instant::now(),
+                            },
+                        );
+                        self.reply(&reply_topic, &SignalMsg::SpakeReply { session, msg: mine })
+                            .await;
+                    }
+                    Err(_) => {
+                        self.record_failure();
+                        self.reply(&reply_topic, &SignalMsg::WrongCode { session })
+                            .await;
+                    }
+                }
+            }
+            Ok(SignalMsg::Sealed { session, body, .. }) => {
+                let Some(p) = pending.remove(&session) else {
+                    return;
+                };
+                match open_body(&p.keys.seal_key, &body) {
+                    Some(SealedBody::Offer {
+                        device_id,
+                        name,
+                        fingerprint,
+                        candidates,
+                    }) => {
+                        let viewer = TrustedDevice {
+                            device_id,
+                            name,
+                            fingerprint,
+                            pair_secret: p.keys.pair_secret,
+                        };
+                        tokio::spawn(
+                            self.clone()
+                                .approve_and_connect(session, p, viewer, candidates),
+                        );
+                    }
+                    _ => {
+                        self.record_failure();
+                        self.reply(&p.reply_topic, &SignalMsg::WrongCode { session })
+                            .await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// First registration: the user approves once (60 s, silence = deny).
+    async fn approve_and_connect(
+        self: Arc<Self>,
+        session: u64,
+        p: Pending,
+        viewer: TrustedDevice,
+        cands: Vec<SocketAddr>,
+    ) {
+        let key = p.keys.seal_key;
+        let rt = p.reply_topic;
+        self.reply(
+            &rt,
+            &sealed(&key, session, None, None, &SealedBody::PendingApproval),
+        )
+        .await;
+        let approved = tokio::time::timeout(
+            APPROVAL_TIMEOUT,
+            self.approver.approve(&viewer.name, viewer.device_id),
+        )
+        .await
+        .unwrap_or(false);
+        if !approved {
+            let reject = SealedBody::Reject {
+                reason: RejectReason::Denied,
+            };
+            self.reply(&rt, &sealed(&key, session, None, None, &reject))
+                .await;
+            return;
+        }
+        self.answer_and_accept(session, key, rt, viewer, cands, true)
+            .await;
+    }
+
+    async fn on_device_msg(self: &Arc<Self>, bytes: &[u8]) {
+        let Ok(SignalMsg::Sealed {
+            session,
+            from: Some(from),
+            reply_topic: Some(rt),
+            body,
+        }) = decode::<SignalMsg>(bytes)
+        else {
+            return;
+        };
+        if !rt.starts_with(REPLY_PREFIX) {
+            return;
+        }
+        let trusted = self.store.lock().unwrap().find_trusted(&from).cloned();
+        let Some(t) = trusted else {
+            // Removed (or never registered): plaintext, carries no information.
+            self.reply(&rt, &SignalMsg::Rejected { session }).await;
+            return;
+        };
+        let key = key_from_pair_secret(&t.pair_secret, session);
+        match open_body(&key, &body) {
+            Some(SealedBody::Offer {
+                device_id,
+                fingerprint,
+                candidates,
+                ..
+            }) if device_id == from && fingerprint == t.fingerprint => {
+                // Saved device: never asks the approver.
+                tokio::spawn(
+                    self.clone()
+                        .answer_and_accept(session, key, rt, t, candidates, false),
+                );
+            }
+            Some(SealedBody::Ping { nonce }) => {
+                self.reply(
+                    &rt,
+                    &sealed(&key, session, None, None, &SealedBody::Pong { nonce }),
+                )
+                .await;
+            }
+            _ => self.reply(&rt, &SignalMsg::Rejected { session }).await,
+        }
+    }
+
+    /// Opens the session socket, answers with our candidates, punches and accepts the
+    /// viewer's pinned QUIC connection. A new registration is stored only once the
+    /// connection is up.
+    async fn answer_and_accept(
+        self: Arc<Self>,
+        session: u64,
+        key: [u8; 32],
+        reply_topic: String,
+        viewer: TrustedDevice,
+        viewer_cands: Vec<SocketAddr>,
+        register: bool,
+    ) {
+        let me = self.identity();
+        let Ok((sock, cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT).await else {
+            return;
+        };
+        let answer = SealedBody::Answer {
+            device_id: me.device_id,
+            name: me.name.clone(),
+            fingerprint: me.fingerprint(),
+            candidates: cands,
+        };
+        self.reply(&reply_topic, &sealed(&key, session, None, None, &answer))
+            .await;
+        punch(&sock, &viewer_cands).await;
+        let Ok(cfg) = quic::server_config(&me, viewer.fingerprint) else {
+            return;
+        };
+        let Ok(ep) = quic::server_endpoint(sock, cfg) else {
+            return;
+        };
+        // The viewer starts dialing after its own punch; give it its full window.
+        let Some(conn) = quic::accept_chosen(&ep, QUIC_TIMEOUT + Duration::from_secs(2)).await
+        else {
+            return;
+        };
+        if register
+            && self
+                .store
+                .lock()
+                .unwrap()
+                .add_trusted(viewer.clone())
+                .is_err()
+        {
+            conn.close(0u32.into(), b"store failed");
+            return;
+        }
+        let _ = self
+            .incoming
+            .send(Link {
+                conn,
+                peer_id: viewer.device_id,
+                peer_name: viewer.name,
+            })
+            .await;
+    }
+}
+
+// ---------------------------------------------------------------- viewer
+
+/// First connection with the host's code: SPAKE2 over the code topic, sealed offer,
+/// the host's one-time approval, then the direct connection. Stores the `Peer` on
+/// success. `on_waiting_approval` fires when the host starts asking its user.
+pub async fn viewer_connect_code(
+    store: &Mutex<Store>,
+    signal: Arc<dyn Signal>,
+    code: &DeviceCode,
+    on_waiting_approval: Box<dyn Fn() + Send + Sync>,
+    cfg: LinkConfig,
+) -> Result<Link, ConnectError> {
+    let mut deadline = Instant::now() + cfg.connect_timeout;
+    let me = store.lock().unwrap().identity().clone();
+    let (sock, cands) = session_socket(&cfg.stun_servers, stun_budget(deadline)).await?;
+    let reply_topic = new_reply_topic();
+    let mut rx = signal.subscribe(&reply_topic).await.map_err(other)?;
+    let session: u64 = rand::random();
+    let (spake, hello) = Spake::start(code);
+    let topic = code.topic();
+    send(
+        &*signal,
+        &topic,
+        &SignalMsg::SpakeHello {
+            session,
+            reply_topic,
+            msg: hello,
+        },
+    )
+    .await?;
+
+    let keys = loop {
+        match recv_until(&mut rx, deadline)
+            .await
+            .ok_or(ConnectError::Offline)?
+        {
+            SignalMsg::SpakeReply { session: s, msg } if s == session => {
+                break spake.finish(&msg).map_err(|_| ConnectError::WrongCode)?;
+            }
+            SignalMsg::RateLimited { session: s } if s == session => {
+                return Err(ConnectError::RateLimited)
+            }
+            SignalMsg::WrongCode { session: s } if s == session => {
+                return Err(ConnectError::WrongCode)
+            }
+            _ => {}
+        }
+    };
+
+    let offer = SealedBody::Offer {
+        device_id: me.device_id,
+        name: me.name.clone(),
+        fingerprint: me.fingerprint(),
+        candidates: cands,
+    };
+    send(
+        &*signal,
+        &topic,
+        &sealed(&keys.seal_key, session, None, None, &offer),
+    )
+    .await?;
+
+    let (host_id, host_name, host_fp, host_cands) = loop {
+        match recv_until(&mut rx, deadline)
+            .await
+            .ok_or(ConnectError::Offline)?
+        {
+            SignalMsg::WrongCode { session: s } if s == session => {
+                return Err(ConnectError::WrongCode)
+            }
+            SignalMsg::RateLimited { session: s } if s == session => {
+                return Err(ConnectError::RateLimited)
+            }
+            SignalMsg::Sealed {
+                session: s, body, ..
+            } if s == session => match open_body(&keys.seal_key, &body) {
+                Some(SealedBody::PendingApproval) => {
+                    on_waiting_approval();
+                    deadline = Instant::now() + APPROVAL_WAIT;
+                }
+                Some(SealedBody::Reject { reason }) => return Err(reason.into()),
+                Some(SealedBody::Answer {
+                    device_id,
+                    name,
+                    fingerprint,
+                    candidates,
+                }) => {
+                    break (device_id, name, fingerprint, candidates);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    };
+
+    let conn = viewer_quic(sock, &me, host_fp, &host_cands).await?;
+    let peer = Peer {
+        device_id: host_id,
+        name: host_name.clone(),
+        fingerprint: host_fp,
+        pair_secret: keys.pair_secret,
+    };
+    store.lock().unwrap().upsert_peer(peer).map_err(other)?;
+    Ok(Link {
+        conn,
+        peer_id: host_id,
+        peer_name: host_name,
+    })
+}
+
+/// Reconnect to a registered host via its device topic; no code, no approval.
+/// `cfg.connect_timeout` bounds the signaling phase.
+pub async fn viewer_connect_saved(
+    store: &Mutex<Store>,
+    signal: Arc<dyn Signal>,
+    peer: &Peer,
+    cfg: LinkConfig,
+) -> Result<Link, ConnectError> {
+    let deadline = Instant::now() + cfg.connect_timeout;
+    let me = store.lock().unwrap().identity().clone();
+    let (sock, cands) = session_socket(&cfg.stun_servers, stun_budget(deadline)).await?;
+    let reply_topic = new_reply_topic();
+    let mut rx = signal.subscribe(&reply_topic).await.map_err(other)?;
+    let session: u64 = rand::random();
+    let key = key_from_pair_secret(&peer.pair_secret, session);
+    let offer = SealedBody::Offer {
+        device_id: me.device_id,
+        name: me.name.clone(),
+        fingerprint: me.fingerprint(),
+        candidates: cands,
+    };
+    let msg = sealed(&key, session, Some(me.device_id), Some(reply_topic), &offer);
+    send(&*signal, &device_topic(&peer.device_id), &msg).await?;
+
+    let host_cands = loop {
+        match recv_until(&mut rx, deadline)
+            .await
+            .ok_or(ConnectError::Offline)?
+        {
+            SignalMsg::Rejected { session: s } if s == session => {
+                return Err(ConnectError::NotTrusted)
+            }
+            SignalMsg::Sealed {
+                session: s, body, ..
+            } if s == session => match open_body(&key, &body) {
+                Some(SealedBody::Answer {
+                    device_id,
+                    fingerprint,
+                    candidates,
+                    ..
+                }) if device_id == peer.device_id && fingerprint == peer.fingerprint => {
+                    break candidates;
+                }
+                Some(SealedBody::Reject { reason }) => return Err(reason.into()),
+                _ => {}
+            },
+            _ => {}
+        }
+    };
+
+    let conn = viewer_quic(sock, &me, peer.fingerprint, &host_cands).await?;
+    Ok(Link {
+        conn,
+        peer_id: peer.device_id,
+        peer_name: peer.name.clone(),
+    })
+}
+
+/// Sealed Ping/Pong over the host's device topic. `true` if the host answers within
+/// `timeout` — including a plaintext `Rejected` (reachable, but the registration was
+/// removed; connecting will then report `NotTrusted`).
+pub async fn probe_online(
+    signal: Arc<dyn Signal>,
+    me: &Identity,
+    peer: &Peer,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let reply_topic = new_reply_topic();
+    let Ok(mut rx) = signal.subscribe(&reply_topic).await else {
+        return false;
+    };
+    let session: u64 = rand::random();
+    let nonce: u64 = rand::random();
+    let key = key_from_pair_secret(&peer.pair_secret, session);
+    let ping = sealed(
+        &key,
+        session,
+        Some(me.device_id),
+        Some(reply_topic),
+        &SealedBody::Ping { nonce },
+    );
+    if send(&*signal, &device_topic(&peer.device_id), &ping)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    while let Some(m) = recv_until(&mut rx, deadline).await {
+        match m {
+            SignalMsg::Sealed {
+                session: s, body, ..
+            } if s == session => {
+                if open_body(&key, &body) == Some(SealedBody::Pong { nonce }) {
+                    return true;
+                }
+            }
+            SignalMsg::Rejected { session: s } if s == session => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
+pub mod testutil;
