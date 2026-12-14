@@ -122,6 +122,34 @@ fn decoder_follows_resolution_change() {
 }
 
 #[test]
+fn every_encode_call_returns_its_own_frame() {
+    let _timing = shared();
+    let gpu = Gpu::for_output(0).unwrap();
+    let red = solid_bgra_texture(&gpu, 1280, 720, [0, 0, 255, 255]); // Y ≈ 63
+    let green = solid_bgra_texture(&gpu, 1280, 720, [0, 255, 0, 255]); // Y ≈ 173
+    let mut conv = Nv12Converter::new(&gpu, 1280, 720).unwrap();
+    let mut enc = Encoder::new(&gpu, 1280, 720, 60, 8_000).unwrap();
+    let mut dec = Decoder::new().unwrap();
+    for i in 0..60 {
+        let (src, want) = if (i / 3) % 2 == 0 {
+            (&red, 63)
+        } else {
+            (&green, 173)
+        };
+        let f = enc
+            .encode(&conv.convert(src).unwrap(), i == 0)
+            .unwrap()
+            .unwrap_or_else(|| panic!("call {i} returned no frame"));
+        let n = dec
+            .decode(&f.data)
+            .unwrap()
+            .unwrap_or_else(|| panic!("frame {i} did not decode"));
+        let y = n.y[(360 * n.stride + 640) as usize] as i32;
+        assert!((y - want).abs() <= 8, "call {i}: Y {y}, expected ≈ {want}");
+    }
+}
+
+#[test]
 fn encoder_reports_hardware_on_this_pc() {
     let _timing = shared();
     // RTX 3070 Ti: NVENC through the MF hardware H.264 MFT.
@@ -179,14 +207,13 @@ fn forced_keyframe_is_flagged() {
     let mut conv = Nv12Converter::new(&gpu, 1280, 720).unwrap();
     let mut enc = Encoder::new(&gpu, 1280, 720, 60, 8_000).unwrap();
     let mut frames = Vec::new();
-    for i in 0..150 {
+    for i in 0..320 {
         let src = if i % 2 == 0 { &a } else { &b };
-        if let Some(f) = enc
+        let f = enc
             .encode(&conv.convert(src).unwrap(), i == 0 || i == 130)
             .unwrap()
-        {
-            frames.push(f);
-        }
+            .unwrap_or_else(|| panic!("call {i} did not return its frame"));
+        frames.push(f);
     }
     let keys: Vec<usize> = frames
         .iter()
@@ -194,9 +221,9 @@ fn forced_keyframe_is_flagged() {
         .filter(|(_, f)| f.keyframe)
         .map(|(i, _)| i)
         .collect();
-    // GOP is infinite: only the two requested keyframes (>2 s apart at 60 fps).
-    assert_eq!(keys.len(), 2, "keyframes at {keys:?}");
-    assert_eq!(keys[0], 0);
+    // GOP is infinite and each call returns its own frame: keyframes exactly where
+    // requested, none in the 190 frames (>3 s at 60 fps) after the second.
+    assert_eq!(keys, [0, 130]);
     // Keyframes are self-contained: SPS first, profile_idc 100 = High.
     let sps = sps_profile(&frames[0].data).expect("keyframe carries an SPS");
     assert_eq!(sps, 100, "profile_idc");
@@ -336,6 +363,9 @@ fn encode_latency_under_8ms_1080p() {
     }
     let avg = total / 30;
     eprintln!("average encode {avg:?}, {outputs}/30 calls returned a frame");
-    assert!(outputs >= 29, "encoder lags: only {outputs}/30 outputs");
+    assert_eq!(
+        outputs, 30,
+        "encoder lags: only {outputs}/30 calls returned their frame"
+    );
     assert!(avg < Duration::from_millis(8), "average encode {avg:?}");
 }

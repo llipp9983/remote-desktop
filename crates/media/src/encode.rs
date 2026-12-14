@@ -4,10 +4,13 @@
 //! # Latency
 //! The encoder runs in low-latency mode with no B-frames, so every input produces
 //! one output. [`Encoder::encode`] submits the frame and then waits (up to
-//! [`OUTPUT_WAIT`]) for its output, so normally the frame comes back from the same
-//! call. If the output is late it is returned by the next call (concatenated with
-//! that call's frame if both are ready), so a frame is never lost: the stream stays
-//! decodable.
+//! [`OUTPUT_WAIT`]) until every frame submitted so far has come out, so normally the
+//! frame comes back from the same call. If an output is late (first IDR, GPU busy)
+//! it is returned by the next call together with that call's frame (Annex B
+//! concatenation, oldest first), so the encoder never stays behind and P-frames are
+//! never lost. Late P-frames that precede a keyframe in the same batch are dropped
+//! (nothing after an IDR references them), so a keyframe batch always starts with
+//! the keyframe.
 use crate::{mf_init, Ctx, Gpu, MediaError};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -130,6 +133,9 @@ pub struct Encoder {
     output_size: u32,
     need_input: u32,
     ready: VecDeque<EncodedFrame>,
+    /// Frames passed to `ProcessInput` / outputs pulled with `ProcessOutput`.
+    submitted: u64,
+    produced: u64,
     width: u32,
     height: u32,
     fps: u32,
@@ -238,10 +244,14 @@ impl Encoder {
             unsafe { self.transform.ProcessInput(self.input_id, &sample, 0) }
                 .ctx("ProcessInput")?;
             self.need_input -= 1;
-            self.pump_until(OUTPUT_WAIT, |e| !e.ready.is_empty())?;
+            self.submitted += 1;
+            // Wait for this frame and any earlier late ones, so a late output never
+            // leaves the encoder one frame behind for good.
+            self.pump_until(OUTPUT_WAIT, |e| e.produced >= e.submitted)?;
         } else {
             unsafe { self.transform.ProcessInput(self.input_id, &sample, 0) }
                 .ctx("ProcessInput")?;
+            self.submitted += 1;
             while self.pull_output()? {}
         }
         Ok(self.take_ready())
@@ -470,6 +480,8 @@ impl Encoder {
             output_size: info.cbSize.max(s.width * s.height * 3 / 2),
             need_input: 0,
             ready: VecDeque::new(),
+            submitted: 0,
+            produced: 0,
             width: s.width,
             height: s.height,
             fps: s.fps,
@@ -603,6 +615,7 @@ impl Encoder {
                     "ProcessOutput gave no sample".into(),
                 ))?;
                 let frame = self.read_frame(&sample)?;
+                self.produced += 1;
                 self.ready.push_back(frame);
                 Ok(true)
             }
@@ -660,12 +673,7 @@ impl Encoder {
     }
 
     fn take_ready(&mut self) -> Option<EncodedFrame> {
-        let mut first = self.ready.pop_front()?;
-        while let Some(next) = self.ready.pop_front() {
-            first.keyframe |= next.keyframe;
-            first.data.extend_from_slice(&next.data);
-        }
-        Some(first)
+        take_batch(&mut self.ready)
     }
 }
 
@@ -684,6 +692,20 @@ impl Drop for Encoder {
             }
         }
     }
+}
+
+/// Joins queued outputs (oldest first) into one Annex B unit. Frames before the last
+/// keyframe are dropped: nothing after an IDR references them, and the batch then
+/// starts with the keyframe, so `keyframe` means "decodable from here".
+fn take_batch(ready: &mut VecDeque<EncodedFrame>) -> Option<EncodedFrame> {
+    if let Some(last_key) = ready.iter().rposition(|f| f.keyframe) {
+        ready.drain(..last_key);
+    }
+    let mut first = ready.pop_front()?;
+    while let Some(next) = ready.pop_front() {
+        first.data.extend_from_slice(&next.data);
+    }
+    Some(first)
 }
 
 fn check_settings(
@@ -825,6 +847,31 @@ pub(crate) fn has_nal(data: &[u8], nal_type: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(tag: u8, keyframe: bool) -> EncodedFrame {
+        EncodedFrame {
+            data: vec![tag],
+            keyframe,
+        }
+    }
+
+    #[test]
+    fn batch_concatenates_late_p_frames_in_order() {
+        let mut q: VecDeque<_> = [frame(1, false), frame(2, false)].into();
+        let b = take_batch(&mut q).unwrap();
+        assert_eq!((b.data, b.keyframe), (vec![1, 2], false));
+        assert!(take_batch(&mut q).is_none());
+    }
+
+    #[test]
+    fn batch_starts_at_last_keyframe() {
+        let mut q: VecDeque<_> = [frame(1, false), frame(2, true), frame(3, false)].into();
+        let b = take_batch(&mut q).unwrap();
+        assert_eq!((b.data, b.keyframe), (vec![2, 3], true));
+        let mut q: VecDeque<_> = [frame(1, true), frame(2, false)].into();
+        let b = take_batch(&mut q).unwrap();
+        assert_eq!((b.data, b.keyframe), (vec![1, 2], true));
+    }
 
     #[test]
     fn finds_nal_types_after_3_and_4_byte_start_codes() {
