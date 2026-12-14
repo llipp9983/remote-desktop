@@ -5,7 +5,7 @@ use link::{
     HostHandle, Link, LinkConfig,
 };
 use pairing::Store;
-use proto::{Control, DeviceCode};
+use proto::{decode, device_topic, Control, DeviceCode, SignalMsg};
 use signal::{MemorySignal, Signal};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -293,7 +293,7 @@ async fn approval_timeout_is_denial() {
 }
 
 #[tokio::test]
-async fn offline_host_reports_offline_within_10s() {
+async fn offline_host_reports_code_not_found_within_10s() {
     let signal = MemorySignal::new();
     let host = side("호스트PC"); // never listens
     let viewer = side("뷰어PC");
@@ -306,8 +306,24 @@ async fn offline_host_reports_offline_within_10s() {
         cfg(),
     )
     .await;
-    assert_eq!(r.unwrap_err(), ConnectError::Offline);
+    assert_eq!(r.unwrap_err(), ConnectError::CodeNotFound);
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn mistyped_code_reports_code_not_found_within_10s() {
+    let w = world(true).await; // host is online, but the typed code is another one
+    let mut typo = DeviceCode::generate();
+    while typo == w.host.code() {
+        typo = DeviceCode::generate();
+    }
+    let start = Instant::now();
+    assert_eq!(
+        w.code_connect(&typo).await.unwrap_err(),
+        ConnectError::CodeNotFound
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(w.approver.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -360,7 +376,7 @@ async fn regenerated_code_old_code_fails_saved_still_works() {
         cfg(),
     )
     .await;
-    assert_eq!(r.unwrap_err(), ConnectError::Offline);
+    assert_eq!(r.unwrap_err(), ConnectError::CodeNotFound);
 
     // The new code works for the stranger...
     let new = w.host.code();
@@ -407,5 +423,107 @@ async fn testutil_pair_is_connected() {
     assert!(
         viewer.conn.max_datagram_size().is_some(),
         "datagrams enabled"
+    );
+}
+
+// ---------------------------------------------------------------- replay / tamper
+
+async fn quiet(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, d: Duration) -> bool {
+    tokio::time::timeout(d, rx.recv()).await.is_err()
+}
+
+/// Registers the viewer, then taps the host's device topic like a broker eavesdropper.
+async fn registered_with_tap() -> (World, tokio::sync::mpsc::Receiver<Vec<u8>>, String) {
+    let mut w = world(true).await;
+    let _v = w.code_connect(&w.host.code()).await.unwrap();
+    let _h = w.next_incoming().await;
+    let topic = device_topic(&w.host.id());
+    let tap = w.signal.subscribe(&topic).await.unwrap();
+    (w, tap, topic)
+}
+
+#[tokio::test]
+async fn replayed_saved_offer_is_ignored() {
+    let (mut w, mut tap, topic) = registered_with_tap().await;
+    let _v = w.saved_connect().await.unwrap();
+    let _h = w.next_incoming().await;
+    let raw = tap.recv().await.unwrap();
+    let Ok(SignalMsg::Sealed {
+        reply_topic: Some(rt),
+        ..
+    }) = decode::<SignalMsg>(&raw)
+    else {
+        panic!("expected a sealed offer")
+    };
+    let mut replies = w.signal.subscribe(&rt).await.unwrap();
+    w.signal.publish(&topic, raw).await.unwrap();
+    assert!(
+        quiet(&mut replies, Duration::from_secs(1)).await,
+        "replay must get no Answer"
+    );
+    assert!(
+        w.handle.incoming().try_recv().is_err(),
+        "replay must not start a session"
+    );
+}
+
+#[tokio::test]
+async fn tampered_reply_topic_does_not_open() {
+    let (mut w, mut tap, topic) = registered_with_tap().await;
+    let _v = w.saved_connect().await.unwrap();
+    let _h = w.next_incoming().await;
+    let raw = tap.recv().await.unwrap();
+    let Ok(SignalMsg::Sealed {
+        session,
+        from,
+        body,
+        ..
+    }) = decode::<SignalMsg>(&raw)
+    else {
+        panic!("expected a sealed offer")
+    };
+    let evil = "rmt/v1/r/00000000attacker".to_string();
+    let mut replies = w.signal.subscribe(&evil).await.unwrap();
+    let forged = SignalMsg::Sealed {
+        session,
+        from,
+        reply_topic: Some(evil),
+        body,
+    };
+    w.signal
+        .publish(&topic, proto::encode(&forged))
+        .await
+        .unwrap();
+    // The body no longer authenticates, so the host treats it like a bad seal.
+    let got = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode::<SignalMsg>(&got).unwrap(),
+        SignalMsg::Rejected { session }
+    );
+    assert!(quiet(&mut replies, Duration::from_millis(500)).await);
+}
+
+#[tokio::test]
+async fn replayed_ping_gets_no_pong() {
+    let (w, mut tap, topic) = registered_with_tap().await;
+    let me = w.viewer.store.lock().unwrap().identity().clone();
+    let peer = w.viewer.store.lock().unwrap().peers()[0].clone();
+    assert!(probe_online(w.signal.clone(), &me, &peer, Duration::from_secs(2)).await);
+    let raw = tap.recv().await.unwrap();
+    let Ok(SignalMsg::Sealed {
+        reply_topic: Some(rt),
+        ..
+    }) = decode::<SignalMsg>(&raw)
+    else {
+        panic!("expected a sealed ping")
+    };
+    let mut replies = w.signal.subscribe(&rt).await.unwrap();
+    w.signal.publish(&topic, raw).await.unwrap();
+    assert!(
+        quiet(&mut replies, Duration::from_secs(1)).await,
+        "replayed ping must get no Pong"
     );
 }

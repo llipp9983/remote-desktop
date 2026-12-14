@@ -9,7 +9,7 @@ pub use stun::stun_public_addr;
 
 use async_trait::async_trait;
 use pairing::{
-    key_from_pair_secret, open, seal, Identity, Peer, RateLimiter, SessionKeys, Spake, Store,
+    key_from_pair_secret, open_ad, seal_ad, Identity, Peer, RateLimiter, SessionKeys, Spake, Store,
     TrustedDevice,
 };
 use proto::{decode, device_topic, encode, DeviceCode, RejectReason, SealedBody, SignalMsg};
@@ -36,6 +36,11 @@ const STUN_TIMEOUT: Duration = Duration::from_millis(1500);
 const REPLY_PREFIX: &str = "rmt/v1/r/";
 const PENDING_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 64;
+/// Authenticated (sender, session) pairs are remembered this long; replays inside
+/// the window are dropped. Longer than any session can live (pending TTL, approval).
+const REPLAY_TTL: Duration = Duration::from_secs(4 * 30);
+const MAX_SAVED_PER_DEVICE: usize = 2;
+const MAX_SAVED_TOTAL: usize = 8;
 const RATE_MAX_FAILURES: u32 = 5;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -79,6 +84,10 @@ impl Default for LinkConfig {
 pub enum ConnectError {
     #[error("코드가 맞지 않습니다")]
     WrongCode,
+    /// Nobody answered on the code's topic: a mistyped code and an offline host look
+    /// the same (topics are hashes of the code, so they cannot be told apart).
+    #[error("코드가 맞지 않거나 컴퓨터가 꺼져 있습니다")]
+    CodeNotFound,
     #[error("컴퓨터가 꺼져 있거나 연결할 수 없습니다")]
     Offline,
     #[error("이 컴퓨터에서 등록이 해제되었습니다. 코드로 다시 연결하세요")]
@@ -125,14 +134,31 @@ fn sealed(
 ) -> SignalMsg {
     SignalMsg::Sealed {
         session,
+        body: seal_ad(
+            key,
+            &encode(body),
+            &envelope_ad(session, from, reply_topic.as_deref()),
+        ),
         from,
         reply_topic,
-        body: seal(key, &encode(body)),
     }
 }
 
-fn open_body(key: &[u8; 32], body: &[u8]) -> Option<SealedBody> {
-    decode(&open(key, body).ok()?).ok()
+/// Associated data binding a sealed body to its plaintext envelope, so a captured
+/// body cannot be re-sent under another session, sender or reply topic.
+fn envelope_ad(session: u64, from: Option<Uuid>, reply_topic: Option<&str>) -> Vec<u8> {
+    encode(&("rmt/v1/sealed", session, from, reply_topic))
+}
+
+fn open_body(
+    key: &[u8; 32],
+    session: u64,
+    from: Option<Uuid>,
+    reply_topic: Option<&str>,
+    body: &[u8],
+) -> Option<SealedBody> {
+    let ad = envelope_ad(session, from, reply_topic);
+    decode(&open_ad(key, body, &ad).ok()?).ok()
 }
 
 /// Next decodable signal message, or `None` once `deadline` passes (or the
@@ -223,6 +249,53 @@ struct Host {
     cfg: LinkConfig,
     incoming: mpsc::Sender<Link>,
     limiter: Mutex<RateLimiter>,
+    /// (sender, session) of every authenticated device-topic message, for replay checks.
+    seen: Mutex<HashMap<(Uuid, u64), Instant>>,
+    /// Saved-device sessions in flight, per device.
+    active: Mutex<HashMap<Uuid, usize>>,
+}
+
+/// Where and how a host session answers: the viewer's session id, the session's
+/// seal key and the viewer's reply topic.
+struct ReplyTo {
+    session: u64,
+    key: [u8; 32],
+    topic: String,
+}
+
+/// Holds one saved-session slot; released on drop.
+struct SessionGuard {
+    host: Arc<Host>,
+    device: Uuid,
+}
+
+impl SessionGuard {
+    /// `None` if the device already has 2 sessions in flight or the host has 8.
+    fn acquire(host: &Arc<Host>, device: Uuid) -> Option<SessionGuard> {
+        let mut active = host.active.lock().unwrap();
+        let total: usize = active.values().sum();
+        let mine = active.get(&device).copied().unwrap_or(0);
+        if mine >= MAX_SAVED_PER_DEVICE || total >= MAX_SAVED_TOTAL {
+            return None;
+        }
+        active.insert(device, mine + 1);
+        Some(SessionGuard {
+            host: host.clone(),
+            device,
+        })
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut active = self.host.active.lock().unwrap();
+        if let Some(n) = active.get_mut(&self.device) {
+            *n -= 1;
+            if *n == 0 {
+                active.remove(&self.device);
+            }
+        }
+    }
 }
 
 /// A code session between `SpakeReply` and the viewer's sealed `Offer`.
@@ -259,6 +332,8 @@ pub async fn host_listen(
         cfg,
         incoming: tx,
         limiter: Mutex::new(RateLimiter::new(RATE_MAX_FAILURES, RATE_WINDOW)),
+        seen: Mutex::new(HashMap::new()),
+        active: Mutex::new(HashMap::new()),
     });
     let task = tokio::spawn(host.run(code_rx, dev_rx, cmd_rx));
     HostHandle {
@@ -306,6 +381,14 @@ impl Host {
 
     fn identity(&self) -> Identity {
         self.store.lock().unwrap().identity().clone()
+    }
+
+    /// `true` the first time an authenticated (sender, session) is seen within
+    /// [`REPLAY_TTL`]. Only called after the seal opened, so strangers cannot fill it.
+    fn first_sighting(&self, from: Uuid, session: u64) -> bool {
+        let mut seen = self.seen.lock().unwrap();
+        seen.retain(|_, t| t.elapsed() < REPLAY_TTL);
+        seen.insert((from, session), Instant::now()).is_none()
     }
 
     fn record_failure(&self) {
@@ -370,11 +453,22 @@ impl Host {
                     }
                 }
             }
-            Ok(SignalMsg::Sealed { session, body, .. }) => {
+            Ok(SignalMsg::Sealed {
+                session,
+                from,
+                reply_topic,
+                body,
+            }) => {
                 let Some(p) = pending.remove(&session) else {
                     return;
                 };
-                match open_body(&p.keys.seal_key, &body) {
+                match open_body(
+                    &p.keys.seal_key,
+                    session,
+                    from,
+                    reply_topic.as_deref(),
+                    &body,
+                ) {
                     Some(SealedBody::Offer {
                         device_id,
                         name,
@@ -432,8 +526,18 @@ impl Host {
                 .await;
             return;
         }
-        self.answer_and_accept(session, key, rt, viewer, cands, true)
-            .await;
+        self.answer_and_accept(
+            ReplyTo {
+                session,
+                key,
+                topic: rt,
+            },
+            viewer,
+            cands,
+            true,
+            None,
+        )
+        .await;
     }
 
     async fn on_device_msg(self: &Arc<Self>, bytes: &[u8]) {
@@ -456,20 +560,37 @@ impl Host {
             return;
         };
         let key = key_from_pair_secret(&t.pair_secret, session);
-        match open_body(&key, &body) {
-            Some(SealedBody::Offer {
+        let Some(opened) = open_body(&key, session, Some(from), Some(&rt), &body) else {
+            self.reply(&rt, &SignalMsg::Rejected { session }).await;
+            return;
+        };
+        if !self.first_sighting(from, session) {
+            return; // replayed (Offer or Ping): ignore silently
+        }
+        match opened {
+            SealedBody::Offer {
                 device_id,
                 fingerprint,
                 candidates,
                 ..
-            }) if device_id == from && fingerprint == t.fingerprint => {
+            } if device_id == from && fingerprint == t.fingerprint => {
+                let Some(guard) = SessionGuard::acquire(self, from) else {
+                    return; // too many saved sessions in flight: drop
+                };
                 // Saved device: never asks the approver.
-                tokio::spawn(
-                    self.clone()
-                        .answer_and_accept(session, key, rt, t, candidates, false),
-                );
+                tokio::spawn(self.clone().answer_and_accept(
+                    ReplyTo {
+                        session,
+                        key,
+                        topic: rt,
+                    },
+                    t,
+                    candidates,
+                    false,
+                    Some(guard),
+                ));
             }
-            Some(SealedBody::Ping { nonce }) => {
+            SealedBody::Ping { nonce } => {
                 self.reply(
                     &rt,
                     &sealed(&key, session, None, None, &SealedBody::Pong { nonce }),
@@ -485,13 +606,17 @@ impl Host {
     /// connection is up.
     async fn answer_and_accept(
         self: Arc<Self>,
-        session: u64,
-        key: [u8; 32],
-        reply_topic: String,
+        to: ReplyTo,
         viewer: TrustedDevice,
         viewer_cands: Vec<SocketAddr>,
         register: bool,
+        _guard: Option<SessionGuard>,
     ) {
+        let ReplyTo {
+            session,
+            key,
+            topic: reply_topic,
+        } = to;
         let me = self.identity();
         let Ok((sock, cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT).await else {
             return;
@@ -572,7 +697,7 @@ pub async fn viewer_connect_code(
     let keys = loop {
         match recv_until(&mut rx, deadline)
             .await
-            .ok_or(ConnectError::Offline)?
+            .ok_or(ConnectError::CodeNotFound)?
         {
             SignalMsg::SpakeReply { session: s, msg } if s == session => {
                 break spake.finish(&msg).map_err(|_| ConnectError::WrongCode)?;
@@ -612,23 +737,28 @@ pub async fn viewer_connect_code(
                 return Err(ConnectError::RateLimited)
             }
             SignalMsg::Sealed {
-                session: s, body, ..
-            } if s == session => match open_body(&keys.seal_key, &body) {
-                Some(SealedBody::PendingApproval) => {
-                    on_waiting_approval();
-                    deadline = Instant::now() + APPROVAL_WAIT;
+                session: s,
+                from,
+                reply_topic,
+                body,
+            } if s == session => {
+                match open_body(&keys.seal_key, s, from, reply_topic.as_deref(), &body) {
+                    Some(SealedBody::PendingApproval) => {
+                        on_waiting_approval();
+                        deadline = Instant::now() + APPROVAL_WAIT;
+                    }
+                    Some(SealedBody::Reject { reason }) => return Err(reason.into()),
+                    Some(SealedBody::Answer {
+                        device_id,
+                        name,
+                        fingerprint,
+                        candidates,
+                    }) => {
+                        break (device_id, name, fingerprint, candidates);
+                    }
+                    _ => {}
                 }
-                Some(SealedBody::Reject { reason }) => return Err(reason.into()),
-                Some(SealedBody::Answer {
-                    device_id,
-                    name,
-                    fingerprint,
-                    candidates,
-                }) => {
-                    break (device_id, name, fingerprint, candidates);
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
     };
@@ -681,8 +811,11 @@ pub async fn viewer_connect_saved(
                 return Err(ConnectError::NotTrusted)
             }
             SignalMsg::Sealed {
-                session: s, body, ..
-            } if s == session => match open_body(&key, &body) {
+                session: s,
+                from,
+                reply_topic,
+                body,
+            } if s == session => match open_body(&key, s, from, reply_topic.as_deref(), &body) {
                 Some(SealedBody::Answer {
                     device_id,
                     fingerprint,
@@ -739,9 +872,13 @@ pub async fn probe_online(
     while let Some(m) = recv_until(&mut rx, deadline).await {
         match m {
             SignalMsg::Sealed {
-                session: s, body, ..
+                session: s,
+                from,
+                reply_topic,
+                body,
             } if s == session => {
-                if open_body(&key, &body) == Some(SealedBody::Pong { nonce }) {
+                let pong = open_body(&key, s, from, reply_topic.as_deref(), &body);
+                if pong == Some(SealedBody::Pong { nonce }) {
                     return true;
                 }
             }
@@ -751,6 +888,9 @@ pub async fn probe_online(
     }
     false
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(feature = "testutil")]
 #[doc(hidden)]
