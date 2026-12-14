@@ -1,0 +1,255 @@
+use crate::identity::Identity;
+use crate::seal::PairError;
+use proto::DeviceCode;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, PairError>;
+
+fn io<E: std::fmt::Display>(e: E) -> PairError {
+    PairError::Io(e.to_string())
+}
+
+mod hex32 {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(v))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        let s = String::deserialize(d)?;
+        hex::decode(&s)
+            .map_err(D::Error::custom)?
+            .try_into()
+            .map_err(|_| D::Error::custom("expected 32 bytes"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    pub device_id: Uuid,
+    pub name: String,
+    #[serde(with = "hex32")]
+    pub fingerprint: [u8; 32],
+    #[serde(with = "hex32")]
+    pub pair_secret: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Peer {
+    pub device_id: Uuid,
+    pub name: String,
+    #[serde(with = "hex32")]
+    pub fingerprint: [u8; 32],
+    #[serde(with = "hex32")]
+    pub pair_secret: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct IdentityFile {
+    device_id: Uuid,
+    name: String,
+    code: String,
+    cert_der: String,
+    key_der: String,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    identity: Identity,
+    trusted: Vec<TrustedDevice>,
+    peers: Vec<Peer>,
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes).map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)
+}
+
+fn save_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(v).map_err(io)?)
+}
+
+fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| PairError::Corrupt),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Store> {
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let identity = match load_json::<IdentityFile>(&dir.join("identity.json"))? {
+            Some(f) => Identity {
+                device_id: f.device_id,
+                name: f.name,
+                code: DeviceCode::parse(&f.code).map_err(|_| PairError::Corrupt)?,
+                cert_der: hex::decode(f.cert_der).map_err(|_| PairError::Corrupt)?,
+                key_der: hex::decode(f.key_der).map_err(|_| PairError::Corrupt)?,
+            },
+            None => {
+                let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".to_string());
+                Identity::create(&name)
+            }
+        };
+        let trusted = load_json(&dir.join("trusted.json"))?.unwrap_or_default();
+        let peers = load_json(&dir.join("peers.json"))?.unwrap_or_default();
+        let s = Store { dir: dir.to_path_buf(), identity, trusted, peers };
+        s.save_identity()?; // persist a freshly created identity
+        Ok(s)
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub fn identity_mut(&mut self) -> &mut Identity {
+        &mut self.identity
+    }
+
+    pub fn save_identity(&self) -> Result<()> {
+        let i = &self.identity;
+        save_json(
+            &self.dir.join("identity.json"),
+            &IdentityFile {
+                device_id: i.device_id,
+                name: i.name.clone(),
+                code: i.code.as_str().to_string(),
+                cert_der: hex::encode(&i.cert_der),
+                key_der: hex::encode(&i.key_der),
+            },
+        )
+    }
+
+    fn save_trusted(&self) -> Result<()> {
+        save_json(&self.dir.join("trusted.json"), &self.trusted)
+    }
+
+    fn save_peers(&self) -> Result<()> {
+        save_json(&self.dir.join("peers.json"), &self.peers)
+    }
+
+    pub fn trusted(&self) -> &[TrustedDevice] {
+        &self.trusted
+    }
+
+    pub fn add_trusted(&mut self, d: TrustedDevice) -> Result<()> {
+        self.trusted.retain(|t| t.device_id != d.device_id);
+        self.trusted.push(d);
+        self.save_trusted()
+    }
+
+    pub fn remove_trusted(&mut self, id: &Uuid) -> Result<()> {
+        self.trusted.retain(|t| &t.device_id != id);
+        self.save_trusted()
+    }
+
+    pub fn find_trusted(&self, id: &Uuid) -> Option<&TrustedDevice> {
+        self.trusted.iter().find(|t| &t.device_id == id)
+    }
+
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
+    }
+
+    pub fn upsert_peer(&mut self, p: Peer) -> Result<()> {
+        match self.peers.iter_mut().find(|x| x.device_id == p.device_id) {
+            Some(x) => *x = p,
+            None => self.peers.push(p),
+        }
+        self.save_peers()
+    }
+
+    pub fn rename_peer(&mut self, id: &Uuid, name: &str) -> Result<()> {
+        if let Some(p) = self.peers.iter_mut().find(|p| &p.device_id == id) {
+            p.name = name.to_string();
+        }
+        self.save_peers()
+    }
+
+    pub fn remove_peer(&mut self, id: &Uuid) -> Result<()> {
+        self.peers.retain(|p| &p.device_id != id);
+        self.save_peers()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_trusted() -> TrustedDevice {
+        TrustedDevice {
+            device_id: Uuid::new_v4(),
+            name: "viewer".into(),
+            fingerprint: [3; 32],
+            pair_secret: [4; 32],
+        }
+    }
+
+    #[test]
+    fn store_persists_and_removes_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let mut s = Store::open(dir.path()).unwrap();
+            let d = sample_trusted();
+            s.add_trusted(d.clone()).unwrap();
+            d.device_id
+        };
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(s.find_trusted(&id).is_some());
+        s.remove_trusted(&id).unwrap();
+        assert!(Store::open(dir.path()).unwrap().find_trusted(&id).is_none());
+    }
+
+    #[test]
+    fn identity_is_stable_across_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Store::open(dir.path()).unwrap().identity().clone();
+        let b = Store::open(dir.path()).unwrap().identity().clone();
+        assert_eq!(a.device_id, b.device_id);
+        assert_eq!(a.code, b.code);
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.key_der, b.key_der);
+    }
+
+    #[test]
+    fn regenerate_code_keeps_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, id) = {
+            let mut s = Store::open(dir.path()).unwrap();
+            let d = sample_trusted();
+            s.add_trusted(d.clone()).unwrap();
+            let old = s.identity().code.clone();
+            s.identity_mut().regenerate_code();
+            s.save_identity().unwrap();
+            (old, d.device_id)
+        };
+        let s = Store::open(dir.path()).unwrap();
+        assert_ne!(s.identity().code, old);
+        assert!(s.find_trusted(&id).is_some());
+    }
+
+    #[test]
+    fn peers_upsert_rename_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let p = Peer { device_id: id, name: "A".into(), fingerprint: [1; 32], pair_secret: [2; 32] };
+        {
+            let mut s = Store::open(dir.path()).unwrap();
+            s.upsert_peer(p.clone()).unwrap();
+            s.upsert_peer(p.clone()).unwrap();
+            assert_eq!(s.peers().len(), 1);
+            s.rename_peer(&id, "B").unwrap();
+        }
+        let mut s = Store::open(dir.path()).unwrap();
+        assert_eq!(s.peers()[0].name, "B");
+        assert_eq!(s.peers()[0].pair_secret, [2; 32]);
+        s.remove_peer(&id).unwrap();
+        assert!(Store::open(dir.path()).unwrap().peers().is_empty());
+    }
+}
