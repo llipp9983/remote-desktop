@@ -19,7 +19,7 @@
 ## Global Constraints
 
 - Windows 10/11 64비트 전용. 툴체인 `stable-x86_64-pc-windows-msvc` (`rust-toolchain.toml`로 고정; 이 PC 기본값은 gnu이므로 반드시 지정).
-- 계정·로그인 없음. 코드 입력 → 별도 승인 창 없이 바로 연결.
+- 계정·로그인 없음. 코드 입력 → 접속받는 PC에서 **첫 등록 때만 한 번 승인**(60초 안에 응답 없으면 거부) → 연결·등록. 등록된 기기의 이후 접속은 승인 없이 바로.
 - 코드: 12자, 알파벳 `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`(32자, 0/1/I/O 없음) ≈ 60비트, 표시 형식 `XXXX-XXXX-XXXX`. 사용자가 [새로 만들기]를 누르기 전까지 고정.
 - 등록은 한 방향: A가 B의 코드로 접속하면 A만 B를 조작.
 - 코드 인증 실패는 호스트에서 분당 5회로 제한.
@@ -264,17 +264,18 @@ app/src/
   - `pub fn local_candidates(port: u16) -> Vec<SocketAddr>` (사설 IPv4 주소들)
   - `pub async fn punch(sock: &tokio::net::UdpSocket, targets: &[SocketAddr])` — 각 대상에 20ms 간격으로 10회 4바이트 `b"RMTP"` 전송
   - `pub struct Link { pub conn: quinn::Connection, pub peer_id: Uuid, pub peer_name: String }`
-  - `pub struct HostHandle` — `host_listen(store: Arc<Mutex<Store>>, signal: Arc<dyn Signal>) -> HostHandle`; `fn incoming(&mut self) -> &mut mpsc::Receiver<Link>`; 코드 토픽과 기기 토픽 둘 다 구독. 코드가 바뀌면 `fn code_changed(&self)`로 재구독.
-  - `pub async fn viewer_connect_code(store: &Mutex<Store>, signal: Arc<dyn Signal>, code: &DeviceCode, timeout: Duration) -> Result<Link, ConnectError>` — 성공 시 `Peer`를 저장
+  - `#[async_trait] pub trait Approver: Send + Sync { async fn approve(&self, peer_name: &str, peer_id: Uuid) -> bool; }` — 첫 등록 때만 호출. `link`는 60초 타임아웃을 직접 건다(타임아웃 = 거부). 앱은 승인 창을 띄우는 구현을, 테스트는 항상 true/false/지연 구현을 넘긴다.
+  - `pub struct HostHandle` — `host_listen(store: Arc<Mutex<Store>>, signal: Arc<dyn Signal>, approver: Arc<dyn Approver>, cfg: LinkConfig) -> HostHandle`; `fn incoming(&mut self) -> &mut mpsc::Receiver<Link>`; 코드 토픽과 기기 토픽 둘 다 구독. 코드가 바뀌면 `fn code_changed(&self)`로 재구독.
+  - `pub async fn viewer_connect_code(store: &Mutex<Store>, signal: Arc<dyn Signal>, code: &DeviceCode, on_waiting_approval: Box<dyn Fn() + Send + Sync>, cfg: LinkConfig) -> Result<Link, ConnectError>` — 승인 대기 상태가 되면 `on_waiting_approval()` 호출(UI 문구 전환용). 성공 시 `Peer`를 저장
   - `pub async fn viewer_connect_saved(store: &Mutex<Store>, signal: Arc<dyn Signal>, peer: &Peer, timeout: Duration) -> Result<Link, ConnectError>`
   - `pub async fn probe_online(signal: Arc<dyn Signal>, me: &Identity, peer: &Peer, timeout: Duration) -> bool` — 봉인된 Ping/Pong
-  - `pub enum ConnectError { WrongCode, Offline, NotTrusted, RateLimited, NoRoute /*신호는 됐지만 직접 연결 실패*/, Other(String) }` — 각각 UI 문구: "코드가 맞지 않습니다" / "컴퓨터가 꺼져 있거나 연결할 수 없습니다" / "이 컴퓨터에서 등록이 해제되었습니다. 코드로 다시 연결하세요" / "잠시 후 다시 시도하세요" / "이 네트워크에선 직접 연결이 막혀 있습니다. 중계 서버를 설정하세요"
+  - `pub enum ConnectError { WrongCode, Offline, NotTrusted, RateLimited, Denied, NoRoute /*신호는 됐지만 직접 연결 실패*/, Other(String) }` — 각각 UI 문구: "코드가 맞지 않습니다" / "컴퓨터가 꺼져 있거나 연결할 수 없습니다" / "이 컴퓨터에서 등록이 해제되었습니다. 코드로 다시 연결하세요" / "잠시 후 다시 시도하세요" / "상대 컴퓨터에서 접속을 허용하지 않았습니다" / "이 네트워크에선 직접 연결이 막혀 있습니다. 중계 서버를 설정하세요"
 
 **신호 흐름 (이 계획이 정함).** 신호 메시지는 `proto`에 `SignalMsg` enum으로 추가:
-`SpakeHello{session:u64, reply_topic:String, msg:Vec<u8>}`, `SpakeReply{session:u64, msg:Vec<u8>}`, `Sealed{session:u64, from:Option<Uuid>, reply_topic:Option<String>, body:Vec<u8>}`, `Rejected{session:u64}`, `RateLimited{session:u64}`. 호스트가 레이트 리미터에 걸리면 `SpakeReply` 대신 `RateLimited`(평문)를 보내고 뷰어는 `ConnectError::RateLimited`.
-봉인 안의 본문: `Offer{device_id, name, fingerprint:[u8;32], candidates:Vec<SocketAddr>}`, `Answer{..같은 필드}`, `Reject{reason}`, `Ping{nonce}`, `Pong{nonce}`.
+`SpakeHello{session:u64, reply_topic:String, msg:Vec<u8>}`, `SpakeReply{session:u64, msg:Vec<u8>}`, `Sealed{session:u64, from:Option<Uuid>, reply_topic:Option<String>, body:Vec<u8>}`, `Rejected{session:u64}`, `RateLimited{session:u64}`, `WrongCode{session:u64}`. 호스트가 레이트 리미터에 걸리면 `SpakeReply` 대신 `RateLimited`(평문)를 보내고 뷰어는 `ConnectError::RateLimited`.
+봉인 안의 본문: `Offer{device_id, name, fingerprint:[u8;32], candidates:Vec<SocketAddr>}`, `Answer{..같은 필드}`, `PendingApproval`, `Reject{reason: NotTrusted | Denied}`, `Ping{nonce}`, `Pong{nonce}`.
 
-- 코드 첫 연결: 뷰어가 세션용 UDP 소켓을 열고 STUN → 후보 수집 → `reply_topic = "rmt/v1/r/" + 랜덤16hex` 구독 → `code.topic()`에 `SpakeHello` 발행. 호스트: 레이트 리미터 확인 → `SpakeReply` → 양쪽 `seal_key` 확보 → 뷰어가 `Sealed(Offer)` → 호스트 개봉 실패 시 실패 기록 후 무시(뷰어는 타임아웃 → 대신 `Answer`를 못 받으면 `WrongCode`로 보고: 호스트가 `SpakeReply`까지는 응답했으므로 "꺼져 있음"과 구분된다) → 호스트도 세션 소켓 + STUN 후 `Sealed(Answer)` → 호스트는 `TrustedDevice{pair_secret}` 저장, 뷰어는 `Peer` 저장(QUIC 성공 후).
+- 코드 첫 연결: 뷰어가 세션용 UDP 소켓을 열고 STUN → 후보 수집 → `reply_topic = "rmt/v1/r/" + 랜덤16hex` 구독 → `code.topic()`에 `SpakeHello` 발행. 호스트: 레이트 리미터 확인 → `SpakeReply` → 양쪽 `seal_key` 확보 → 뷰어가 `Sealed(Offer)` → 호스트 개봉 실패 시 실패 기록 후 평문 `WrongCode{session}` 즉시 발행 → 뷰어 `ConnectError::WrongCode`. 개봉 성공 시 호스트는 봉인된 `PendingApproval`을 보내고(뷰어는 `on_waiting_approval()` 호출, 이후 대기 한도를 70초로 늘림) `approver.approve()`를 60초 제한으로 호출 → 거부/타임아웃이면 봉인된 `Reject{Denied}` → 뷰어 `Denied`. 허용이면 호스트도 세션 소켓 + STUN 후 `Sealed(Answer)` → 호스트는 `TrustedDevice{pair_secret}` 저장, 뷰어는 `Peer` 저장(QUIC 성공 후). 저장된 기기 연결에서는 `approver`를 절대 호출하지 않는다.
 - 저장된 기기 연결: 뷰어가 `device_topic(peer.device_id)`에 `Sealed{from: Some(내 id), body: seal(key_from_pair_secret(pair_secret, session), Offer)}`. 호스트가 `find_trusted(from)` 없으면 → 봉인 없이 `Reject{NotTrusted}`를 평문으로 보낼 수 없으므로 `SignalMsg::Rejected{session}`(평문, 정보 없음) 발행 → 뷰어 `NotTrusted`.
 - 둘 다 이후: 양쪽이 상대 후보로 `punch` → 소켓을 quinn에 넘김(호스트 = 서버, 뷰어 = 클라이언트) → 뷰어는 모든 후보에 동시에 연결 시도, 첫 성공 사용, 5초 내 실패 시 `NoRoute`.
 - QUIC: 양쪽 다 자기 `Identity` 인증서 사용. 서버는 클라이언트 인증서 필수. 커스텀 rustls 검증기는 CA/이름을 보지 않고 `fingerprint_of(end_entity) == 기대 지문`만 확인. ALPN `rmt/1`. 데이터그램 켜기, keep-alive 2초, idle 10초, BBR 혼잡 제어.
@@ -289,7 +290,10 @@ app/src/
     // 뷰어 store에 Peer 1개, 호스트 store에 Trusted 1개
     // 연결 닫고 viewer_connect_saved(peer) → 다시 성립
 }
-#[tokio::test] async fn wrong_code_reports_wrong_code_within_10s() { /* 다른 코드 → Err(WrongCode), elapsed < 10s */ }
+#[tokio::test] async fn wrong_code_reports_wrong_code_within_10s() { /* 다른 코드 → Err(WrongCode), elapsed < 10s, approver 호출 0회 */ }
+#[tokio::test] async fn first_connect_asks_approval_once_saved_connect_never() { /* CountingApprover(true): 코드 연결 후 1회, 저장된 기기 연결 2번 더 해도 여전히 1회; on_waiting_approval 1회 호출 */ }
+#[tokio::test] async fn denied_approval_reports_denied_and_stores_nothing() { /* Approver(false) → Err(Denied), 양쪽 store에 trusted/peer 없음 */ }
+#[tokio::test(start_paused = true)] async fn approval_timeout_is_denial() { /* approve()가 영원히 대기 → 60초 후 Err(Denied) */ }
 #[tokio::test] async fn offline_host_reports_offline_within_10s() { /* 호스트 없음 → Err(Offline), elapsed < 10s */ }
 #[tokio::test] async fn removed_device_is_rejected() { /* 연결 후 호스트 remove_trusted → saved 연결 Err(NotTrusted) */ }
 #[tokio::test] async fn regenerated_code_old_code_fails_saved_still_works() {}
@@ -455,7 +459,8 @@ b = y + 2.112402 * u
 
 **메인 화면 (`ui/home.rs`)** — 설계서 6장 스케치 그대로:
 - 맨 위 "이 컴퓨터 코드: `XXXX-XXXX-XXXX`" + [복사] + [새로 만들기](확인 창: "새 코드를 만들면 옛 코드로는 새로 연결할 수 없습니다. 이미 등록된 컴퓨터는 그대로 유지됩니다.").
-- 코드 입력칸 + [연결]. Enter로도 연결. 연결 중엔 버튼이 "연결 중…" + 취소. 실패 시 입력칸 아래에 `ConnectError` 문구(Task 4).
+- 코드 입력칸 + [연결]. Enter로도 연결. 연결 중엔 버튼이 "연결 중…" + 취소, 승인 대기 상태가 되면 "상대 컴퓨터에서 승인을 기다리는 중…". 실패 시 입력칸 아래에 `ConnectError` 문구(Task 4).
+- **승인 창 (`Approver` 구현)**: 첫 등록 요청이 오면 메인 창을 앞으로 가져오고(최소화 상태면 복원) 가운데에 모달: "'<이름>'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다." [허용] [거부] + 남은 시간(60초) 표시. 응답은 `oneshot` 채널로 `link`에 돌려준다.
 - "내 컴퓨터" 카드 목록: 🟢/⚫ + 이름. 더블클릭 → `viewer_connect_saved`. 우클릭 메뉴: 이름 바꾸기 / 삭제(확인 창).
 - "이 컴퓨터를 조작할 수 있는 기기" 접이식 목록 + 각 항목 [삭제] (호스트 쪽 `remove_trusted`, 3단계에서 트레이로도 노출).
 - 누가 이 PC에 접속 중이면 상단에 "지금 '<이름>'이(가) 이 컴퓨터에 접속 중" + [끊기].
@@ -474,7 +479,8 @@ b = y + 2.112402 * u
 - [ ] **Step 3:** 메인 화면, 접속 화면, 상태 연결 구현.
 - [ ] **Step 4: 수동 검증 (같은 PC)** — 디버그용 환경변수 `REMOTE_DATA_DIR`로 데이터 폴더를 바꿔 인스턴스 두 개 실행: A의 코드를 B에 입력 → B에 A의 화면이 뜬다(거울 화면이면 정상). 마우스 움직임·클릭·타자 확인. 창을 닫고 카드 더블클릭으로 재접속.
 - [ ] **Step 5: 수동 검증 (다른 PC, 다른 네트워크)** — 휴대폰 핫스팟에 연결한 노트북 ↔ 집 PC:
-  - 코드 입력 → 승인 창 없이 바로 화면 표시, 목록에 저장됨
+  - 코드 입력 → 원격 PC에 승인 창 → [허용] → 화면 표시, 목록에 저장됨. [거부]하면 "허용하지 않았습니다" 문구
+  - 창 닫고 카드 더블클릭 → 승인 창 없이 바로 화면 표시
   - 일반 게임 하나(예: 마우스 시점 게임)에서 게임 모드로 시점 회전이 되고 끊김 없이 플레이 가능, 표시 지연 수치 확인
   - 원격 PC 해상도 변경 → 화면 이어짐 (Review Focus 3)
   - 원격 PC에서 기기 삭제 → 재접속 시 "등록이 해제되었습니다" (Review Focus 5)
