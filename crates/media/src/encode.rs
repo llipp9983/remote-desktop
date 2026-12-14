@@ -6,11 +6,14 @@
 //! one output. [`Encoder::encode`] submits the frame and then waits (up to
 //! [`OUTPUT_WAIT`]) until every frame submitted so far has come out, so normally the
 //! frame comes back from the same call. If an output is late (first IDR, GPU busy)
-//! it is returned by the next call together with that call's frame (Annex B
-//! concatenation, oldest first), so the encoder never stays behind and P-frames are
-//! never lost. Late P-frames that precede a keyframe in the same batch are dropped
-//! (nothing after an IDR references them), so a keyframe batch always starts with
-//! the keyframe.
+//! it is returned by the next `encode` or [`Encoder::poll`] together with anything
+//! else ready (Annex B concatenation, oldest first), so the encoder never stays
+//! behind and P-frames are never lost. If the wait times out, the outstanding count
+//! resets, so an output the MFT never produces costs one wait, not one per call.
+//! Late P-frames that precede a keyframe in the same batch are dropped (nothing
+//! after an IDR references them), so a keyframe batch always starts with the
+//! keyframe. On a static screen, call `poll` every ~10 ms so a late frame is not
+//! held until the next screen change.
 use crate::{mf_init, Ctx, Gpu, MediaError};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -133,9 +136,12 @@ pub struct Encoder {
     output_size: u32,
     need_input: u32,
     ready: VecDeque<EncodedFrame>,
-    /// Frames passed to `ProcessInput` / outputs pulled with `ProcessOutput`.
-    submitted: u64,
-    produced: u64,
+    /// Frames passed to `ProcessInput` whose output has not been pulled yet.
+    /// Reset to 0 when a wait times out with no event, so an MFT that drops an
+    /// output (rate-control skip, an output-less stream change) cannot make every
+    /// later call wait the full `OUTPUT_WAIT`; outputs arriving after the reset
+    /// saturate at 0 and are returned by the next call or `poll`.
+    outstanding: u64,
     width: u32,
     height: u32,
     fps: u32,
@@ -244,17 +250,37 @@ impl Encoder {
             unsafe { self.transform.ProcessInput(self.input_id, &sample, 0) }
                 .ctx("ProcessInput")?;
             self.need_input -= 1;
-            self.submitted += 1;
+            self.outstanding += 1;
             // Wait for this frame and any earlier late ones, so a late output never
             // leaves the encoder one frame behind for good.
-            self.pump_until(OUTPUT_WAIT, |e| e.produced >= e.submitted)?;
+            if !self.pump_until(OUTPUT_WAIT, |e| e.outstanding == 0)? {
+                // Timed out with the event queue empty: resynchronize (see field doc).
+                self.outstanding = 0;
+            }
         } else {
             unsafe { self.transform.ProcessInput(self.input_id, &sample, 0) }
                 .ctx("ProcessInput")?;
-            self.submitted += 1;
             while self.pull_output()? {}
+            self.outstanding = 0;
         }
         Ok(self.take_ready())
+    }
+
+    /// Non-blocking: returns outputs that became ready since the last call (batched
+    /// like `encode`), or `None`. An output that missed `encode`'s wait is otherwise
+    /// only returned by the next `encode`, so a caller with a static screen (no new
+    /// frames to encode) should call `poll` every ~10 ms so a late frame is not held.
+    pub fn poll(&mut self) -> Result<Option<EncodedFrame>, MediaError> {
+        if self.events.is_some() {
+            self.pump_until(Duration::ZERO, |_| false)?;
+        }
+        Ok(self.take_ready())
+    }
+
+    /// Pretends one submitted frame produced no output (for tests of the resync).
+    #[doc(hidden)]
+    pub fn simulate_missing_output(&mut self) {
+        self.outstanding += 1;
     }
 
     fn hardware(
@@ -480,8 +506,7 @@ impl Encoder {
             output_size: info.cbSize.max(s.width * s.height * 3 / 2),
             need_input: 0,
             ready: VecDeque::new(),
-            submitted: 0,
-            produced: 0,
+            outstanding: 0,
             width: s.width,
             height: s.height,
             fps: s.fps,
@@ -615,7 +640,7 @@ impl Encoder {
                     "ProcessOutput gave no sample".into(),
                 ))?;
                 let frame = self.read_frame(&sample)?;
-                self.produced += 1;
+                self.outstanding = self.outstanding.saturating_sub(1);
                 self.ready.push_back(frame);
                 Ok(true)
             }

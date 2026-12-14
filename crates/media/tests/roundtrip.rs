@@ -150,6 +150,63 @@ fn every_encode_call_returns_its_own_frame() {
 }
 
 #[test]
+fn missing_output_costs_one_wait_then_resyncs() {
+    let _timing = shared();
+    let gpu = Gpu::for_output(0).unwrap();
+    let a = solid_bgra_texture(&gpu, 1280, 720, [0, 0, 255, 255]);
+    let b = solid_bgra_texture(&gpu, 1280, 720, [0, 255, 0, 255]);
+    let mut conv = Nv12Converter::new(&gpu, 1280, 720).unwrap();
+    let mut enc = Encoder::new(&gpu, 1280, 720, 60, 8_000).unwrap();
+    assert!(enc
+        .encode(&conv.convert(&a).unwrap(), true)
+        .unwrap()
+        .is_some());
+    // The MFT "swallowed" a frame: the next call waits once, still returns its frame.
+    enc.simulate_missing_output();
+    assert!(enc
+        .encode(&conv.convert(&b).unwrap(), false)
+        .unwrap()
+        .is_some());
+    // ...and later calls no longer wait OUTPUT_WAIT (40 ms).
+    for i in 0..10 {
+        let src = if i % 2 == 0 { &a } else { &b };
+        let nv12 = conv.convert(src).unwrap();
+        let t = Instant::now();
+        assert!(enc.encode(&nv12, false).unwrap().is_some(), "call {i}");
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(30),
+            "call {i} took {took:?}: counters did not resync"
+        );
+    }
+}
+
+#[test]
+fn poll_returns_none_when_idle() {
+    let _timing = shared();
+    let gpu = Gpu::for_output(0).unwrap();
+    let a = solid_bgra_texture(&gpu, 1280, 720, [0, 0, 255, 255]);
+    let mut conv = Nv12Converter::new(&gpu, 1280, 720).unwrap();
+    let mut enc = Encoder::new(&gpu, 1280, 720, 60, 8_000).unwrap();
+    let t = Instant::now();
+    assert!(enc.poll().unwrap().is_none(), "fresh encoder");
+    for _ in 0..3 {
+        assert!(enc
+            .encode(&conv.convert(&a).unwrap(), false)
+            .unwrap()
+            .is_some());
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            enc.poll().unwrap().is_none(),
+            "everything was already returned"
+        );
+    }
+    let mut sw = Encoder::new_software(&gpu, 1280, 720, 60, 8_000).unwrap();
+    assert!(sw.poll().unwrap().is_none());
+    assert!(t.elapsed() < Duration::from_secs(2), "poll must not block");
+}
+
+#[test]
 fn encoder_reports_hardware_on_this_pc() {
     let _timing = shared();
     // RTX 3070 Ti: NVENC through the MF hardware H.264 MFT.
