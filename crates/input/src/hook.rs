@@ -59,27 +59,128 @@ pub fn should_forward(vk: u32, mods: Mods, mode: u8) -> bool {
     true
 }
 
+fn is_mod(vk: u32) -> bool {
+    matches!(
+        vk,
+        VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+    )
+}
+
+fn is_cas(vk: u32) -> bool {
+    is_mod(vk) && vk != VK_LWIN && vk != VK_RWIN
+}
+
+/// What the hook should do with one keyboard event.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Decision {
+    /// Events to send to the remote, in order.
+    pub forward: Vec<InputEvent>,
+    /// true = let the local OS see the event (CallNextHookEx); false = swallow.
+    pub pass_local: bool,
+    /// The game-mode hotkey (Ctrl+Alt+Shift+G) was pressed.
+    pub hotkey: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fwd {
+    sc: u16,
+    ext: bool,
+    vk: u32,
+    swallowed: bool,
+}
+
+/// Pure per-event state machine behind the hook (no OS calls).
+#[derive(Debug, Default)]
+pub struct KeyState {
+    mods: Mods,
+    /// Keys whose key-down was forwarded; their key-up is forwarded too so the
+    /// remote never has a stuck key.
+    forwarded: Vec<Fwd>,
+    /// G swallowed by the hotkey; its key-up is swallowed as well.
+    hotkey_g_down: bool,
+}
+
+fn key_up(f: &Fwd) -> InputEvent {
+    InputEvent::Key { scancode: f.sc, extended: f.ext, down: false }
+}
+
+impl KeyState {
+    fn track(&mut self, vk: u32, down: bool) {
+        let m = &mut self.mods;
+        match vk {
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => m.shift = down,
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => m.ctrl = down,
+            VK_MENU | VK_LMENU | VK_RMENU => m.alt = down,
+            VK_LWIN | VK_RWIN => m.win = down,
+            _ => {}
+        }
+    }
+
+    /// Key-ups for everything forwarded and still held; clears tracking.
+    /// Called automatically on the first event after the mode drops to 0.
+    pub fn release_forwarded(&mut self) -> Vec<InputEvent> {
+        let v = self.forwarded.iter().map(key_up).collect();
+        self.forwarded.clear();
+        self.mods = Mods::default();
+        self.hotkey_g_down = false;
+        v
+    }
+
+    pub fn on_key(&mut self, mode: u8, vk: u32, scancode: u16, extended: bool, down: bool) -> Decision {
+        let key = Fwd { sc: scancode, ext: extended, vk, swallowed: false };
+        let mut d = Decision { pass_local: true, ..Default::default() };
+        if mode == 0 {
+            // Focus lost / forwarding off: don't leave the remote with held keys.
+            d.forward = self.release_forwarded();
+            self.track(vk, down);
+            return d;
+        }
+        let before = self.mods;
+        self.track(vk, down);
+        if !down {
+            if vk == VK_G && self.hotkey_g_down {
+                self.hotkey_g_down = false;
+                d.pass_local = false;
+                return d;
+            }
+            if let Some(i) = self.forwarded.iter().position(|f| f.sc == key.sc && f.ext == key.ext) {
+                let f = self.forwarded.remove(i);
+                d.forward.push(key_up(&f));
+                d.pass_local = !f.swallowed;
+            }
+            return d;
+        }
+        if vk == VK_G && self.mods.ctrl && self.mods.alt && self.mods.shift {
+            self.hotkey_g_down = true;
+            d.hotkey = true;
+            d.pass_local = false;
+            let (held, rest): (Vec<Fwd>, Vec<Fwd>) = self.forwarded.iter().partition(|f| is_cas(f.vk));
+            d.forward = held.iter().map(key_up).collect();
+            self.forwarded = rest;
+            return d;
+        }
+        let judged = if is_mod(vk) { before } else { self.mods };
+        if should_forward(vk, judged, mode) {
+            let swallowed = !is_mod(vk) || (mode == 2 && (vk == VK_LWIN || vk == VK_RWIN));
+            let f = Fwd { swallowed, ..key };
+            self.forwarded.retain(|g| !(g.sc == f.sc && g.ext == f.ext));
+            self.forwarded.push(f);
+            d.forward.push(InputEvent::Key { scancode, extended, down: true });
+            d.pass_local = !swallowed;
+        }
+        d
+    }
+}
+
 struct HookState {
     tx: Sender<InputEvent>,
     mode: Arc<AtomicU8>,
-    mods: Mods,
-    /// (scancode, extended) pairs whose key-down was forwarded; their key-up
-    /// must be forwarded too so the remote never has a stuck key.
-    forwarded: Vec<(u16, bool)>,
+    keys: KeyState,
+    on_hotkey: Box<dyn Fn() + Send + 'static>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
-}
-
-fn track_mods(m: &mut Mods, vk: u32, down: bool) {
-    match vk {
-        VK_SHIFT | VK_LSHIFT | VK_RSHIFT => m.shift = down,
-        VK_CONTROL | VK_LCONTROL | VK_RCONTROL => m.ctrl = down,
-        VK_MENU | VK_LMENU | VK_RMENU => m.alt = down,
-        VK_LWIN | VK_RWIN => m.win = down,
-        _ => {}
-    }
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -93,34 +194,20 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 let swallow = STATE.with(|s| {
                     let mut s = s.borrow_mut();
                     let Some(st) = s.as_mut() else { return false };
-                    let vk = kb.vkCode;
-                    let key = (kb.scanCode as u16, kb.flags.0 & LLKHF_EXTENDED.0 != 0);
-                    // Modifiers as they were before this event, so a modifier's
-                    // own press is judged without itself counting.
-                    let before = st.mods;
-                    track_mods(&mut st.mods, vk, down);
-                    let fwd = if down {
-                        let mods = if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
-                            before
-                        } else {
-                            st.mods
-                        };
-                        should_forward(vk, mods, st.mode.load(Ordering::Relaxed))
-                    } else {
-                        st.forwarded.contains(&key)
-                    };
-                    if !fwd {
-                        return false;
-                    }
-                    if down {
-                        if !st.forwarded.contains(&key) {
-                            st.forwarded.push(key);
+                    let ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
+                    let mode = st.mode.load(Ordering::Relaxed);
+                    let d = st.keys.on_key(mode, kb.vkCode, kb.scanCode as u16, ext, down);
+                    let mut ok = true;
+                    for ev in d.forward {
+                        if st.tx.send(ev).is_err() {
+                            ok = false;
                         }
-                    } else {
-                        st.forwarded.retain(|k| *k != key);
                     }
-                    let _ = st.tx.send(InputEvent::Key { scancode: key.0, extended: key.1, down });
-                    true
+                    if d.hotkey {
+                        (st.on_hotkey)();
+                    }
+                    // Receiver gone: don't swallow keys nobody will receive.
+                    !d.pass_local && ok
                 });
                 if swallow {
                     return LRESULT(1);
@@ -138,14 +225,24 @@ pub struct KeyboardHook {
 }
 
 impl KeyboardHook {
-    pub fn install(tx: Sender<InputEvent>, mode: Arc<AtomicU8>) -> Result<KeyboardHook, InputError> {
+    /// `on_hotkey` runs on the hook thread when Ctrl+Alt+Shift+G is pressed
+    /// (mode != 0); it must be cheap and non-blocking (e.g. set a flag / send
+    /// on a channel). When the mode drops to 0, keys still held on the remote
+    /// are released on the next keyboard event.
+    pub fn install(
+        tx: Sender<InputEvent>,
+        mode: Arc<AtomicU8>,
+        on_hotkey: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<KeyboardHook, InputError> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
         let thread = std::thread::Builder::new()
             .name("kbd-hook".into())
             .spawn(move || unsafe {
-                STATE.with(|s| {
-                    *s.borrow_mut() = Some(HookState { tx, mode, mods: Mods::default(), forwarded: Vec::new() })
-                });
+                STATE.with(|s| *s.borrow_mut() = Some(HookState { tx, mode, keys: KeyState::default(), on_hotkey }));
+                // Force creation of this thread's message queue before signalling
+                // ready, so PostThreadMessageW from Drop can't fail.
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
                 let hmod = GetModuleHandleW(None).ok().map(|h| h.into());
                 let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
                     Ok(h) => h,
@@ -155,7 +252,6 @@ impl KeyboardHook {
                     }
                 };
                 let _ = ready_tx.send(Ok(GetCurrentThreadId()));
-                let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -177,11 +273,12 @@ impl KeyboardHook {
 
 impl Drop for KeyboardHook {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok() };
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // If the post failed the thread would never exit; don't hang on join.
+            if posted {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -224,7 +321,7 @@ mod tests {
     #[test]
     fn install_and_drop_hook() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let hook = KeyboardHook::install(tx, Arc::new(AtomicU8::new(0))).unwrap();
+        let hook = KeyboardHook::install(tx, Arc::new(AtomicU8::new(0)), Box::new(|| {})).unwrap();
         drop(hook);
     }
     #[test]
@@ -236,5 +333,67 @@ mod tests {
     fn ctrl_alt_del_not_forwarded() {
         let m = Mods { ctrl: true, alt: true, ..NONE };
         assert!(!should_forward(VK_DELETE, m, 2));
+    }
+
+    const VK_LMENU: u32 = 0xA4;
+    const VK_LCONTROL: u32 = 0xA2;
+    const VK_LSHIFT: u32 = 0xA0;
+    const SC_ALT: u16 = 0x38;
+    const SC_TAB: u16 = 0x0F;
+
+    fn key(sc: u16, down: bool) -> InputEvent {
+        InputEvent::Key { scancode: sc, extended: false, down }
+    }
+
+    #[test]
+    fn mode1_alt_tab_alt_forwarded_and_local_tab_local_only() {
+        let mut k = KeyState::default();
+        let d = k.on_key(1, VK_LMENU, SC_ALT, false, true);
+        assert_eq!(d.forward, vec![key(SC_ALT, true)]);
+        assert!(d.pass_local);
+        let d = k.on_key(1, VK_TAB, SC_TAB, false, true);
+        assert!(d.forward.is_empty());
+        assert!(d.pass_local);
+        let d = k.on_key(1, VK_LMENU, SC_ALT, false, false);
+        assert_eq!(d.forward, vec![key(SC_ALT, false)]);
+        assert!(d.pass_local);
+    }
+
+    #[test]
+    fn hotkey_swallows_g_and_releases_modifiers() {
+        let mut k = KeyState::default();
+        for (vk, sc) in [(VK_LCONTROL, 0x1D), (VK_LMENU, SC_ALT), (VK_LSHIFT, 0x2A)] {
+            let d = k.on_key(1, vk, sc, false, true);
+            assert!(d.pass_local && d.forward == vec![key(sc, true)]);
+        }
+        let d = k.on_key(1, VK_G, 0x22, false, true);
+        assert!(d.hotkey);
+        assert!(!d.pass_local);
+        assert_eq!(d.forward, vec![key(0x1D, false), key(SC_ALT, false), key(0x2A, false)]);
+        let d = k.on_key(1, VK_G, 0x22, false, false);
+        assert!(!d.pass_local && d.forward.is_empty() && !d.hotkey);
+        // Later modifier releases were already sent to the remote; local only.
+        let d = k.on_key(1, VK_LCONTROL, 0x1D, false, false);
+        assert!(d.pass_local && d.forward.is_empty());
+    }
+
+    #[test]
+    fn mode2_win_forwarded_not_local() {
+        let mut k = KeyState::default();
+        let d = k.on_key(2, VK_LWIN, 0x5B, true, true);
+        assert_eq!(d.forward, vec![InputEvent::Key { scancode: 0x5B, extended: true, down: true }]);
+        assert!(!d.pass_local);
+        let d = k.on_key(2, VK_LWIN, 0x5B, true, false);
+        assert!(!d.pass_local && d.forward.len() == 1);
+    }
+
+    #[test]
+    fn mode_drop_to_zero_releases_forwarded() {
+        let mut k = KeyState::default();
+        k.on_key(1, VK_A, 0x1E, false, true);
+        let d = k.on_key(0, VK_A, 0x1E, false, false);
+        assert_eq!(d.forward, vec![key(0x1E, false)]);
+        assert!(d.pass_local);
+        assert!(k.release_forwarded().is_empty());
     }
 }

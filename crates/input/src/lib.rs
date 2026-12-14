@@ -4,7 +4,7 @@ pub mod hook;
 pub mod inject;
 pub mod map;
 
-pub use hook::{should_forward, KeyboardHook, Mods};
+pub use hook::{should_forward, Decision, KeyState, KeyboardHook, Mods};
 pub use inject::Injector;
 pub use map::{abs_to_sendinput, view_to_abs, Rect};
 
