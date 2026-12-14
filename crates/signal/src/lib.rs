@@ -141,4 +141,42 @@ mod tests {
         .expect("closed");
         assert_eq!(r, b"ping");
     }
+
+    /// Many concurrent subscribes (> request-channel capacity) must not deadlock.
+    /// Public brokers throttle/refuse some subscriptions, so only liveness and
+    /// "something delivered" are asserted, not every message.
+    #[tokio::test]
+    #[ignore]
+    async fn mqtt_live_many_topics() {
+        let brokers = default_brokers();
+        let a = MqttSignal::connect(&brokers).await.unwrap();
+        let b = MqttSignal::connect(&brokers).await.unwrap();
+        let base = format!("remote-test/{:016x}", rand::random::<u64>());
+        timeout(Duration::from_secs(30), async {
+            let mut handles = Vec::new();
+            for i in 0..150u8 {
+                let b = b.clone();
+                let t = format!("{base}/{i}");
+                handles.push(tokio::spawn(async move { b.subscribe(&t).await.unwrap() }));
+            }
+            let mut rxs = Vec::new();
+            for h in handles {
+                rxs.push(h.await.unwrap());
+            }
+            for i in 0..150u8 {
+                a.publish(&format!("{base}/{i}"), vec![i]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut got = 0;
+            for (i, rx) in rxs.iter_mut().enumerate() {
+                if let Ok(v) = rx.try_recv() {
+                    assert_eq!(v, vec![i as u8]);
+                    got += 1;
+                }
+            }
+            assert!(got >= 1, "nothing delivered");
+        })
+        .await
+        .expect("timeout (deadlock?)");
+    }
 }

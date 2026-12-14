@@ -34,8 +34,12 @@ struct Inner {
     client: StdMutex<AsyncClient>,
     subs: StdMutex<Subs>,
     /// One entry per SUBSCRIBE sent, in order; SUBACKs are matched FIFO.
-    /// The lock is held while sending SUBSCRIBE so queue order == wire order.
-    waiters: Mutex<VecDeque<oneshot::Sender<()>>>,
+    /// Never held across an await, so the event-loop task can always take it.
+    waiters: StdMutex<VecDeque<oneshot::Sender<()>>>,
+    /// Serializes "push waiter + send SUBSCRIBE" so queue order == wire order.
+    /// Only user-facing tasks take it, never the event-loop task, so a full
+    /// request channel can always be drained by the poller.
+    sub_gate: Mutex<()>,
 }
 
 pub struct MqttSignal {
@@ -118,18 +122,21 @@ impl Inner {
     }
 
     /// After (re)connecting: drop stale waiters and subscribe every known topic again.
-    async fn resubscribe_all(&self, client: &AsyncClient) {
+    /// Runs in its own task (not the poller) so awaiting a full request channel is safe.
+    async fn resubscribe_all(self: Arc<Self>, client: AsyncClient) {
+        let _gate = self.sub_gate.lock().await;
         let topics: Vec<String> = {
             let mut subs = self.subs.lock().unwrap();
             subs.retain(|_, v| !v.is_empty());
             subs.keys().cloned().collect()
         };
-        let mut w = self.waiters.lock().await;
-        w.clear();
+        self.waiters.lock().unwrap().clear();
         for t in topics {
-            let (tx, _rx) = oneshot::channel();
-            w.push_back(tx); // dummy waiter swallows the SUBACK
-            let _ = client.subscribe(t, QoS::AtLeastOnce).await;
+            let (tx, _rx) = oneshot::channel::<()>();
+            self.waiters.lock().unwrap().push_back(tx); // dummy waiter swallows the SUBACK
+            if client.subscribe(t, QoS::AtLeastOnce).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -139,7 +146,8 @@ async fn run(inner: Arc<Inner>, brokers: Vec<BrokerAddr>, mut el: EventLoop) {
         match el.poll().await {
             Ok(Event::Incoming(Packet::Publish(p))) => inner.dispatch(&p.topic, &p.payload),
             Ok(Event::Incoming(Packet::SubAck(_))) => {
-                if let Some(tx) = inner.waiters.lock().await.pop_front() {
+                let w = inner.waiters.lock().unwrap().pop_front();
+                if let Some(tx) = w {
                     let _ = tx.send(());
                 }
             }
@@ -151,7 +159,7 @@ async fn run(inner: Arc<Inner>, brokers: Vec<BrokerAddr>, mut el: EventLoop) {
                         Ok((client, new_el)) => {
                             el = new_el;
                             *inner.client.lock().unwrap() = client.clone();
-                            inner.resubscribe_all(&client).await;
+                            tokio::spawn(inner.clone().resubscribe_all(client));
                             break;
                         }
                         Err(_) => tokio::time::sleep(RETRY_PAUSE).await,
@@ -172,7 +180,8 @@ impl MqttSignal {
         let inner = Arc::new(Inner {
             client: StdMutex::new(client),
             subs: StdMutex::new(HashMap::new()),
-            waiters: Mutex::new(VecDeque::new()),
+            waiters: StdMutex::new(VecDeque::new()),
+            sub_gate: Mutex::new(()),
         });
         let task = tokio::spawn(run(inner.clone(), brokers.to_vec(), el));
         Ok(Arc::new(MqttSignal { inner, task }))
@@ -207,15 +216,17 @@ impl Signal for MqttSignal {
         if already {
             return Ok(rx); // broker subscription already active
         }
-        let (ack_tx, ack_rx) = oneshot::channel();
+        let (ack_tx, ack_rx) = oneshot::channel::<()>();
         {
-            let mut w = self.inner.waiters.lock().await;
-            w.push_back(ack_tx);
+            let _gate = self.inner.sub_gate.lock().await;
+            self.inner.waiters.lock().unwrap().push_back(ack_tx);
             self.client()
                 .subscribe(topic, QoS::AtLeastOnce)
                 .await
                 .map_err(|_| SignalError::Closed)?;
         }
+        // Any SUBACK (or the timeout) releases us; reason codes are not inspected because
+        // public brokers may answer out of order, which would misattribute failures.
         let _ = timeout(SUBACK_TIMEOUT, ack_rx).await;
         Ok(rx)
     }
