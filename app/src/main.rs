@@ -10,6 +10,7 @@ mod clipsync;
 mod helper;
 mod hosts;
 mod hostside;
+mod kbdhook;
 mod logfile;
 mod mode;
 mod render;
@@ -205,6 +206,10 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--service") {
         std::process::exit(service::run());
+    }
+    if args.iter().any(|a| a == kbdhook::ARG) {
+        // The viewer's keyboard hook, in a window-less process of its own.
+        std::process::exit(kbdhook::run_child());
     }
     if args.iter().any(|a| a == "--user-helper") {
         // No window, no single-instance mutex: one helper per host session.

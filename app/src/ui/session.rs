@@ -12,7 +12,8 @@ use super::transfers::{label_of, Transfers};
 use crate::log;
 use crate::render;
 use eframe::egui;
-use input::{Hotkey, KeyboardHook};
+use crate::kbdhook::HookProcess;
+use input::Hotkey;
 use proto::{features, InputEvent, MonitorInfo, MouseBtn, StreamKind};
 use crate::clipsync::ClipBridge;
 use session::{EndReason, Streams, ViewerSession};
@@ -66,19 +67,17 @@ pub fn hook_missed(key: egui::Key) -> bool {
     !matches!(key, egui::Key::Tab | egui::Key::Escape | egui::Key::Delete)
 }
 
-/// Installs the low-level keyboard hook: keys go to `tx`, hotkeys set bits in
+/// Starts the keyboard hook process: keys go to `tx`, hotkeys set bits in
 /// `hotkeys` and wake the window.
 fn install_hook(
     tx: &std::sync::mpsc::Sender<InputEvent>,
-    mode: &Arc<AtomicU8>,
     hotkeys: &Arc<AtomicU8>,
     ctx: &egui::Context,
     viewport: egui::ViewportId,
-) -> Option<KeyboardHook> {
+) -> Option<HookProcess> {
     let (hk, hk_ctx) = (hotkeys.clone(), ctx.clone());
-    match KeyboardHook::install(
+    match HookProcess::start(
         tx.clone(),
-        mode.clone(),
         Box::new(move |h| {
             hk.fetch_or(hotkey_bit(h), Ordering::SeqCst);
             hk_ctx.request_repaint_of(viewport);
@@ -92,14 +91,8 @@ fn install_hook(
     }
 }
 
-fn log_key_stats(hook: &KeyboardHook, why: &str) {
-    let st = hook.stats();
-    log!(
-        "viewer: keyboard {why}: {} key event(s) seen ({} from another program), {} sent",
-        st.seen.load(Ordering::Relaxed),
-        st.injected.load(Ordering::Relaxed),
-        st.forwarded.load(Ordering::Relaxed)
-    );
+fn log_key_stats(hook: &mut HookProcess, why: &str) {
+    log!("viewer: keyboard {why}: {}", hook.stats_line());
 }
 /// egui scrolls ~50 points per wheel notch for pixel deltas.
 const POINTS_PER_NOTCH: f32 = 50.0;
@@ -261,10 +254,10 @@ struct Inner {
     session: Option<Arc<ViewerSession>>,
     /// Clipboard sync with the host (ends with the session or the window).
     clip: Option<ClipBridge>,
-    hook: Option<KeyboardHook>,
+    /// The keyboard hook (a child process, see [`crate::kbdhook`]).
+    hook: Option<HookProcess>,
     /// The hook's sender (kept to reinstall a hook that stopped catching keys).
     key_tx: Option<std::sync::mpsc::Sender<InputEvent>>,
-    mode: Arc<AtomicU8>,
     /// Mode of the previous pass (keys reaching the window count as missed only
     /// when the hook already had them in the pass before).
     prev_mode: u8,
@@ -326,7 +319,6 @@ impl SessionWindow {
         }));
 
         // Keyboard: hook -> forwarding thread -> session (no wait for a UI pass).
-        let mode = Arc::new(AtomicU8::new(0));
         let hotkeys = Arc::new(AtomicU8::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
         let weak: Weak<ViewerSession> = Arc::downgrade(&session);
@@ -340,7 +332,7 @@ impl SessionWindow {
                     }
                 }
             });
-        let hook = install_hook(&tx, &mode, &hotkeys, ctx, viewport);
+        let hook = install_hook(&tx, &hotkeys, ctx, viewport);
         let (sent_tx, sent_rx) = mpsc::channel();
         let (picked_tx, picked_rx) = mpsc::channel();
         let inner = Inner {
@@ -360,7 +352,6 @@ impl SessionWindow {
             clip,
             hook,
             key_tx: Some(tx),
-            mode,
             prev_mode: 0,
             hotkeys,
             hook_reinstalled: None,
@@ -426,11 +417,11 @@ impl Inner {
         self.transfers.cancel_all();
         self.pending.clear();
         self.release_held();
-        self.mode.store(0, Ordering::SeqCst);
         drop(self.clip.take());
-        if let Some(h) = self.hook.take() {
-            log_key_stats(&h, "at the end");
-            drop(h); // joins the hook thread; the forwarder then ends
+        if let Some(mut h) = self.hook.take() {
+            h.set_mode(0);
+            log_key_stats(&mut h, "at the end");
+            drop(h); // ends the hook process; the forwarder then ends
         }
         self.key_tx = None;
         if let Some(s) = self.session.take() {
@@ -531,18 +522,20 @@ impl Inner {
                 missed = true;
             }
         }
+        let dead = self.hook.as_mut().is_none_or(|h| !h.alive());
         let due = self.hook_reinstalled.is_none_or(|t| t.elapsed() >= HOOK_REINSTALL_GAP);
-        if !missed || !due {
+        if !(missed || dead) || !due {
             return;
         }
         self.hook_reinstalled = Some(Instant::now());
-        if let Some(old) = self.hook.take() {
-            log_key_stats(&old, "hook missed keys");
+        if let Some(mut old) = self.hook.take() {
+            log_key_stats(&mut old, if dead { "hook process ended" } else { "hook missed keys" });
         }
         if let Some(tx) = &self.key_tx {
-            self.hook = install_hook(tx, &self.mode, &self.hotkeys, ui.ctx(), self.viewport);
-            if self.hook.is_some() {
-                log!("viewer: keyboard hook reinstalled");
+            self.hook = install_hook(tx, &self.hotkeys, ui.ctx(), self.viewport);
+            if let Some(h) = &mut self.hook {
+                h.set_mode(mode);
+                log!("viewer: keyboard hook restarted");
             }
         }
     }
@@ -771,7 +764,9 @@ impl Inner {
             (true, false) => 1,
             (true, true) => 2,
         };
-        self.mode.store(mode, Ordering::SeqCst);
+        if let Some(h) = &mut self.hook {
+            h.set_mode(mode);
+        }
         self.check_hook(ui, mode);
         if !focused && self.game {
             // Alt+Tab etc. away from game mode: give the cursor back.
