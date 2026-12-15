@@ -1,5 +1,6 @@
 //! `remote.exe`: home screen, one-time approval dialog and session windows.
 //! `remote.exe --agent [--stop-handle <n>]`: the windowless host role.
+//! `remote.exe --service`: the `RemoteDesktopHost` service (started by the SCM).
 #![windows_subsystem = "windows"]
 
 mod agent;
@@ -9,6 +10,7 @@ mod hostside;
 mod logfile;
 mod mode;
 mod render;
+mod service;
 mod state;
 mod ui;
 
@@ -159,6 +161,9 @@ fn stop_handle_arg(args: &[String]) -> Option<isize> {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--service") {
+        std::process::exit(service::run());
+    }
     if args.iter().any(|a| a == "--agent") {
         // No window, no UI single-instance mutex (the pipe name is the agent's guard).
         std::process::exit(agent::run(stop_handle_arg(&args)));
