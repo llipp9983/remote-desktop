@@ -91,6 +91,8 @@ pub enum AppEvent {
     ServiceDown,
     /// Service mode: the agent speaks another protocol version; retrying stopped.
     ServiceVersionMismatch,
+    /// Service mode, not connected for a while: why (`None` = nothing to say).
+    ServiceHint(Option<&'static str>),
 }
 
 /// Shown where the network error goes when the agent is a different version.
@@ -349,6 +351,7 @@ impl AppState {
                     if let HostLink::Service { tx, .. } = &mut self.host {
                         *tx = Some(client);
                     }
+                    self.service_error = None;
                 }
                 AppEvent::ServiceStatus(s) => {
                     if let HostLink::Service { status, .. } = &mut self.host {
@@ -363,6 +366,9 @@ impl AppState {
                 }
                 AppEvent::ServiceVersionMismatch => {
                     self.service_error = Some(SERVICE_VERSION_MISMATCH.to_string());
+                }
+                AppEvent::ServiceHint(hint) => {
+                    self.service_error = hint.map(str::to_string);
                 }
             }
         }

@@ -18,6 +18,37 @@ use uuid::Uuid;
 
 /// How often service mode tries the control pipe again.
 const SERVICE_RETRY: Duration = Duration::from_secs(1);
+/// How long service mode waits quietly before explaining why it cannot connect.
+const SERVICE_HINT_AFTER: Duration = Duration::from_secs(5);
+
+/// Shown when the service is installed but not running (stopped, or given up by
+/// the SCM after repeated failures).
+pub const SERVICE_OFF: &str =
+    "원격 서비스가 꺼져 있습니다. 컴퓨터를 다시 시작하거나 설치 파일을 다시 실행하세요.";
+/// Shown when the pipe's server is not the service's agent (trust check failed).
+pub const SERVICE_UNTRUSTED: &str = "원격 서비스를 확인할 수 없습니다. 설치 파일을 다시 실행해 주세요.";
+
+/// What to tell the user while service mode is not connected: nothing until it
+/// has `waited_long` (down for [`SERVICE_HINT_AFTER`]: the agent may just be
+/// starting); then [`SERVICE_OFF`] if the service is not running,
+/// [`SERVICE_UNTRUSTED`] if it runs but the last attempt failed the trust check
+/// (`PermissionDenied`), and nothing while it runs and its agent is merely not
+/// up yet.
+pub fn service_hint(
+    waited_long: bool,
+    service_running: bool,
+    last_error: Option<std::io::ErrorKind>,
+) -> Option<&'static str> {
+    if !waited_long {
+        None
+    } else if !service_running {
+        Some(SERVICE_OFF)
+    } else if last_error == Some(std::io::ErrorKind::PermissionDenied) {
+        Some(SERVICE_UNTRUSTED)
+    } else {
+        None
+    }
+}
 
 pub struct UiApprover {
     pub tx: Sender<AppEvent>,
@@ -58,12 +89,31 @@ impl link::Approver for UiApprover {
 /// forwards status as [`AppEvent::ServiceStatus`] and approval prompts as
 /// [`AppEvent::Approval`], and sends the dialog's answer back over the pipe.
 /// A prompt the agent closes, or any prompt when the pipe goes away, drops its
-/// reply receiver, so `AppState::poll` removes the dialog.
+/// reply receiver, so `AppState::poll` removes the dialog. While it cannot
+/// connect it sends [`AppEvent::ServiceHint`] when [`service_hint`] changes.
 pub async fn service_link(
     name: String,
     dev_override: bool,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
+) {
+    // A development pipe has no service behind it: never "off".
+    let running: Arc<dyn Fn() -> bool + Send + Sync> = if dev_override {
+        Arc::new(|| true)
+    } else {
+        Arc::new(|| control::service_running(control::SERVICE_NAME))
+    };
+    service_link_with(name, dev_override, tx, ctx, SERVICE_HINT_AFTER, running).await
+}
+
+/// [`service_link`] with the hint delay and the service check injected (tests).
+async fn service_link_with(
+    name: String,
+    dev_override: bool,
+    tx: Sender<AppEvent>,
+    ctx: egui::Context,
+    hint_after: Duration,
+    running: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     let send = |ev: AppEvent| {
         let ok = tx.send(ev).is_ok();
@@ -71,11 +121,15 @@ pub async fn service_link(
         ok
     };
     let mut last_error: Option<String> = None;
+    // Since when the link is down, and the hint the UI shows now.
+    let mut down_since = Instant::now();
+    let mut shown: Option<&'static str> = None;
     loop {
         match ControlClient::connect(&name, dev_override).await {
             Ok((client, mut rx)) => {
                 log!("ui: connected to the host service ({name})");
                 last_error = None;
+                shown = None; // ServiceUp clears it in the UI
                 let client = Arc::new(client);
                 if !send(AppEvent::ServiceUp(client.clone())) {
                     return; // the UI is gone
@@ -135,6 +189,7 @@ pub async fn service_link(
                     t.abort();
                 }
                 drop(client);
+                down_since = Instant::now();
                 log!("ui: host service connection closed");
                 if !send(AppEvent::ServiceDown) {
                     return;
@@ -145,6 +200,26 @@ pub async fn service_link(
                 }
             }
             Err(e) => {
+                let kind = e.kind();
+                let waited_long = down_since.elapsed() >= hint_after;
+                let hint = if waited_long {
+                    let running = running.clone();
+                    let up = tokio::task::spawn_blocking(move || running())
+                        .await
+                        .unwrap_or(true);
+                    service_hint(true, up, Some(kind))
+                } else {
+                    None
+                };
+                if hint != shown {
+                    if let Some(h) = hint {
+                        log!("ui: {h}");
+                    }
+                    shown = hint;
+                    if !send(AppEvent::ServiceHint(hint)) {
+                        return;
+                    }
+                }
                 // Logged once per kind of failure, not every second.
                 let e = e.to_string();
                 if last_error.as_ref() != Some(&e) {
@@ -206,6 +281,7 @@ mod tests {
             AppEvent::ServiceStatus(_) => "ServiceStatus",
             AppEvent::ServiceDown => "ServiceDown",
             AppEvent::Approval(_) => "Approval",
+            AppEvent::ServiceHint(_) => "ServiceHint",
             _ => "other",
         }
     }
@@ -237,6 +313,59 @@ mod tests {
         match next(rx, Duration::from_secs(3)).await {
             AppEvent::Approval(r) => r,
             ev => panic!("expected Approval, got {}", kind(&ev)),
+        }
+    }
+
+    #[test]
+    fn service_hint_rules() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let (soon, late) = (false, true);
+        // The first seconds: no hint whatever happens (the agent may be starting).
+        assert_eq!(service_hint(soon, false, Some(NotFound)), None);
+        assert_eq!(service_hint(soon, true, Some(PermissionDenied)), None);
+        // Service not running: the "off" hint, whatever the last error was.
+        assert_eq!(service_hint(late, false, Some(NotFound)), Some(SERVICE_OFF));
+        assert_eq!(service_hint(late, false, None), Some(SERVICE_OFF));
+        assert_eq!(service_hint(late, false, Some(PermissionDenied)), Some(SERVICE_OFF));
+        // Running, but the pipe's server failed the trust check.
+        assert_eq!(service_hint(late, true, Some(PermissionDenied)), Some(SERVICE_UNTRUSTED));
+        // Running and the pipe not there yet (agent restarting): keep waiting quietly.
+        assert_eq!(service_hint(late, true, Some(NotFound)), None);
+        assert_eq!(service_hint(late, true, None), None);
+    }
+
+    #[tokio::test]
+    async fn stopped_service_and_untrusted_server_are_reported() {
+        let name = pipe();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = running.clone();
+        tokio::spawn(service_link_with(
+            name.clone(),
+            false,
+            tx,
+            egui::Context::default(),
+            Duration::from_millis(300),
+            Arc::new(move || r.load(Ordering::SeqCst)),
+        ));
+        match next(&rx, Duration::from_secs(3)).await {
+            AppEvent::ServiceHint(Some(m)) => assert_eq!(m, SERVICE_OFF),
+            ev => panic!("expected the off hint, got {}", kind(&ev)),
+        }
+        // Not sent again every second.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(rx.try_recv().is_err(), "hint repeated");
+        // The service runs again (its agent not up yet): the hint goes away.
+        running.store(true, Ordering::SeqCst);
+        match next(&rx, Duration::from_secs(3)).await {
+            AppEvent::ServiceHint(None) => {}
+            ev => panic!("expected the hint cleared, got {}", kind(&ev)),
+        }
+        // A pipe server that is not the service's agent: refused, and said so.
+        let (_server, _cmds) = ControlServer::bind(&name, console()).unwrap();
+        match next(&rx, Duration::from_secs(3)).await {
+            AppEvent::ServiceHint(Some(m)) => assert_eq!(m, SERVICE_UNTRUSTED),
+            ev => panic!("expected the untrusted hint, got {}", kind(&ev)),
         }
     }
 
