@@ -8,14 +8,30 @@
 
 ## 설치
 
-`dist\RemoteSetup.exe`를 실행합니다. 관리자 권한은 필요 없습니다.
+`dist\RemoteSetup.exe`를 실행합니다. 처음 한 번 관리자 승인(UAC 창)이 필요합니다.
 
-- 설치 위치: `%LOCALAPPDATA%\Programs\Remote`
-- 로그인하면 자동으로 실행됩니다 (창은 최소화된 채로).
-- 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.
+- 설치 위치: `%ProgramFiles%\Remote` (컴퓨터 전체에 설치)
+- "원격 호스트" 서비스가 부팅할 때 자동으로 시작됩니다. 그래서 로그인하기 전의 로그인 화면, 잠금 화면, UAC 창에서도 다른 PC에서 보고 조작할 수 있습니다.
+- 접속 중 뷰어의 [Ctrl+Alt+Del] 버튼으로 상대 PC에 Ctrl+Alt+Del을 보낼 수 있습니다 (상대 PC에 이 버전이 설치되어 있어야 합니다).
+- 로그인하면 원격 창이 최소화된 채로 열립니다. 시작 메뉴와 바탕 화면에 바로 가기도 만듭니다.
+- 예전(사용자별) 설치가 있으면 자동으로 정리하고, 코드와 등록한 기기는 그대로 유지합니다.
 - 다시 실행하면 업데이트합니다 (실행 중인 원격은 닫았다가 다시 켭니다).
-- 제거: Windows 설정 → 앱 → "원격". 등록 정보(`%APPDATA%\Remote`)를 지울지는 제거할 때 묻습니다.
+- 제거: Windows 설정 → 앱 → "원격". 등록 정보(`%ProgramData%\Remote`, `%APPDATA%\Remote`)를 지울지는 제거할 때 묻습니다.
 - 자동 설치/제거: `RemoteSetup.exe --silent`, `uninstall.exe --uninstall --silent`.
+- SmartScreen이나 Defender가 막으면 "추가 정보 → 실행"을 누르거나, 설치 파일과 설치 폴더를 Defender 제외 목록에 추가하세요.
+- 설치하지 않고 `remote.exe`만 실행하면 로그인 전 화면과 Ctrl+Alt+Del은 안 됩니다.
+
+설치 후 확인 방법은 `docs/manual-tests/phase3-service.md`에 있습니다.
+
+## 개발
+
+관리자 권한 없이도 에이전트와 화면을 한 PC에서 돌려 볼 수 있습니다 (서비스·로그인 화면은 제외).
+
+```powershell
+$env:REMOTE_DATA_DIR = "D:\rt\agent"; $env:REMOTE_PIPE_NAME = "\\.\pipe\remote-dev"
+cargo run -p app -- --agent      # 한 창에서
+cargo run -p app                  # 다른 창에서 (같은 환경 변수를 설정)
+```
 
 ## 빌드
 
