@@ -3,6 +3,10 @@
 //! `SendSAS` (sas.dll) only works from a process running as LocalSystem (or a
 //! service), and only when the `SoftwareSASGeneration` policy allows it (the
 //! installer sets it). It returns nothing, so success can only be checked by eye.
+//!
+//! Called from the agent (LocalSystem, but in the user's session) it did
+//! nothing: under the service the agent instead sets the service's request
+//! event ([`set_request_event`]) and the service calls `SendSAS` itself.
 use windows::core::{s, w, BOOL};
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE};
 use windows::Win32::Security::{
@@ -13,6 +17,27 @@ use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// The service's Ctrl+Alt+Del request event (`--sas-handle`), if any.
+static REQUEST_EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+/// Under the service: Ctrl+Alt+Del is asked of the service through `handle`.
+pub fn set_request_event(handle: isize) {
+    let _ = REQUEST_EVENT.set(handle);
+}
+
+/// Ctrl+Alt+Del on this PC: through the service when the agent runs under it,
+/// else `SendSAS` here. `Ok` says what was done, for the log.
+pub fn request_sas() -> Result<&'static str, String> {
+    match REQUEST_EVENT.get() {
+        Some(&h) => unsafe {
+            windows::Win32::System::Threading::SetEvent(HANDLE(h as *mut _))
+                .map(|_| "asked the service")
+                .map_err(|e| format!("signal the service: {e}"))
+        },
+        None => send_sas().map(|_| "sent"),
+    }
+}
 
 /// Large enough for any SID (SECURITY_MAX_SID_SIZE = 68).
 const MAX_SID: usize = 68;

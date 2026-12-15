@@ -251,6 +251,12 @@ fn serve(setup: Result<(), String>) -> windows_service::Result<()> {
                             let _ = spawn::stop_agent(agent, grace);
                             sup.on_exited(now);
                         } else {
+                            if let Err(e) = spawn::on_sas(&agent, || match crate::sas::send_sas() {
+                                Ok(()) => log!("service: Ctrl+Alt+Del sent"),
+                                Err(e) => log!("service: Ctrl+Alt+Del failed: {e}"),
+                            }) {
+                                log!("service: cannot watch for Ctrl+Alt+Del requests: {e}");
+                            }
                             sup.on_started(session, now);
                             current = Some(Running {
                                 agent,

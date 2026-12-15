@@ -185,6 +185,12 @@ fn stop_handle_arg(args: &[String]) -> Option<isize> {
     args.get(i + 1)?.parse().ok()
 }
 
+/// `--sas-handle <n>`: the service's Ctrl+Alt+Del request event (inherited).
+fn sas_handle_arg(args: &[String]) -> Option<isize> {
+    let i = args.iter().position(|a| a == "--sas-handle")?;
+    args.get(i + 1)?.parse().ok()
+}
+
 /// Portable host (the only one, by the single-instance mutex): removes
 /// staging folders a killed receive left on the Desktop, off the UI thread.
 /// (Service mode: the user helper does it.)
@@ -221,6 +227,9 @@ fn main() -> eframe::Result {
     }
     if args.iter().any(|a| a == "--agent") {
         // No window, no UI single-instance mutex (the pipe name is the agent's guard).
+        if let Some(h) = sas_handle_arg(&args) {
+            sas::set_request_event(h);
+        }
         std::process::exit(agent::run(stop_handle_arg(&args)));
     }
     set_dpi_awareness();

@@ -23,7 +23,7 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::{
     CreateEventW, CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
     GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
-    SetEvent, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
+    SetEvent, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW,
@@ -38,6 +38,9 @@ const AFTER_KILL: Duration = Duration::from_secs(1);
 pub struct Agent {
     pub process: HANDLE,
     pub stop_event: HANDLE,
+    /// Auto-reset event the agent sets to ask for Ctrl+Alt+Del: `SendSAS` works
+    /// from the service, not from a LocalSystem process in a user session.
+    pub sas_event: HANDLE,
     pub session: u32,
 }
 
@@ -46,6 +49,7 @@ impl Drop for Agent {
         unsafe {
             let _ = CloseHandle(self.process);
             let _ = CloseHandle(self.stop_event);
+            let _ = CloseHandle(self.sas_event);
         }
     }
 }
@@ -247,9 +251,9 @@ fn launch(l: &Launch) -> windows::core::Result<HANDLE> {
     }
 }
 
-/// Starts `"<this exe>" --agent --stop-handle <n>` in `session` as LocalSystem on
-/// `winsta0\default`, inside `job`. `<n>` is an unnamed manual-reset event,
-/// inherited by the agent only (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): no other
+/// Starts `"<this exe>" --agent --stop-handle <n> --sas-handle <m>` in `session` as LocalSystem on
+/// `winsta0\default`, inside `job`. `<n>` is an unnamed manual-reset event (stop),
+/// `<m>` an auto-reset one (Ctrl+Alt+Del, see [`on_sas`]); both inherited by the agent only (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): no other
 /// inheritable handle of the service leaks into it.
 pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
     let exe = std::env::current_exe().map_err(windows::core::Error::from)?;
@@ -294,17 +298,22 @@ pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
             bInheritHandle: true.into(),
         };
         let event = Owned(CreateEventW(Some(&inherit), true, false, None)?);
+        // Auto-reset: one Ctrl+Alt+Del request per set (see `on_sas`).
+        let sas = Owned(CreateEventW(Some(&inherit), false, false, None)?);
 
         let mut env = std::ptr::null_mut();
         CreateEnvironmentBlock(&mut env, Some(token.0), false)?;
         let env = EnvBlock(env);
 
-        let args = format!("--agent --stop-handle {}", event.0 .0 as isize);
+        let args = format!(
+            "--agent --stop-handle {} --sas-handle {}",
+            event.0 .0 as isize, sas.0 .0 as isize
+        );
         let process = launch(&Launch {
             token: Some(token.0),
             exe: &exe,
             args: &args,
-            inherit: &[event.0],
+            inherit: &[event.0, sas.0],
             env: Some(env.0),
             desktop: Some("winsta0\\default"),
             job,
@@ -312,6 +321,7 @@ pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
         Ok(Agent {
             process,
             stop_event: event.release(),
+            sas_event: sas.release(),
             session,
         })
     }
@@ -527,6 +537,47 @@ pub fn stop_agent(a: Agent, grace: Duration) -> Option<u32> {
 /// Runs `on_exit(exit code)` on a new thread once the agent process ends. The
 /// thread waits on its own duplicate of the process handle, so the [`Agent`] may
 /// be stopped and dropped meanwhile.
+/// Calls `on_sas` each time the agent sets its Ctrl+Alt+Del event, on a
+/// thread of its own, until the agent exits.
+pub fn on_sas(a: &Agent, on_sas: impl Fn() + Send + 'static) -> std::io::Result<()> {
+    let dup = |h: HANDLE| -> std::io::Result<isize> {
+        let mut d = HANDLE::default();
+        unsafe {
+            DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &mut d, 0, false, DUPLICATE_SAME_ACCESS)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(d.0 as isize)
+    };
+    let event = dup(a.sas_event)?;
+    let process = match dup(a.process) {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe {
+                let _ = CloseHandle(HANDLE(event as *mut _));
+            }
+            return Err(e);
+        }
+    };
+    let spawned = std::thread::Builder::new().name("agent-sas".into()).spawn(move || {
+        let (event, process) = (Owned(HANDLE(event as *mut _)), Owned(HANDLE(process as *mut _)));
+        loop {
+            let r = unsafe { WaitForMultipleObjects(&[event.0, process.0], false, INFINITE) };
+            if r != WAIT_OBJECT_0 {
+                break; // the agent exited (or the wait failed)
+            }
+            on_sas();
+        }
+    });
+    if let Err(e) = spawned {
+        unsafe {
+            let _ = CloseHandle(HANDLE(event as *mut _));
+            let _ = CloseHandle(HANDLE(process as *mut _));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn on_exit(
     a: &Agent,
     on_exit: impl FnOnce(Option<u32>) + Send + 'static,
@@ -610,6 +661,7 @@ mod tests {
             Agent {
                 process,
                 stop_event,
+                sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
                 session: 1,
             },
             child,
@@ -669,6 +721,30 @@ mod tests {
     }
 
     #[test]
+    fn each_sas_request_reaches_the_service_until_the_agent_exits() {
+        let job = Job::new().unwrap();
+        let process = ping_in(&job);
+        let agent = Agent {
+            process,
+            stop_event: unsafe { CreateEventW(None, true, false, None).unwrap() },
+            sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
+            session: 1,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        on_sas(&agent, move || tx.send(()).unwrap()).unwrap();
+        for _ in 0..2 {
+            unsafe { SetEvent(agent.sas_event).unwrap() };
+            rx.recv_timeout(Duration::from_secs(5)).expect("request seen");
+        }
+        stop_agent(agent, Duration::from_millis(100));
+        // The watcher ends with the agent (its sender is dropped).
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
     fn a_held_job_does_not_kill_during_the_grace() {
         let job = Job::new().unwrap();
         let process = ping_in(&job);
@@ -676,6 +752,7 @@ mod tests {
         let agent = Agent {
             process,
             stop_event,
+            sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
             session: 1,
         };
         let started = std::time::Instant::now();

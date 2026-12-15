@@ -350,8 +350,8 @@ impl session::InputSink for HostSink {
         self.sas
     }
     fn secure_attention(&mut self) {
-        match crate::sas::send_sas() {
-            Ok(()) => log!("host: Ctrl+Alt+Del sent"),
+        match crate::sas::request_sas() {
+            Ok(what) => log!("host: Ctrl+Alt+Del {what}"),
             Err(e) => log!("host: Ctrl+Alt+Del failed: {e}"),
         }
     }
