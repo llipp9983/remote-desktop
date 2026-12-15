@@ -87,13 +87,17 @@ fn wait_exit(child: &mut Child, limit: Duration) -> Option<i32> {
 async fn helper_saves_a_push_and_exits_with_the_agent() {
     let desk = tempfile::tempdir().unwrap();
     let local = tempfile::tempdir().unwrap();
+    // Left by a helper that was killed mid-transfer: `--sweep` removes it.
+    let stale = desk.path().join("~remote-00000000000000aa.partial");
+    std::fs::create_dir_all(stale.join("d")).unwrap();
+    std::fs::write(stale.join("d").join("half.bin"), "x").unwrap();
     let name = pipe_name();
     let mut listening = ServerOptions::new()
         .first_pipe_instance(true)
         .create(&name)
         .unwrap();
     let mut child = Command::new(EXE)
-        .args(["--user-helper", &name])
+        .args(["--user-helper", &name, "--sweep"])
         .env("REMOTE_DESKTOP_DIR", desk.path())
         .env("LOCALAPPDATA", local.path())
         .spawn()
@@ -137,6 +141,7 @@ async fn helper_saves_a_push_and_exits_with_the_agent() {
         std::fs::read_to_string(desk.path().join("보고서.txt")).unwrap(),
         "hello"
     );
+    assert!(!stale.exists(), "stale staging folder not swept");
 
     // The agent going away (Main closed) ends the helper.
     drop(main);

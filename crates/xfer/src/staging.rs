@@ -106,6 +106,42 @@ impl Staging {
     }
 }
 
+/// Whether `name` is exactly a staging folder name: `~remote-<16 hex>.partial`.
+pub fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix("~remote-")
+        .and_then(|r| r.strip_suffix(".partial"))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Deletes staging folders left in `dest` by a receiver that could not clean
+/// up (killed, signed out, crashed). Only real directories (not junctions or
+/// other reparse points) named exactly like [`Staging::create`]'s. The caller
+/// must know no receive into `dest` is running. Returns the folders removed.
+pub fn sweep_stale(dest: &Path) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Ok(entries) = fs::read_dir(dest) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for e in entries.flatten() {
+        if !e.file_name().to_str().is_some_and(is_staging_name) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        // remove_dir_all does not follow junctions or symbolic links inside.
+        match fs::remove_dir_all(&path) {
+            Ok(()) => removed.push(path),
+            Err(err) => eprintln!("xfer: stale staging folder {} not removed: {err}", path.display()),
+        }
+    }
+    removed
+}
+
 impl Drop for Staging {
     fn drop(&mut self) {
         if self.done {
@@ -128,6 +164,61 @@ mod tests {
             fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn staging_names_are_exact() {
+        assert!(is_staging_name("~remote-0123456789abcdef.partial"));
+        assert!(is_staging_name("~remote-0123456789ABCDEF.partial"));
+        for n in [
+            "~remote-0123456789abcde.partial",
+            "~remote-0123456789abcdef0.partial",
+            "~remote-0123456789abcdeg.partial",
+            "~remote-0123456789abcdef.partial.txt",
+            "x~remote-0123456789abcdef.partial",
+            "~remote-.partial",
+        ] {
+            assert!(!is_staging_name(n), "{n}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let s = Staging::create(t.path()).unwrap();
+        assert!(is_staging_name(&s.path().file_name().unwrap().to_string_lossy()));
+    }
+
+    #[test]
+    fn sweep_removes_only_stale_staging_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let stale = t.path().join("~remote-00000000000000aa.partial");
+        fs::create_dir_all(stale.join("d")).unwrap();
+        fs::write(stale.join("d").join("half.bin"), "x").unwrap();
+        fs::write(t.path().join("~remote-00000000000000bb.partial"), "a file").unwrap();
+        fs::create_dir(t.path().join("~remote-zz.partial")).unwrap();
+        fs::create_dir(t.path().join("사진")).unwrap();
+        // A junction with a staging name pointing at a folder that must survive.
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("keep.txt"), "keep").unwrap();
+        let junction = t.path().join("~remote-00000000000000cc.partial");
+        let ok = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(target.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "mklink /J failed");
+
+        let removed = sweep_stale(t.path());
+        assert_eq!(removed, vec![stale.clone()]);
+        assert!(!stale.exists());
+        assert_eq!(
+            names(t.path()),
+            ["~remote-00000000000000bb.partial", "~remote-00000000000000cc.partial", "~remote-zz.partial", "사진"]
+        );
+        assert_eq!(fs::read_to_string(target.path().join("keep.txt")).unwrap(), "keep");
+        fs::remove_dir(&junction).unwrap();
     }
 
     #[test]

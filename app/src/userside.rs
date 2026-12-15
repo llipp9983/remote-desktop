@@ -80,6 +80,18 @@ impl UserSide {
     }
 }
 
+impl UserSide {
+    /// Cancels every running receive and waits (at most `limit`) until all of
+    /// them have finished their cleanup (staging folders deleted). `true` if
+    /// they all did. For a process about to exit: dropping alone cancels, but
+    /// does not wait.
+    pub async fn finish(&self, limit: std::time::Duration) -> bool {
+        self.stop.cancel();
+        let all = self.slots.acquire_many(MAX_RECEIVES as u32);
+        matches!(tokio::time::timeout(limit, all).await, Ok(Ok(_)))
+    }
+}
+
 impl Drop for UserSide {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -233,6 +245,58 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(std::fs::read_dir(dest.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn finish_cancels_receives_and_waits_for_their_cleanup() {
+        let dest = tempfile::tempdir().unwrap();
+        let side = UserSide::new(dest.path().to_path_buf());
+        let (mut viewer, host) = pair();
+        side.on_push(host);
+        write_msg(
+            &mut viewer.send,
+            &PushMsg::Begin {
+                entries: 1,
+                total_bytes: 100,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_msg::<PushMsg>(&mut viewer.recv, MAX_MSG)
+                .await
+                .unwrap(),
+            Some(PushMsg::Accept)
+        );
+        let entry = proto::EntryHeader {
+            path: "a.bin".into(),
+            dir: false,
+            size: 100,
+            mtime_ms: 0,
+        };
+        write_msg(&mut viewer.send, &PushMsg::Entry(entry))
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut viewer.send, &[7u8; 10])
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if std::fs::read_dir(dest.path()).unwrap().next().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            std::fs::read_dir(dest.path()).unwrap().next().is_some(),
+            "no staging folder"
+        );
+        // The sender is still there: only the cancel ends the receive.
+        assert!(side.finish(Duration::from_secs(3)).await);
+        assert!(
+            std::fs::read_dir(dest.path()).unwrap().next().is_none(),
+            "staging left behind"
+        );
+        drop(viewer);
     }
 
     #[test]

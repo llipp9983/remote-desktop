@@ -15,7 +15,7 @@ pub mod wire;
 pub use progress::{fmt_bytes, Progress, SpeedMeter};
 pub use push::{plan_push, receive_push, refuse_push, send_push, PushError, PushPlan};
 pub use safe::{safe_rel_path, NameError};
-pub use staging::{FinishError, Staging};
+pub use staging::{is_staging_name, sweep_stale, FinishError, Staging};
 pub use tokio_util::sync::CancellationToken;
 pub use unique::{move_no_replace, unique_name};
 pub use walk::{walk, LocalEntry};

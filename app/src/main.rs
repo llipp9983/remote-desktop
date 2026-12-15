@@ -191,7 +191,7 @@ fn main() -> eframe::Result {
     if args.iter().any(|a| a == "--user-helper") {
         // No window, no single-instance mutex: one helper per host session.
         let code = match user_helper_arg(&args) {
-            Some(pipe) => helper::run(pipe),
+            Some(pipe) => helper::run(pipe, args.iter().any(|a| a == "--sweep")),
             None => 2,
         };
         std::process::exit(code);

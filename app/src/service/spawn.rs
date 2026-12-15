@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
     SECURITY_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_QUERY,
+    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::JobObjects::{
@@ -368,7 +368,9 @@ pub fn query_user_token(session: u32) -> Result<UserToken, HelperSpawnError> {
         let mut token = HANDLE::default();
         DuplicateTokenEx(
             raw.0,
-            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            // CreateProcessAsUserW: query, duplicate, assign primary;
+            // CreateEnvironmentBlock: query, duplicate, impersonate.
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_IMPERSONATE,
             None,
             SecurityIdentification,
             TokenPrimary,
@@ -421,6 +423,7 @@ fn token_sid(token: HANDLE) -> windows::core::Result<String> {
 pub fn start_user_helper(
     user: &UserToken,
     pipe: &str,
+    sweep: bool,
     job: &Job,
 ) -> Result<HANDLE, HelperSpawnError> {
     let exe = std::env::current_exe().map_err(|e| HelperSpawnError::Failed(e.into()))?;
@@ -432,7 +435,7 @@ pub fn start_user_helper(
         launch(&Launch {
             token: Some(user.0 .0),
             exe: &exe,
-            args: &helper_args(pipe),
+            args: &helper_args(pipe, sweep),
             inherit: &[],
             env: Some(env.0),
             desktop: Some("winsta0\\default"),
@@ -445,12 +448,12 @@ pub fn start_user_helper(
 /// Development only (`REMOTE_HELPER_SELF=1`): the helper with this process's
 /// own token and environment (an unelevated agent has no `WTSQueryUserToken`).
 #[cfg(debug_assertions)]
-pub fn start_self_helper(pipe: &str, job: &Job) -> windows::core::Result<HANDLE> {
+pub fn start_self_helper(pipe: &str, sweep: bool, job: &Job) -> windows::core::Result<HANDLE> {
     let exe = std::env::current_exe().map_err(windows::core::Error::from)?;
     launch(&Launch {
         token: None,
         exe: &exe,
-        args: &helper_args(pipe),
+        args: &helper_args(pipe, sweep),
         inherit: &[],
         env: None,
         desktop: None,
@@ -465,6 +468,7 @@ pub fn start_exe_helper(
     exe: &std::path::Path,
     extra: &[(&str, &std::path::Path)],
     pipe: &str,
+    sweep: bool,
     job: &Job,
 ) -> windows::core::Result<HANDLE> {
     let mut vars: Vec<(String, String)> = std::env::vars_os()
@@ -491,7 +495,7 @@ pub fn start_exe_helper(
     launch(&Launch {
         token: None,
         exe,
-        args: &helper_args(pipe),
+        args: &helper_args(pipe, sweep),
         inherit: &[],
         env: Some(block.as_ptr().cast()),
         desktop: None,
@@ -499,8 +503,11 @@ pub fn start_exe_helper(
     })
 }
 
-fn helper_args(pipe: &str) -> String {
-    format!("--user-helper \"{pipe}\"")
+/// `--user-helper "<pipe>"`, plus `--sweep` (delete stale staging folders on
+/// the Desktop first) when no other helper of this agent runs.
+fn helper_args(pipe: &str, sweep: bool) -> String {
+    let sweep = if sweep { " --sweep" } else { "" };
+    format!("--user-helper \"{pipe}\"{sweep}")
 }
 
 /// Signals the stop event, waits up to `grace` for the agent to exit, then
@@ -700,8 +707,12 @@ mod tests {
     #[test]
     fn helper_args_quote_the_pipe() {
         assert_eq!(
-            helper_args(r"\\.\pipe\remote-helper-1"),
+            helper_args(r"\\.\pipe\remote-helper-1", false),
             r#"--user-helper "\\.\pipe\remote-helper-1""#
+        );
+        assert_eq!(
+            helper_args(r"\\.\pipe\remote-helper-1", true),
+            r#"--user-helper "\\.\pipe\remote-helper-1" --sweep"#
         );
     }
 

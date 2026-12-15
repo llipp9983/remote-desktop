@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -33,7 +33,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
-use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetProcessId, WaitForSingleObject};
 use xfer::{read_msg, write_msg, CancellationToken, Duplex};
 
 /// Pause before the helper is started again (not running, died, nobody signed in).
@@ -46,16 +47,62 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_POLL: Duration = Duration::from_millis(200);
 /// Pause after a failed pipe `connect` / instance creation.
 const PIPE_RETRY: Duration = Duration::from_millis(200);
-/// How long a side stream waits for a helper that was started but has not
-/// connected yet (session start, restart) before it is refused.
+/// How long a side stream waits for a helper that is starting, restarting or
+/// not connected yet (the user is signed in) before it is refused.
 const HELPER_CONNECT_WAIT: Duration = Duration::from_secs(3);
+/// When the session ends: how long the helper gets to cancel its receives,
+/// delete their staging folders and exit after its pipe closed, before its job
+/// is closed (killing it).
+const HELPER_EXIT_WAIT: Duration = Duration::from_secs(3);
+/// Messages queued towards the helper / the viewer's clip stream; beyond that,
+/// clipboard messages are dropped (a stream's `Connect` waits).
+const QUEUE: usize = 16;
+
+/// `Relay::state`: nobody signed in (or no helper wanted): refuse at once.
+const NO_USER: u8 = 0;
+/// A helper process runs (it may not have connected yet).
+const RUNNING: u8 = 1;
+/// The user is signed in; the helper is being started (again).
+const EXPECTED: u8 = 2;
+
+/// Helper processes running in this agent. Only a helper started while no
+/// other runs may sweep stale staging folders (another one's receive could
+/// be writing into one).
+static LIVE_HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one live helper until dropped.
+struct LiveHelper;
+
+impl LiveHelper {
+    /// Registers a helper; `true` if no other helper is running.
+    fn new() -> (LiveHelper, bool) {
+        let alone = LIVE_HELPERS.fetch_add(1, Ordering::SeqCst) == 0;
+        (LiveHelper, alone)
+    }
+}
+
+impl Drop for LiveHelper {
+    fn drop(&mut self) {
+        LIVE_HELPERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// Copy buffer of a relayed stream.
 const PUMP_BUF: usize = 64 * 1024;
 
 /// The helper pipe's DACL: SYSTEM (the agent, which also creates further
-/// instances) everything; the helper's user read and write; nobody else.
+/// instances) everything; the helper's user read, write data and attributes
+/// (`0x0012018b`, what `control::open_client` asks for) but not
+/// FILE_APPEND_DATA = FILE_CREATE_PIPE_INSTANCE (no squatting instances);
+/// nobody else.
 pub fn helper_sddl(sid: &str) -> String {
-    format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{sid})")
+    format!("D:P(A;;GA;;;SY)(A;;0x0012018b;;;{sid})")
+}
+
+/// Development and tests: the agent runs as `sid` itself and must create the
+/// further instances, so that user gets everything.
+#[cfg(any(debug_assertions, test))]
+fn self_sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
 }
 
 /// Clears a `(id, writer)` slot when dropped, unless someone else took it over.
@@ -81,17 +128,17 @@ struct Relay {
     /// The session's side streams (from `on_session`).
     streams: Mutex<Option<Streams>>,
     /// The helper's `Main` connection: (connection id, writer).
-    main: Mutex<Option<(u64, mpsc::UnboundedSender<ToHelper>)>>,
+    main: Mutex<Option<(u64, mpsc::Sender<ToHelper>)>>,
     /// Side streams waiting for the helper's `Stream { token }` connection.
     pending: Mutex<HashMap<u64, oneshot::Sender<Duplex>>>,
     /// The viewer's `Clip` stream: (stream id, writer).
-    clip: Mutex<Option<(u64, mpsc::UnboundedSender<ClipMsg>)>>,
+    clip: Mutex<Option<(u64, mpsc::Sender<ClipMsg>)>>,
     /// Tokens and connection ids.
     next: AtomicU64,
     /// Clipboard messages dropped because there was no helper / no clip stream.
     dropped_clips: AtomicU64,
-    /// A helper process runs (it may not have connected yet).
-    launched: AtomicBool,
+    /// [`NO_USER`], [`RUNNING`] or [`EXPECTED`].
+    state: AtomicU8,
 }
 
 impl Relay {
@@ -104,19 +151,34 @@ impl Relay {
         self.main.lock().unwrap().is_some()
     }
 
-    fn main_writer(&self) -> Option<mpsc::UnboundedSender<ToHelper>> {
+    fn main_writer(&self) -> Option<mpsc::Sender<ToHelper>> {
         self.main.lock().unwrap().as_ref().map(|(_, tx)| tx.clone())
     }
 
-    /// The helper's `Main` writer; while a started helper has not connected
-    /// yet, waits for it up to [`HELPER_CONNECT_WAIT`].
-    async fn wait_main(&self) -> Option<mpsc::UnboundedSender<ToHelper>> {
+    fn set_state(&self, state: u8) {
+        self.state.store(state, Ordering::SeqCst);
+    }
+
+    /// Why a stream is turned down right now: nobody signed in, or (signed
+    /// in, helper not there) saving failed.
+    fn refusal(&self) -> Refusal {
+        match self.state.load(Ordering::SeqCst) {
+            NO_USER => Refusal::NoUser,
+            _ => Refusal::SaveFailed,
+        }
+    }
+
+    /// The helper's `Main` writer; while the user is signed in but the helper
+    /// has not connected (yet / again), waits for it up to [`HELPER_CONNECT_WAIT`].
+    async fn wait_main(&self) -> Option<mpsc::Sender<ToHelper>> {
         let started = tokio::time::Instant::now();
         loop {
             if let Some(main) = self.main_writer() {
                 return Some(main);
             }
-            if !self.launched.load(Ordering::SeqCst) || started.elapsed() >= HELPER_CONNECT_WAIT {
+            if self.state.load(Ordering::SeqCst) == NO_USER
+                || started.elapsed() >= HELPER_CONNECT_WAIT
+            {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -124,23 +186,21 @@ impl Relay {
     }
 
     /// A `Push` / `Fetch` stream from the viewer: handed to the helper on a
-    /// connection of its own, or answered "nobody signed in" without one.
+    /// connection of its own, or refused without one ([`Relay::refusal`]).
     async fn relay_stream(self: Arc<Self>, kind: StreamKind, quic: Duplex) {
         let Some(main) = self.wait_main().await else {
-            return refuse(kind, quic).await;
+            return refuse(kind, quic, self.refusal()).await;
         };
         let token = self.next_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(token, tx);
-        if main
-            .send(ToHelper::Connect {
-                token,
-                kind: kind.tag(),
-            })
-            .is_err()
-        {
+        let connect = ToHelper::Connect {
+            token,
+            kind: kind.tag(),
+        };
+        if main.send(connect).await.is_err() {
             self.pending.lock().unwrap().remove(&token);
-            return refuse(kind, quic).await;
+            return refuse(kind, quic, self.refusal()).await;
         }
         let paired = tokio::time::timeout(PAIR_TIMEOUT, rx).await;
         self.pending.lock().unwrap().remove(&token);
@@ -155,7 +215,7 @@ impl Relay {
     /// without one); the helper's messages come back on it.
     async fn relay_clip(self: Arc<Self>, quic: Duplex) {
         let id = self.next_id();
-        let (tx, mut rx) = mpsc::unbounded_channel::<ClipMsg>();
+        let (tx, mut rx) = mpsc::channel::<ClipMsg>(QUEUE);
         *self.clip.lock().unwrap() = Some((id, tx));
         let _clear = ClearOnDrop {
             slot: &self.clip,
@@ -173,7 +233,7 @@ impl Relay {
             loop {
                 match read_msg::<ClipMsg>(&mut recv, xfer::MAX_TEXT).await {
                     Ok(Some(m)) => match self.main_writer() {
-                        Some(main) if main.send(ToHelper::Clip(m)).is_ok() => {}
+                        Some(main) if main.try_send(ToHelper::Clip(m)).is_ok() => {}
                         _ => {
                             self.dropped_clips.fetch_add(1, Ordering::Relaxed);
                         }
@@ -194,7 +254,7 @@ impl Relay {
 
     fn clip_to_viewer(&self, m: ClipMsg) {
         let tx = self.clip.lock().unwrap().as_ref().map(|(_, tx)| tx.clone());
-        if !matches!(tx, Some(tx) if tx.send(m).is_ok()) {
+        if !matches!(tx, Some(tx) if tx.try_send(m).is_ok()) {
             self.dropped_clips.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -228,7 +288,7 @@ impl Relay {
 
     async fn serve_main(&self, conn: Duplex) {
         let id = self.next_id();
-        let (tx, mut rx) = mpsc::unbounded_channel::<ToHelper>();
+        let (tx, mut rx) = mpsc::channel::<ToHelper>(QUEUE);
         *self.main.lock().unwrap() = Some((id, tx));
         let _clear = ClearOnDrop {
             slot: &self.main,
@@ -278,12 +338,12 @@ impl Relay {
     }
 }
 
-/// Answers a side stream when there is no helper.
-async fn refuse(kind: StreamKind, mut quic: Duplex) {
+/// Answers a side stream when there is no helper (`why` for a push).
+async fn refuse(kind: StreamKind, mut quic: Duplex, why: Refusal) {
     match kind {
         StreamKind::Push => {
-            log!("host: push refused: no signed-in user");
-            xfer::refuse_push(quic, Refusal::NoUser).await;
+            log!("host: push refused: no user helper ({why:?})");
+            xfer::refuse_push(quic, why).await;
         }
         StreamKind::Fetch => {
             if write_msg(&mut quic.send, &FetchMsg::Gone).await.is_ok() {
@@ -343,32 +403,38 @@ impl HelperUser {
         if std::env::var("REMOTE_HELPER_SELF").as_deref() == Ok("1") {
             return Ok(HelperUser::Me);
         }
-        let session = crate::agent::console_session().ok_or(HelperSpawnError::NoUser)?;
+        // The agent's own session (the console session it was started in),
+        // not whatever session is on the console right now.
+        let mut session = 0u32;
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+            .map_err(HelperSpawnError::Failed)?;
         spawn::query_user_token(session).map(HelperUser::Session)
     }
 
-    fn sid(&self) -> windows::core::Result<String> {
+    /// The pipe's DACL for this helper's user.
+    fn sddl(&self) -> windows::core::Result<String> {
         match self {
-            HelperUser::Session(t) => t.sid(),
+            HelperUser::Session(t) => Ok(helper_sddl(&t.sid()?)),
             #[cfg(debug_assertions)]
-            HelperUser::Me => spawn::own_sid(),
+            HelperUser::Me => Ok(self_sddl(&spawn::own_sid()?)),
             #[cfg(test)]
-            HelperUser::Exe { .. } => spawn::own_sid(),
+            HelperUser::Exe { .. } => Ok(self_sddl(&spawn::own_sid()?)),
         }
     }
 
-    fn launch(&self, pipe: &str, job: &Job) -> Result<Process, HelperSpawnError> {
+    fn launch(&self, pipe: &str, sweep: bool, job: &Job) -> Result<Process, HelperSpawnError> {
         let h = match self {
-            HelperUser::Session(t) => spawn::start_user_helper(t, pipe, job)?,
+            HelperUser::Session(t) => spawn::start_user_helper(t, pipe, sweep, job)?,
             #[cfg(debug_assertions)]
             HelperUser::Me => {
-                spawn::start_self_helper(pipe, job).map_err(HelperSpawnError::Failed)?
+                spawn::start_self_helper(pipe, sweep, job).map_err(HelperSpawnError::Failed)?
             }
             #[cfg(test)]
             HelperUser::Exe { exe, env } => {
                 let env: Vec<(&str, &std::path::Path)> =
                     env.iter().map(|(k, v)| (*k, v.as_path())).collect();
-                spawn::start_exe_helper(exe, &env, pipe, job).map_err(HelperSpawnError::Failed)?
+                spawn::start_exe_helper(exe, &env, pipe, sweep, job)
+                    .map_err(HelperSpawnError::Failed)?
             }
         };
         Ok(Process(h))
@@ -493,7 +559,9 @@ type PickUser = Arc<dyn Fn() -> Result<HelperUser, HelperSpawnError> + Send + Sy
 /// The running helper's job (closing it kills the helper) and process id.
 type JobSlot = Mutex<Option<(Job, u32)>>;
 
-/// Starts the helper, serves it until it exits (or `stop`), then kills it.
+/// Starts the helper and serves it until it exits or `stop`. Then its pipe is
+/// closed first, so it cancels its receives, deletes their staging folders and
+/// exits by itself; only after [`HELPER_EXIT_WAIT`] is it killed (job closed).
 async fn run_helper_once(
     relay: &Arc<Relay>,
     job_slot: &JobSlot,
@@ -501,12 +569,13 @@ async fn run_helper_once(
     pick: &PickUser,
 ) -> Result<(), HelperSpawnError> {
     let user = pick()?;
-    let sddl = helper_sddl(&user.sid().map_err(HelperSpawnError::Failed)?);
+    let sddl = user.sddl().map_err(HelperSpawnError::Failed)?;
     let name = format!(r"\\.\pipe\remote-helper-{}", uuid::Uuid::new_v4().simple());
     let first =
         create_instance(&name, &sddl, true).map_err(|e| HelperSpawnError::Failed(e.into()))?;
     let job = Job::new().map_err(HelperSpawnError::Failed)?;
-    let process = user.launch(&name, &job)?;
+    let (_live, sweep) = LiveHelper::new();
+    let process = user.launch(&name, sweep, &job)?;
     let pid = process.pid();
     {
         let mut slot = job_slot.lock().unwrap();
@@ -516,13 +585,25 @@ async fn run_helper_once(
         *slot = Some((job, pid));
     }
     log!("host: user helper started (pid {pid})");
-    relay.launched.store(true, Ordering::SeqCst);
-    tokio::select! {
-        _ = accept_loop(&name, first, &sddl, pid, relay) => {}
-        _ = wait_exit(&process) => log!("host: user helper (pid {pid}) exited"),
-        _ = stop.cancelled() => {}
+    relay.set_state(RUNNING);
+    let exited = tokio::select! {
+        _ = accept_loop(&name, first, &sddl, pid, relay) => false,
+        _ = wait_exit(&process) => {
+            log!("host: user helper (pid {pid}) exited");
+            true
+        }
+        _ = stop.cancelled() => false,
+    };
+    // The accept loop is gone, and with it every pipe connection it accepted
+    // (Main included): the helper sees the agent leave and winds down.
+    relay.set_state(EXPECTED);
+    if !exited
+        && tokio::time::timeout(HELPER_EXIT_WAIT, wait_exit(&process))
+            .await
+            .is_err()
+    {
+        log!("host: user helper (pid {pid}) did not exit in time; ended");
     }
-    relay.launched.store(false, Ordering::SeqCst);
     // Closing the job ends the helper if it still runs.
     job_slot.lock().unwrap().take();
     Ok(())
@@ -543,9 +624,11 @@ async fn supervise(
         let line = match run_helper_once(&relay, &job_slot, &stop, &pick).await {
             Ok(()) => None,
             Err(HelperSpawnError::NoUser) => {
+                relay.set_state(NO_USER);
                 Some("host: no signed-in user; files and clipboard unavailable".to_string())
             }
             Err(HelperSpawnError::Failed(e)) => {
+                relay.set_state(EXPECTED);
                 Some(format!("host: cannot start the user helper: {e}"))
             }
         };
@@ -580,6 +663,8 @@ impl HelperSide {
             stop: CancellationToken::new(),
             job: Arc::default(),
         });
+        // Until the first start says otherwise, a stream waits for the helper.
+        side.relay.set_state(EXPECTED);
         rt.spawn(supervise(
             side.relay.clone(),
             side.job.clone(),
@@ -599,11 +684,11 @@ impl HelperSide {
         })
     }
 
-    /// Closes the pipe and ends the helper (its job is closed now; the pipe
-    /// goes away as the supervisor stops).
+    /// Ends the helper without blocking: the supervisor closes the pipe, gives
+    /// the helper [`HELPER_EXIT_WAIT`] to clean up and exit, then closes its
+    /// job. (If the runtime goes away first, dropping the job kills it.)
     pub fn shutdown(&self) {
         self.stop.cancel();
-        self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -845,7 +930,7 @@ mod tests {
     #[tokio::test]
     async fn push_waits_for_a_starting_helper() {
         let relay = Arc::new(Relay::default());
-        relay.launched.store(true, Ordering::SeqCst);
+        relay.set_state(RUNNING);
         let (_viewer, quic) = pair();
         tokio::spawn(relay.clone().relay_stream(StreamKind::Push, quic));
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -857,17 +942,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn push_to_a_helper_that_never_connects_is_refused() {
+    async fn push_during_a_restart_that_never_comes_is_save_failed() {
+        // The user is signed in (restart gap after a crash): not "nobody signed in".
         let relay = Arc::new(Relay::default());
-        relay.launched.store(true, Ordering::SeqCst);
+        relay.set_state(EXPECTED);
         let (mut viewer, quic) = pair();
         let started = tokio::time::Instant::now();
         tokio::spawn(relay.clone().relay_stream(StreamKind::Push, quic));
         let m = read_msg::<proto::PushMsg>(&mut viewer.recv, xfer::MAX_MSG)
             .await
             .unwrap();
-        assert_eq!(m, Some(proto::PushMsg::Reject(Refusal::NoUser)));
+        assert_eq!(m, Some(proto::PushMsg::Reject(Refusal::SaveFailed)));
         assert!(started.elapsed() >= HELPER_CONNECT_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn push_waits_for_a_restarting_helper() {
+        let relay = Arc::new(Relay::default());
+        relay.set_state(EXPECTED);
+        let (_viewer, quic) = pair();
+        tokio::spawn(relay.clone().relay_stream(StreamKind::Push, quic));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut main = main_conn(&relay).await;
+        assert!(matches!(
+            next_to_helper(&mut main).await,
+            ToHelper::Connect { kind: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn full_clip_queue_drops_instead_of_blocking() {
+        let relay = Arc::new(Relay::default());
+        let main = main_conn(&relay).await; // never read: its queue fills up
+        let (mut viewer, quic) = pair();
+        tokio::spawn(relay.clone().relay_clip(quic));
+        for i in 0..(QUEUE + 40) {
+            write_msg(&mut viewer.send, &ClipMsg::Text(format!("{i}")))
+                .await
+                .unwrap();
+        }
+        let t = Instant::now();
+        while relay.dropped_clips.load(Ordering::SeqCst) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(2), "nothing dropped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(main);
     }
 
     #[tokio::test]
@@ -957,7 +1076,23 @@ mod tests {
             r"\\.\pipe\remote-helper-test-{}",
             uuid::Uuid::new_v4().simple()
         );
-        (name, helper_sddl(&spawn::own_sid().unwrap()))
+        // The test process creates the further instances itself.
+        (name, self_sddl(&spawn::own_sid().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn helper_dacl_lets_the_user_connect_but_not_add_instances() {
+        let name = format!(
+            r"\\.\pipe\remote-helper-test-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let sddl = helper_sddl(&spawn::own_sid().unwrap());
+        let first = create_instance(&name, &sddl, true).unwrap();
+        let client = control::open_client(&name).expect("the user may open the pipe");
+        first.connect().await.unwrap();
+        drop(client);
+        let err = create_instance(&name, &sddl, false).expect_err("the user created an instance");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 
     /// A real pipe client (this process) saying `Main` (the write fails if the
@@ -1050,11 +1185,17 @@ mod tests {
 
     fn process(pid: u32) -> Option<Process> {
         use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
-        unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) }
-            .ok()
-            .map(Process)
+        unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .ok()
+        .map(Process)
     }
 
     async fn wait_for(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -1147,11 +1288,103 @@ mod tests {
         assert!(wait_for(Duration::from_secs(2), || !side.relay.has_helper()).await);
     }
 
+    fn exit_code(p: &Process) -> u32 {
+        let mut code = 0;
+        unsafe { windows::Win32::System::Threading::GetExitCodeProcess(p.0, &mut code) }.unwrap();
+        code
+    }
+
+    /// Session end while a receive runs: the helper is not killed outright; it
+    /// sees the pipe close, cancels, deletes the staging folder and exits 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_lets_the_helper_clean_up_a_running_receive() {
+        let desk = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let exe = built_helper_exe();
+        let env = vec![
+            ("REMOTE_DESKTOP_DIR", desk.path().to_path_buf()),
+            ("LOCALAPPDATA", local.path().to_path_buf()),
+        ];
+        let pick: PickUser = Arc::new(move || {
+            Ok(HelperUser::Exe {
+                exe: exe.clone(),
+                env: env.clone(),
+            })
+        });
+        let side = HelperSide::start_as(Handle::current(), pick);
+        assert!(wait_for(Duration::from_secs(10), || side.relay.has_helper()).await);
+        let pid = side
+            .job
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, pid)| *pid)
+            .unwrap();
+        let helper = process(pid).expect("helper process");
+
+        let (host, viewer_link) = link::testutil::linked_pair().await;
+        let opts = HostOptions {
+            features: proto::features::PUSH,
+            handler: Some(side.clone()),
+            ..Default::default()
+        };
+        tokio::spawn(session::run_host_with(
+            host,
+            Box::new(IdleSource),
+            Box::new(NullSink),
+            CancellationToken::new(),
+            opts,
+        ));
+        let viewer = ViewerSession::start_with(viewer_link, 0, None)
+            .await
+            .unwrap();
+        let (send, recv) = viewer.streams().open(StreamKind::Push).await.unwrap();
+        let mut d = xfer::quic::duplex_of(send, recv);
+        let begin = proto::PushMsg::Begin {
+            entries: 1,
+            total_bytes: 1000,
+        };
+        write_msg(&mut d.send, &begin).await.unwrap();
+        let m = read_msg::<proto::PushMsg>(&mut d.recv, xfer::MAX_MSG)
+            .await
+            .unwrap();
+        assert_eq!(m, Some(proto::PushMsg::Accept));
+        let entry = proto::EntryHeader {
+            path: "a.bin".into(),
+            dir: false,
+            size: 1000,
+            mtime_ms: 0,
+        };
+        write_msg(&mut d.send, &proto::PushMsg::Entry(entry))
+            .await
+            .unwrap();
+        d.send.write_all(&[7u8; 10]).await.unwrap();
+        d.send.flush().await.unwrap();
+        let staged = || std::fs::read_dir(desk.path()).unwrap().next().is_some();
+        assert!(
+            wait_for(Duration::from_secs(3), staged).await,
+            "no staging folder"
+        );
+
+        side.shutdown(); // the viewer's stream stays open: only the helper's cancel ends it
+        assert!(
+            wait_for(Duration::from_secs(4), || helper.exited()).await,
+            "helper still running"
+        );
+        assert_eq!(
+            exit_code(&helper),
+            0,
+            "the helper was killed instead of exiting"
+        );
+        assert!(!staged(), "staging folder left on the Desktop");
+        drop(d);
+    }
+
     #[test]
     fn helper_pipe_sddl() {
         assert_eq!(
             helper_sddl("S-1-5-21-1-2-3-1001"),
-            "D:P(A;;GA;;;SY)(A;;GRGW;;;S-1-5-21-1-2-3-1001)"
+            "D:P(A;;GA;;;SY)(A;;0x0012018b;;;S-1-5-21-1-2-3-1001)"
         );
     }
 }

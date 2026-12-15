@@ -23,8 +23,14 @@ use xfer::{read_msg, write_msg, Duplex};
 const BUSY_TRIES: u32 = 100;
 const BUSY_PAUSE: Duration = Duration::from_millis(20);
 
+/// When the agent goes away: how long running receives get to cancel and
+/// delete their staging folders (the agent kills the helper after 3 s).
+const FINISH_WAIT: Duration = Duration::from_secs(2);
+
 /// Runs the helper until the agent goes away. Returns the exit code.
-pub fn run(pipe: &str) -> i32 {
+/// `sweep`: first delete stale staging folders on the Desktop (the agent asks
+/// for it only when no other helper of it runs).
+pub fn run(pipe: &str, sweep: bool) -> i32 {
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         crate::logfile::init(&std::path::PathBuf::from(base).join("Remote"), "helper.log");
     }
@@ -41,13 +47,13 @@ pub fn run(pipe: &str) -> i32 {
             return 1;
         }
     };
-    let code = rt.block_on(helper_main(pipe));
+    let code = rt.block_on(helper_main(pipe, sweep));
     rt.shutdown_timeout(Duration::from_millis(500));
     log!("helper: exit {code}");
     code
 }
 
-async fn helper_main(pipe: &str) -> i32 {
+async fn helper_main(pipe: &str, sweep: bool) -> i32 {
     let Some(agent) = control::client::parent_pid(std::process::id()) else {
         log!("helper: parent process unknown; exiting");
         return 1;
@@ -67,6 +73,11 @@ async fn helper_main(pipe: &str) -> i32 {
         }
     };
     log!("helper: connected; saving to {}", dest.display());
+    if sweep {
+        for gone in xfer::sweep_stale(&dest) {
+            log!("helper: removed stale {}", gone.display());
+        }
+    }
     let side = UserSide::new(dest);
     loop {
         match read_msg::<ToHelper>(&mut main.recv, MAX_MAIN).await {
@@ -88,14 +99,20 @@ async fn helper_main(pipe: &str) -> i32 {
             Ok(Some(ToHelper::Clip(_))) => {}
             Ok(None) => {
                 log!("helper: the agent closed the pipe");
-                return 0;
+                break;
             }
             Err(e) => {
                 log!("helper: pipe: {e}");
-                return 0;
+                break;
             }
         }
     }
+    // Receives still running are cancelled and delete their staging folders
+    // before the process ends (the runtime would otherwise drop them midway).
+    if !side.finish(FINISH_WAIT).await {
+        log!("helper: receives did not finish in time");
+    }
+    0
 }
 
 /// Opens one connection to the agent's pipe, makes sure its server is
