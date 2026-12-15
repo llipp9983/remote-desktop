@@ -16,7 +16,7 @@ pub const DATA_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// The machine-wide install (phase 3).
 pub struct MachineLayout {
-    /// `%ProgramFiles%\Remote`
+    /// `%ProgramFiles%\Remote` by default; the folder the user chose (`main.rs`).
     pub dir: PathBuf,
     /// `%ProgramData%\Remote` (the agent's identity.json, trusted.json, logs)
     pub data_dir: PathBuf,
@@ -105,8 +105,9 @@ pub fn autostart_command(exe: &Path) -> String {
     format!("\"{}\" --autostart", exe.display())
 }
 
-/// The question asked before installing or updating.
-pub fn install_question(dir: &Path, version: &str, updating: bool, per_user_before: bool) -> String {
+/// The question asked before installing or updating (a fresh install asks for
+/// the location next: [`location_question`]).
+pub fn install_question(version: &str, updating: bool, per_user_before: bool) -> String {
     let mut q = if updating {
         format!(
             "원격을 새 버전({version})으로 업데이트할까요?\n\n\
@@ -114,19 +115,24 @@ pub fn install_question(dir: &Path, version: &str, updating: bool, per_user_befo
              다른 사용자 계정에서 실행 중이던 원격 창은 그 사용자가 다음에 로그인할 때 다시 열립니다."
         )
     } else {
-        format!(
-            "원격을 이 컴퓨터에 설치할까요?\n\n\
-             · 설치 위치: {}\n\
-             · 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n\
-             · 로그인하면 원격 창이 최소화된 채로 열립니다.\n\
-             · 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.",
-            dir.display()
-        )
+        "원격을 이 컴퓨터에 설치할까요?\n\n\
+         · 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n\
+         · 로그인하면 원격 창이 최소화된 채로 열립니다.\n\
+         · 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다."
+            .to_string()
     };
     if per_user_before {
         q.push_str("\n\n이전에 설치한 원격(사용자별 설치)은 지우고, 코드와 등록된 기기는 그대로 옮깁니다.");
     }
     q
+}
+
+/// Fresh install: where to (Yes / No: pick another folder / Cancel).
+pub fn location_question(dir: &Path) -> String {
+    format!(
+        "설치 위치: {}\n\n이 위치에 설치할까요?\n\n[예] 이 위치에 설치\n[아니요] 다른 폴더 선택\n[취소] 설치 취소",
+        dir.display()
+    )
 }
 
 /// `SoftwareSASGeneration` value that lets services send Ctrl+Alt+Del (SendSAS).
@@ -228,16 +234,24 @@ mod tests {
 
     #[test]
     fn install_question_text() {
-        let dir = Path::new(r"C:\Program Files\Remote");
-        let fresh = "원격을 이 컴퓨터에 설치할까요?\n\n· 설치 위치: C:\\Program Files\\Remote\n· 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n· 로그인하면 원격 창이 최소화된 채로 열립니다.\n· 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.";
-        assert_eq!(install_question(dir, "0.1.0", false, false), fresh);
+        // The location is asked right after (location_question).
+        let fresh = "원격을 이 컴퓨터에 설치할까요?\n\n· 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n· 로그인하면 원격 창이 최소화된 채로 열립니다.\n· 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.";
+        assert_eq!(install_question("0.1.0", false, false), fresh);
         assert_eq!(
-            install_question(dir, "0.1.0", false, true),
+            install_question("0.1.0", false, true),
             format!("{fresh}\n\n이전에 설치한 원격(사용자별 설치)은 지우고, 코드와 등록된 기기는 그대로 옮깁니다.")
         );
-        let update = install_question(dir, "0.2.0", true, false);
+        let update = install_question("0.2.0", true, false);
         assert!(update.starts_with("원격을 새 버전(0.2.0)으로 업데이트할까요?"), "{update}");
         assert!(update.contains("다음에 로그인할 때 다시 열립니다"), "{update}");
+    }
+
+    #[test]
+    fn location_question_text() {
+        assert_eq!(
+            location_question(Path::new(r"C:\Program Files\Remote")),
+            "설치 위치: C:\\Program Files\\Remote\n\n이 위치에 설치할까요?\n\n[예] 이 위치에 설치\n[아니요] 다른 폴더 선택\n[취소] 설치 취소"
+        );
     }
 
     #[test]

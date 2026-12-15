@@ -1,4 +1,5 @@
 //! Windows calls: dialogs, processes, registry (HKLM), shortcuts, folder ACLs.
+use crate::installdir::{self, Ace, InstallFs, Node, APP_DIR_SDDL, TRUSTED_SIDS};
 use crate::paths::{sas_marker, sas_undo, SasUndo, UninstallEntry, APP_NAME, DATA_SDDL, REG_NAME, SAS_BEFORE, SAS_WANT};
 use std::io;
 use std::os::windows::fs::MetadataExt;
@@ -7,16 +8,16 @@ use std::path::{Path, PathBuf};
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, MAX_PATH};
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+    SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    CreateWellKnownSid, EqualSid, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser,
+    CreateWellKnownSid, EqualSid, GetAce, GetLengthSid, ACCESS_ALLOWED_ACE, ACE_HEADER, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser,
     TOKEN_QUERY, TOKEN_USER, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, WELL_KNOWN_SID_TYPE,
 };
-use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, GetDriveTypeW, GetVolumeInformationW};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -29,10 +30,14 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::Shell::{FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW, SHCreateItemFromParsingName, SHGetKnownFolderPath,
+    ShellLink, FOLDERID_Desktop, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
-    MB_YESNO, MESSAGEBOX_STYLE,
+    MessageBoxW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
+    MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE,
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -44,6 +49,54 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> bool {
     let caption = format!("{APP_NAME} 설치");
     unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(caption), style) == IDYES }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+    Cancel,
+}
+
+/// Yes/No/Cancel, Yes is the default button.
+pub fn ask3(text: &str) -> Answer {
+    let caption = format!("{APP_NAME} 설치");
+    let r = unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(caption), MB_YESNOCANCEL | MB_ICONQUESTION) };
+    match r {
+        IDYES => Answer::Yes,
+        IDNO => Answer::No,
+        _ => Answer::Cancel,
+    }
+}
+
+/// The folder picker (`IFileOpenDialog`, folders only), opened at `start`.
+/// `Ok(None)`: the user cancelled.
+pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
+    const CANCELLED: u32 = 0x8007_04C7; // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+    let fail = |e: windows::core::Error| format!("폴더 선택 창을 열 수 없습니다: {e}");
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
+        let options = dialog.GetOptions().map_err(fail)?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+            .map_err(fail)?;
+        let _ = dialog.SetTitle(&HSTRING::from("원격을 설치할 폴더 선택"));
+        let _ = dialog.SetOkButtonLabel(&HSTRING::from("이 폴더에 설치"));
+        if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+            let _ = dialog.SetFolder(&folder);
+        }
+        match dialog.Show(None) {
+            Ok(()) => {}
+            Err(e) if e.code().0 as u32 == CANCELLED => return Ok(None),
+            Err(e) => return Err(fail(e)),
+        }
+        let item = dialog.GetResult().map_err(fail)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(fail)?;
+        let path = name.to_string().map_err(|e| e.to_string());
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(|p| Some(PathBuf::from(p)))
+    }
 }
 
 /// Yes/No, Yes is the default button.
@@ -174,6 +227,14 @@ pub fn register_uninstall(e: &UninstallEntry) -> windows_registry::Result<()> {
         k.set_u32(*name, *value)?;
     }
     Ok(())
+}
+
+/// `InstallLocation` of our Settings → Apps entry (where the install is).
+pub fn install_location() -> Option<String> {
+    windows_registry::LOCAL_MACHINE
+        .open(format!(r"{UNINSTALL_KEY}\{REG_NAME}"))
+        .and_then(|k| k.get_string("InstallLocation"))
+        .ok()
 }
 
 pub fn unregister_uninstall() {
@@ -327,11 +388,11 @@ impl DirOps for RealDir {
     }
 
     fn create(&mut self, dir: &Path) -> io::Result<()> {
-        create_protected(dir)
+        create_protected(dir, DATA_SDDL)
     }
 
     fn lock(&mut self, dir: &Path) -> io::Result<()> {
-        set_owner_and_dacl(dir)
+        set_owner_and_dacl(dir, DATA_SDDL)
     }
 
     fn children_trusted(&mut self, dir: &Path) -> io::Result<bool> {
@@ -428,11 +489,11 @@ impl Drop for Sd {
     }
 }
 
-/// Creates `dir` with owner Administrators and the protected DACL from the start,
-/// so there is no moment where users may write into it. Fails with
+/// Creates `dir` with owner Administrators and the protected DACL `sddl` from the
+/// start, so there is no moment where users may write into it. Fails with
 /// `AlreadyExists` if anything is already at the path.
-fn create_protected(dir: &Path) -> io::Result<()> {
-    let sd = Sd::parse(&format!("O:BA{DATA_SDDL}"))?;
+fn create_protected(dir: &Path, sddl: &str) -> io::Result<()> {
+    let sd = Sd::parse(&format!("O:BA{sddl}"))?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0 .0,
@@ -475,10 +536,11 @@ pub fn own_by_admins(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Owner = Administrators and the protected DACL, in one call (children inherit).
-fn set_owner_and_dacl(dir: &Path) -> io::Result<()> {
+/// Owner = Administrators and the protected DACL `sddl`, in one call (children
+/// inherit).
+fn set_owner_and_dacl(dir: &Path, sddl: &str) -> io::Result<()> {
     let mut admins = well_known(WinBuiltinAdministratorsSid)?;
-    let sd = Sd::parse(DATA_SDDL)?;
+    let sd = Sd::parse(sddl)?;
     let mut present = false.into();
     let mut defaulted = false.into();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -501,10 +563,12 @@ fn set_owner_and_dacl(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Deletes `dir` (which holds the running exe) shortly after this process exits.
-pub fn delete_dir_after_exit(dir: &Path) {
+/// Deletes `file` (the running exe) shortly after this process exits, then `dir`
+/// if that left it empty (never recursively: the folder may hold others' files).
+pub fn delete_after_exit(file: &Path, dir: &Path) {
     let script = format!(
-        "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
+        "ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"",
+        file.display(),
         dir.display()
     );
     let _ = std::process::Command::new("cmd")
@@ -515,9 +579,147 @@ pub fn delete_dir_after_exit(dir: &Path) {
         .spawn();
 }
 
+/// Owner (string SID) and DACL entries (`None`: a NULL DACL) of `path`.
+fn read_security(path: &Path) -> io::Result<(Option<String>, Option<Vec<Ace>>)> {
+    let wide = HSTRING::from(path.as_os_str());
+    let mut owner = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err.is_err() {
+            return Err(io::Error::from_raw_os_error(err.0 as i32));
+        }
+        let result = (|| {
+            let owner = if owner.0.is_null() { None } else { Some(sid_string(owner)?) };
+            if dacl.is_null() {
+                return Ok((owner, None));
+            }
+            let mut aces = Vec::new();
+            for i in 0..(*dacl).AceCount as u32 {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                GetAce(dacl, i, &mut ace).map_err(io::Error::other)?;
+                let header = &*(ace as *const ACE_HEADER);
+                let (mask, sid) = if header.AceType == installdir::ACCESS_ALLOWED_ACE_TYPE {
+                    let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
+                    (allowed.Mask, sid_string(PSID(&allowed.SidStart as *const u32 as *mut _))?)
+                } else {
+                    (0, String::new()) // other kinds are judged by their type alone
+                };
+                aces.push(Ace { kind: header.AceType, flags: header.AceFlags, mask, sid });
+            }
+            Ok((owner, Some(aces)))
+        })();
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        result
+    }
+}
+
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+    unsafe {
+        let mut s = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut s).map_err(io::Error::other)?;
+        let out = s.to_string().map_err(io::Error::other);
+        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+        out
+    }
+}
+
+/// `FILE_PERSISTENT_ACLS`: the volume keeps ACLs (NTFS).
+const FILE_PERSISTENT_ACLS: u32 = 0x8;
+
+/// The real calls behind [`installdir::check`] and [`installdir::prepare`].
+pub struct RealInstallFs;
+
+impl InstallFs for RealInstallFs {
+    fn drive_type(&mut self, root: &Path) -> u32 {
+        unsafe { GetDriveTypeW(&HSTRING::from(root.as_os_str())) }
+    }
+
+    fn has_acls(&mut self, root: &Path) -> bool {
+        let mut flags = 0u32;
+        unsafe {
+            GetVolumeInformationW(&HSTRING::from(root.as_os_str()), None, None, None, Some(&mut flags), None).is_ok()
+                && flags & FILE_PERSISTENT_ACLS != 0
+        }
+    }
+
+    fn node(&mut self, path: &Path) -> io::Result<Node> {
+        Ok(match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Node::Missing,
+            Err(e) => return Err(e),
+            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Node::Reparse,
+            Ok(m) if m.is_dir() => Node::Dir,
+            Ok(_) => Node::NotDir,
+        })
+    }
+
+    fn admin_only(&mut self, dir: &Path, is_root: bool) -> io::Result<bool> {
+        let (owner, dacl) = read_security(dir)?;
+        // The owner may always change the permissions, so it must be trusted too.
+        let owner_ok = owner.is_some_and(|o| TRUSTED_SIDS.contains(&o.as_str()));
+        Ok(owner_ok && !installdir::grants_untrusted(dacl.as_deref(), installdir::dangerous_rights(is_root)))
+    }
+
+    fn owner_trusted(&mut self, path: &Path) -> io::Result<bool> {
+        owner_trusted(path)
+    }
+
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    fn create(&mut self, dir: &Path) -> io::Result<()> {
+        create_protected(dir, APP_DIR_SDDL)
+    }
+
+    fn lock(&mut self, dir: &Path) -> io::Result<()> {
+        set_owner_and_dacl(dir, APP_DIR_SDDL)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_files_is_admin_only_and_a_users_folder_is_not() {
+        // Read-only checks against the real system (work unelevated).
+        let pf = known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles).unwrap();
+        let root = PathBuf::from(format!("{}\\", &pf.to_string_lossy()[..2]));
+        let mut fs = RealInstallFs;
+        assert_eq!(fs.drive_type(&root), installdir::DRIVE_FIXED);
+        assert!(fs.has_acls(&root));
+        assert!(fs.admin_only(&root, true).unwrap(), "{}", root.display());
+        assert!(fs.admin_only(&pf, false).unwrap(), "{}", pf.display());
+        let plan = installdir::check(&mut fs, &pf.join("RemoteInstallDirTest-none")).unwrap();
+        assert_eq!(plan.create, vec![pf.join("RemoteInstallDirTest-none")]);
+        // A folder this (unelevated) user made: they own it, so they could rename it.
+        let t = tempfile::tempdir().unwrap();
+        assert!(!fs.admin_only(t.path(), false).unwrap());
+        let e = installdir::check(&mut fs, &t.path().join("Remote")).unwrap_err();
+        assert!(e.contains("안전하지 않습니다"), "{e}");
+    }
+
+    #[test]
+    fn app_sddl_parses_with_owner() {
+        Sd::parse(&format!("O:BA{APP_DIR_SDDL}")).unwrap();
+    }
 
     #[test]
     fn folder_made_by_a_user_is_untrusted_and_moves_aside() {

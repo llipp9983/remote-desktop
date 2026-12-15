@@ -1,9 +1,11 @@
 //! `RemoteSetup.exe`: installs 원격 for the whole computer (asks for administrator
 //! rights: the manifest says `requireAdministrator`).
 //!
-//! - copies `remote.exe` to `%ProgramFiles%\Remote\` (and itself as
-//!   `uninstall.exe`), stopping the service and closing running copies first when
-//!   updating;
+//! - asks where to install (default `%ProgramFiles%\Remote`; another folder
+//!   becomes `<folder>\Remote`, see `installdir`), secures that folder (Users may
+//!   only read), and copies `remote.exe` there (and itself as `uninstall.exe`),
+//!   stopping the service and closing running copies first when updating (an
+//!   update keeps the location it finds in the apps entry or the service);
 //! - makes the machine data folder `%ProgramData%\Remote\` (SYSTEM and
 //!   Administrators only) and moves the phase-1 per-user code and registered
 //!   devices into it (never over an existing machine store);
@@ -16,12 +18,14 @@
 //!   worked.
 //!
 //! `--uninstall` removes all of that (and, if the user says so, the data folders).
-//! `--silent` skips every question (install: starts the UI only if it was running;
-//! uninstall: keeps data).
+//! `--silent` (`/S`) skips every question (install: starts the UI only if it was
+//! running; uninstall: keeps data). `/D=<folder>` (last argument, NSIS style)
+//! sets the install folder of a fresh install (silent or as the suggestion).
 #![windows_subsystem = "windows"]
 
 use remote_pkg::paths::{self, MachineLayout, UserLayout};
-use remote_pkg::{migrate, rollback, service, shell, sys};
+use remote_pkg::sys::{Answer, RealInstallFs};
+use remote_pkg::{installdir, migrate, rollback, service, shell, sys};
 use std::path::Path;
 use std::time::Duration;
 
@@ -38,17 +42,23 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let silent = args.iter().any(|a| a == "--silent" || a == "/S");
     let layouts = MachineLayout::current().and_then(|m| UserLayout::current_user().map(|u| (m, u)));
-    let (machine, user) = match layouts {
+    let (mut machine, user) = match layouts {
         Ok(l) => l,
         Err(e) => {
             sys::error(&format!("설치 위치를 찾을 수 없습니다.\n\n{e}"), silent);
             std::process::exit(1);
         }
     };
+    // Where the existing install is (else the default, %ProgramFiles%\Remote).
+    let default_dir = machine.dir.clone();
+    let (dir, found) = installdir::existing_location(sys::install_location(), service::command(), &default_dir);
+    machine.dir = dir;
+    let installed = found || machine.app_exe().exists();
     let result = if args.iter().any(|a| a == "--uninstall") {
         uninstall(&machine, &user, silent)
     } else {
-        install(&machine, &user, silent)
+        let browse_from = default_dir.parent().unwrap_or(&default_dir).to_path_buf();
+        install(&mut machine, &user, silent, installed, installdir::dir_argument(&args), &browse_from)
     };
     if let Err(e) = result {
         sys::error(&e, silent);
@@ -56,15 +66,37 @@ fn main() {
     }
 }
 
-fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String> {
-    let updating = m.app_exe().exists() || service::exists();
+fn install(
+    m: &mut MachineLayout,
+    u: &UserLayout,
+    silent: bool,
+    installed: bool,
+    dir_arg: Option<std::path::PathBuf>,
+    browse_from: &Path,
+) -> Result<(), String> {
+    let updating = installed || service::exists();
     let old_user = migrate::per_user_install_present(u);
     if !silent {
-        let question = paths::install_question(&m.dir, VERSION, updating, old_user);
+        let question = paths::install_question(VERSION, updating, old_user);
         if !sys::ask(&question) {
             return Ok(());
         }
     }
+    if !updating {
+        let suggested = dir_arg.map(|d| installdir::final_dir(&d)).unwrap_or_else(|| m.dir.clone());
+        let chosen = if silent {
+            suggested
+        } else {
+            match choose_dir(suggested, browse_from)? {
+                Some(d) => d,
+                None => return Ok(()), // cancelled: nothing changed
+            }
+        };
+        m.dir = installdir::normalize(&chosen)?.1;
+        // A location that cannot be made safe is refused before anything changes.
+        installdir::check(&mut RealInstallFs, &m.dir)?;
+    }
+    let m: &MachineLayout = m;
 
     // Stop everything running from the files about to be replaced: the service
     // (it ends its agent), then the UI in every session.
@@ -77,7 +109,8 @@ fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String
     let old_ui_was_running = old_user && sys::close_running(&u.app_exe()) > 0;
     let was_running = machine_ui_was_running || old_ui_was_running;
 
-    if let Err(e) = install_machine(m, u) {
+    let mut prepared = false;
+    if let Err(e) = install_machine(m, u, !updating, &mut prepared) {
         if updating {
             // Bring the previous version back (or whichever exe is in place now).
             let _ = service::start();
@@ -91,7 +124,7 @@ fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String
             }
             return Err(e);
         }
-        let problems = rollback::roll_back(&mut RealUndo(m));
+        let problems = rollback::roll_back(&mut RealUndo { m, prepared });
         if old_ui_was_running {
             let _ = shell::launch_unelevated(&u.app_exe(), "--autostart", &u.dir);
         }
@@ -122,10 +155,37 @@ fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String
     Ok(())
 }
 
-/// Files, apps entry (right away, so whatever happens next can be uninstalled),
-/// data folder, policy, service, sign-in entry, shortcuts.
-fn install_machine(m: &MachineLayout, u: &UserLayout) -> Result<(), String> {
-    std::fs::create_dir_all(&m.dir).map_err(|e| fail("폴더를 만들 수 없습니다", &m.dir, e))?;
+/// Fresh install: the location question, until a usable folder is chosen.
+/// `Ok(None)`: the user cancelled (here or in the folder picker).
+fn choose_dir(mut dir: std::path::PathBuf, browse_from: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    loop {
+        match sys::ask3(&paths::location_question(&dir)) {
+            Answer::Cancel => return Ok(None),
+            Answer::Yes => match installdir::check(&mut RealInstallFs, &dir) {
+                Ok(_) => return Ok(Some(dir)),
+                Err(e) => sys::error(&e, false),
+            },
+            Answer::No => {
+                let Some(picked) = sys::pick_folder(browse_from)? else {
+                    return Ok(None);
+                };
+                let candidate = installdir::final_dir(&picked);
+                match installdir::check(&mut RealInstallFs, &candidate) {
+                    Ok(_) => dir = candidate, // asked again, showing the final folder
+                    Err(e) => sys::error(&e, false),
+                }
+            }
+        }
+    }
+}
+
+/// Install folder (secured before any exe lands in it), files, apps entry (right
+/// away, so whatever happens next can be uninstalled), data folder, policy,
+/// service, sign-in entry, shortcuts. `prepared`: the folder step worked (only
+/// then may a rollback delete files there).
+fn install_machine(m: &MachineLayout, u: &UserLayout, fresh: bool, prepared: &mut bool) -> Result<(), String> {
+    installdir::prepare(&mut RealInstallFs, &m.dir, fresh)?;
+    *prepared = true;
     write_exe(&m.app_exe(), REMOTE_EXE)?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if !same_file(&me, &m.uninstaller()) {
@@ -153,7 +213,10 @@ fn install_machine(m: &MachineLayout, u: &UserLayout) -> Result<(), String> {
 }
 
 /// The real undo steps for a failed fresh install.
-struct RealUndo<'a>(&'a MachineLayout);
+struct RealUndo<'a> {
+    m: &'a MachineLayout,
+    prepared: bool,
+}
 
 impl rollback::Undo for RealUndo<'_> {
     fn stop_service(&mut self) -> Result<(), String> {
@@ -169,23 +232,20 @@ impl rollback::Undo for RealUndo<'_> {
         sys::remove_autostart();
     }
     fn remove_shortcuts(&mut self) {
-        let _ = std::fs::remove_file(&self.0.start_menu_lnk);
-        let _ = std::fs::remove_file(&self.0.desktop_lnk);
+        let _ = std::fs::remove_file(&self.m.start_menu_lnk);
+        let _ = std::fs::remove_file(&self.m.desktop_lnk);
     }
     fn unregister_uninstall(&mut self) {
         sys::unregister_uninstall();
     }
     /// Only what this installer wrote; the folder goes only if that left it empty.
+    /// Nothing if the folder step failed (the folder may be someone else's).
     /// The machine data folder stays (a copy of the user's data, or untouched).
     fn remove_files(&mut self) {
-        let m = self.0;
-        let _ = std::fs::remove_file(m.app_exe());
-        let _ = std::fs::remove_file(m.app_exe().with_extension("exe.new"));
-        let me = std::env::current_exe().ok();
-        if !me.as_deref().is_some_and(|me| same_file(me, &m.uninstaller())) {
-            let _ = std::fs::remove_file(m.uninstaller());
+        if self.prepared {
+            let me = std::env::current_exe().ok();
+            installdir::remove_our_files(&self.m.dir, me.as_deref());
         }
-        let _ = std::fs::remove_dir(&m.dir);
     }
 }
 
@@ -239,15 +299,15 @@ fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), Stri
         let _ = std::fs::remove_dir_all(&m.data_dir);
         let _ = std::fs::remove_dir_all(&u.data_dir);
     }
-    let _ = std::fs::remove_file(m.app_exe());
 
-    // This exe may be the installed uninstall.exe, which cannot delete itself while
-    // it runs: a hidden helper removes the folder a moment after we exit.
+    // Only our files, and the folder if that left it empty (never the folder
+    // above, never anyone else's files). This exe may be the installed
+    // uninstall.exe, which cannot delete itself while it runs: a hidden helper
+    // removes it and the (then empty) folder a moment after we exit.
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    if me.starts_with(&m.dir) {
-        sys::delete_dir_after_exit(&m.dir);
-    } else {
-        let _ = std::fs::remove_dir_all(&m.dir);
+    installdir::remove_our_files(&m.dir, Some(&me));
+    if same_file(&me, &m.uninstaller()) {
+        sys::delete_after_exit(&me, &m.dir);
     }
     if !silent {
         if problems.is_empty() {

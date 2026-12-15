@@ -98,6 +98,17 @@
 - [ ] **1-15. 조용한 설치 옵션**
   - 하는 일: 관리자 명령 프롬프트에서 `RemoteSetup.exe --silent`, 다시 `RemoteSetup.exe --silent` (업데이트), `"C:\Program Files\Remote\uninstall.exe" --uninstall --silent`.
   - 기대 결과: 확인 창이 하나도 뜨지 않습니다. 조용한 업데이트는 원격 창이 떠 있었을 때만 다시 띄웁니다. 조용한 제거는 데이터를 지우지 않습니다.
+- [ ] **1-16. 다른 드라이브에 설치 (설치 위치 선택)**
+  - 준비: C: 말고 내 PC의 고정 드라이브(NTFS)가 하나 더 있어야 합니다 (아래는 `D:`). 원격을 먼저 제거해 둡니다.
+  - 하는 일 (창으로): `RemoteSetup.exe` → [예] → 설치 위치 창에서 [아니요] → 폴더 선택 창에서 `D:\` 선택 → 다시 뜬 창에 `설치 위치: D:\Remote`가 보이면 [예].
+  - 하는 일 (조용히): 제거한 뒤 관리자 명령 프롬프트에서 `RemoteSetup.exe /S /D=D:\원격테스트` (`D:\원격테스트`가 아직 없을 때). 설치 위치는 `D:\원격테스트\Remote`가 됩니다.
+  - 기대 결과:
+    - 그 폴더에 `remote.exe`, `uninstall.exe`만 있고, `sc qc RemoteDesktopHost`의 `BINARY_PATH_NAME`이 `"<그 폴더>\remote.exe" --service`, `sc query`가 `RUNNING`.
+    - `icacls <그 폴더>`: `NT AUTHORITY\SYSTEM:(OI)(CI)(F)`, `BUILTIN\Administrators:(OI)(CI)(F)`, `BUILTIN\Users:(OI)(CI)(RX)`만 있습니다.
+    - 자동 실행 값(`HKLM\...\Run`의 `Remote`), 시작 메뉴/바탕 화면 바로 가기, 설정 → 앱 항목(`InstallLocation`)이 모두 그 폴더를 가리킵니다.
+    - `RemoteSetup.exe`를 다시 실행하면(업데이트) 위치를 묻지 않고 같은 폴더에 설치됩니다.
+    - 설정 → 앱 → 원격 제거: 그 폴더가 몇 초 안에 사라지고, 위 폴더(`D:\`, `D:\원격테스트`)와 그 안의 다른 파일은 그대로입니다.
+  - 거절되어야 하는 경우: 탐색기에서 직접 만든 폴더(예: `D:\원격테스트2`, 일반 사용자도 이름을 바꿀 수 있음), USB·네트워크 드라이브, 다른 파일이 든 `Remote` 폴더를 고르면 이유를 알려 주는 창이 뜨고 다시 고를 수 있습니다. 폴더 선택 창에서 [취소]하면 설치가 취소되고 아무것도 바뀌지 않습니다.
 
 ## 2. 로그인 화면 / 잠금 화면 / UAC
 

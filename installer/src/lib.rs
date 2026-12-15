@@ -1,4 +1,5 @@
 //! The installer's logic (see `main.rs` for the flow).
+pub mod installdir;
 pub mod migrate;
 pub mod paths;
 pub mod rollback;

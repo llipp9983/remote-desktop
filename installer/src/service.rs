@@ -42,6 +42,14 @@ pub fn exists() -> bool {
     matches!(open(ServiceAccess::QUERY_STATUS), Ok(Some(_)))
 }
 
+/// The registered command line (`"<dir>\remote.exe" --service`), if the service
+/// exists: where an install from before `InstallLocation` was read back lives.
+pub fn command() -> Option<String> {
+    let service = open(ServiceAccess::QUERY_CONFIG).ok()??;
+    let config = service.query_config().ok()?;
+    Some(config.executable_path.to_string_lossy().into_owned())
+}
+
 fn info(exe: &Path) -> ServiceInfo {
     ServiceInfo {
         name: OsString::from(SERVICE_NAME),
