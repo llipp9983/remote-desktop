@@ -10,6 +10,8 @@ pub enum ClientMsg {
     RemoveTrusted { device_id: Uuid },
     Disconnect { session: u64 },
     Answer { approval: u64, allow: bool },
+    /// Host setting: a new device that knows the code connects without asking.
+    SetAutoAcceptCode { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +30,8 @@ pub struct HostStatus {
     pub sessions: Vec<SessionView>,
     pub net: NetState,
     pub sas: bool,
+    /// New devices connect by code alone (no approval prompt).
+    pub auto_accept_code: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +82,7 @@ mod tests {
         rt(ClientMsg::RemoveTrusted { device_id: id });
         rt(ClientMsg::Disconnect { session: 9 });
         rt(ClientMsg::Answer { approval: 3, allow: true });
+        rt(ClientMsg::SetAutoAcceptCode { on: false });
         for net in [NetState::Starting, NetState::Ready, NetState::Offline("브로커 없음".into())] {
             rt(net.clone());
             rt(ServerMsg::Status(HostStatus {
@@ -86,6 +91,7 @@ mod tests {
                 sessions: vec![SessionView { id: 4, name: "데스크톱".into() }],
                 net,
                 sas: true,
+                auto_accept_code: false,
             }));
         }
         rt(ServerMsg::Approval(ApprovalPrompt {

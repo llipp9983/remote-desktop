@@ -1,6 +1,6 @@
 //! Machine data folder of the agent: `%ProgramData%\Remote\` (identity.json,
-//! trusted.json, agent.log, service.log), owned by Administrators and readable
-//! only by SYSTEM and Administrators.
+//! trusted.json, settings.json, agent.log, service.log), owned by Administrators
+//! and readable only by SYSTEM and Administrators.
 //!
 //! Standard users may create folders in `%ProgramData%` and own them, and write
 //! into a folder that still carries `%ProgramData%`'s inherited ACL. Anything

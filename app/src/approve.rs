@@ -83,6 +83,10 @@ impl link::Approver for UiApprover {
         );
         ok
     }
+
+    fn auto_accepted(&self, peer_name: &str, peer_id: Uuid) {
+        log!("host: auto-accepted new device '{peer_name}' ({peer_id}) by code");
+    }
 }
 
 /// Service mode: connects to the agent's control pipe (retrying every second),
@@ -260,6 +264,7 @@ mod tests {
             sessions: vec![],
             net: NetState::Ready,
             sas: false,
+            auto_accept_code: true,
         }
     }
 

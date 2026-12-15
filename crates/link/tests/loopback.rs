@@ -23,6 +23,8 @@ fn cfg() -> LinkConfig {
 struct CountingApprover {
     answer: bool,
     calls: AtomicUsize,
+    /// `auto_accepted` notifications (host setting on, no prompt).
+    auto: AtomicUsize,
 }
 
 #[async_trait]
@@ -30,6 +32,9 @@ impl Approver for CountingApprover {
     async fn approve(&self, _peer_name: &str, _peer_id: Uuid) -> bool {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.answer
+    }
+    fn auto_accepted(&self, _peer_name: &str, _peer_id: Uuid) {
+        self.auto.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -74,13 +79,24 @@ struct World {
     handle: HostHandle,
 }
 
+/// A host that asks before a new device connects (`auto_accept_code` off).
 async fn world(approve: bool) -> World {
+    world_with(approve, false).await
+}
+
+async fn world_with(approve: bool, auto_accept: bool) -> World {
     let signal = MemorySignal::new();
     let host = side("호스트PC");
+    host.store
+        .lock()
+        .unwrap()
+        .set_auto_accept_code(auto_accept)
+        .unwrap();
     let viewer = side("뷰어PC");
     let approver = Arc::new(CountingApprover {
         answer: approve,
         calls: AtomicUsize::new(0),
+        auto: AtomicUsize::new(0),
     });
     let handle = host_listen(host.store.clone(), signal.clone(), approver.clone(), cfg()).await;
     World {
@@ -222,6 +238,38 @@ async fn rate_limited_after_five_wrong_codes() {
     );
 }
 
+/// Default host setting: a correct code alone connects, with no prompt and no
+/// "waiting for approval" on the viewer; the device is then trusted.
+#[tokio::test]
+async fn auto_accept_connects_by_code_without_asking() {
+    let mut w = world_with(false, true).await;
+    let waits = Arc::new(AtomicUsize::new(0));
+    let w2 = waits.clone();
+    let v = viewer_connect_code(
+        &w.viewer.store,
+        w.signal.clone(),
+        &w.host.code(),
+        Box::new(move || {
+            w2.fetch_add(1, Ordering::SeqCst);
+        }),
+        cfg(),
+    )
+    .await
+    .expect("code connect");
+    let _h = w.next_incoming().await;
+    assert_eq!(w.approver.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.approver.auto.load(Ordering::SeqCst), 1);
+    assert_eq!(waits.load(Ordering::SeqCst), 0);
+    let viewer_id = w.viewer.id();
+    let t = w.host.store.lock().unwrap().find_trusted(&viewer_id).cloned();
+    assert_eq!(t.expect("trusted").name, "뷰어PC");
+    drop(v);
+    let _v = w.saved_connect().await.expect("saved connect");
+    let _h = w.next_incoming().await;
+    assert_eq!(w.approver.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.approver.auto.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn first_connect_asks_approval_once_saved_connect_never() {
     let mut w = world(true).await;
@@ -266,6 +314,11 @@ async fn denied_approval_reports_denied_and_stores_nothing() {
 async fn approval_timeout_is_denial() {
     let signal = MemorySignal::new();
     let host = side("호스트PC");
+    host.store
+        .lock()
+        .unwrap()
+        .set_auto_accept_code(false)
+        .unwrap();
     let viewer = side("뷰어PC");
     let _h = host_listen(
         host.store.clone(),

@@ -189,7 +189,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     logfile::init(&dir, "remote.log");
-    let store = match pairing::Store::open(&dir) {
+    let mut store = match pairing::Store::open(&dir) {
         Ok(s) => s,
         Err(e) => {
             log!("store: cannot open {}: {e}", dir.display());
@@ -210,6 +210,9 @@ fn main() -> eframe::Result {
     let pipe = control::pipe_name();
     let host_mode = mode::choose_mode(control::probe(&pipe.0), mode::service_installed(), pipe.1);
     log!("ui: host mode {host_mode:?}");
+    if host_mode == mode::HostMode::Portable {
+        hostside::log_settings(&mut store);
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

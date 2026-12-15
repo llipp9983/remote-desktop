@@ -6,6 +6,10 @@ use proto::DeviceCode;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub const ASK_NEW_DEVICES: &str = "새 컴퓨터는 승인 받고 연결";
+pub const AUTO_ACCEPT_NOTE: &str =
+    "코드를 아는 컴퓨터는 승인 없이 바로 연결됩니다. 코드가 새어 나갔다면 [새 코드 만들기]를 누르세요.";
+
 const REGEN_WARNING: &str =
     "새 코드를 만들면 옛 코드로는 새로 연결할 수 없습니다. 이미 등록된 컴퓨터는 그대로 유지됩니다.";
 
@@ -48,6 +52,7 @@ impl HomeUi {
                     let view = st.host_view();
                     self.banner(ui, st, &view);
                     self.my_code(ui, &view);
+                    self.approval_setting(ui, st, &view);
                     ui.add_space(14.0);
                     self.connect_box(ui, st);
                     ui.add_space(18.0);
@@ -125,6 +130,25 @@ impl HomeUi {
                 self.confirm_regen = true;
             }
         });
+    }
+
+    /// Checked = each new device needs the user's approval (`auto_accept_code` off).
+    fn approval_setting(&mut self, ui: &mut egui::Ui, st: &mut AppState, view: &HostView) {
+        // Service mode before the agent reports: the setting is not known yet.
+        if view.code.is_none() {
+            return;
+        }
+        let mut ask = !view.auto_accept_code;
+        if ui.checkbox(&mut ask, ASK_NEW_DEVICES).changed() {
+            st.set_auto_accept_code(!ask);
+        }
+        if !ask {
+            ui.label(
+                egui::RichText::new(AUTO_ACCEPT_NOTE)
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+        }
     }
 
     fn connect_box(&mut self, ui: &mut egui::Ui, st: &mut AppState) {

@@ -132,9 +132,12 @@ fn sealed_envelope_fields_are_authenticated() {
 
 // ---------------------------------------------------------------- code sessions
 
+/// A host that asks before a new device connects, so an accepted offer is
+/// answered with `PendingApproval`.
 async fn host_with_code() -> (Arc<MemorySignal>, HostHandle, DeviceCode, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store.set_auto_accept_code(false).unwrap();
     let code = store.identity().code.clone();
     let signal = MemorySignal::new();
     let cfg = LinkConfig {

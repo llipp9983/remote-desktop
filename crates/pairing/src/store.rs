@@ -65,11 +65,34 @@ struct IdentityFile {
     key_der: String,
 }
 
+/// Host settings (`settings.json`). Missing fields take their defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Settings {
+    /// A new device that knows the code connects without asking the user.
+    #[serde(default = "default_true")]
+    auto_accept_code: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            auto_accept_code: true,
+        }
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     identity: Identity,
     trusted: Vec<TrustedDevice>,
     peers: Vec<Peer>,
+    settings: Settings,
+    /// Why the settings file was ignored, for the owner's log.
+    settings_warning: Option<String>,
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -112,11 +135,21 @@ impl Store {
         };
         let trusted = load_json(&dir.join("trusted.json"))?.unwrap_or_default();
         let peers = load_json(&dir.join("peers.json"))?.unwrap_or_default();
+        // Settings never stop the store from opening: unreadable means defaults.
+        let (settings, settings_warning) = match load_json::<Settings>(&dir.join("settings.json")) {
+            Ok(s) => (s.unwrap_or_default(), None),
+            Err(e) => (
+                Settings::default(),
+                Some(format!("settings.json ignored ({e}); using defaults")),
+            ),
+        };
         let s = Store {
             dir: dir.to_path_buf(),
             identity,
             trusted,
             peers,
+            settings,
+            settings_warning,
         };
         s.save_identity()?; // persist a freshly created identity
         Ok(s)
@@ -150,6 +183,22 @@ impl Store {
 
     fn save_peers(&self) -> Result<()> {
         save_json(&self.dir.join("peers.json"), &self.peers)
+    }
+
+    /// A new device that pairs with the right code connects without asking
+    /// (default on). Off: the user approves each new device once.
+    pub fn auto_accept_code(&self) -> bool {
+        self.settings.auto_accept_code
+    }
+
+    pub fn set_auto_accept_code(&mut self, on: bool) -> Result<()> {
+        self.settings.auto_accept_code = on;
+        save_json(&self.dir.join("settings.json"), &self.settings)
+    }
+
+    /// Once: why the settings file could not be used (corrupt or unreadable).
+    pub fn take_settings_warning(&mut self) -> Option<String> {
+        self.settings_warning.take()
     }
 
     pub fn trusted(&self) -> &[TrustedDevice] {
@@ -318,6 +367,45 @@ mod tests {
         s.rename_peer(&id, "   ").unwrap();
         assert_eq!(s.peers()[0].alias, None);
         assert_eq!(s.peers()[0].display_name(), "DESKTOP-NEW");
+    }
+
+    #[test]
+    fn auto_accept_defaults_on_without_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(s.auto_accept_code());
+        assert_eq!(s.take_settings_warning(), None);
+        // An existing install (identity, no settings file) is also on.
+        drop(s);
+        assert!(!dir.path().join("settings.json").exists());
+        assert!(Store::open(dir.path()).unwrap().auto_accept_code());
+    }
+
+    #[test]
+    fn auto_accept_off_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.set_auto_accept_code(false).unwrap();
+        assert!(!s.auto_accept_code());
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(!s.auto_accept_code());
+        s.set_auto_accept_code(true).unwrap();
+        assert!(Store::open(dir.path()).unwrap().auto_accept_code());
+    }
+
+    #[test]
+    fn corrupt_settings_mean_auto_accept_on_with_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), b"{not json").unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(s.auto_accept_code());
+        assert!(s.take_settings_warning().is_some());
+        assert_eq!(s.take_settings_warning(), None);
+        // Unknown fields alone are not corruption.
+        std::fs::write(dir.path().join("settings.json"), br#"{"later":1}"#).unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(s.auto_accept_code());
+        assert_eq!(s.take_settings_warning(), None);
     }
 
     #[test]

@@ -129,6 +129,8 @@ pub struct HostView {
     pub sessions: Vec<(u64, String)>,
     /// `None` in portable mode.
     pub service: Option<ServiceState>,
+    /// New devices connect by code alone (no approval prompt).
+    pub auto_accept_code: bool,
 }
 
 /// Service mode view: the last status, but only while the pipe is up, so nothing
@@ -144,12 +146,15 @@ fn host_view_from_status(s: Option<&HostStatus>, connected: bool) -> HostView {
                 .collect(),
             sessions: s.sessions.iter().map(|v| (v.id, v.name.clone())).collect(),
             service: Some(ServiceState::Connected),
+            auto_accept_code: s.auto_accept_code,
         },
         None => HostView {
             code: None,
             trusted: Vec::new(),
             sessions: Vec::new(),
             service: Some(ServiceState::Connecting),
+            // Unknown until the agent reports; the setting is not shown meanwhile.
+            auto_accept_code: true,
         },
     }
 }
@@ -407,6 +412,15 @@ impl AppState {
         let _ = code_changed.send(());
     }
 
+    /// Host setting: `true` = a new device that knows the code connects without
+    /// asking. Saved here (portable) or by the agent (service mode).
+    pub fn set_auto_accept_code(&mut self, on: bool) {
+        match &self.host {
+            HostLink::Local { .. } => crate::hostside::set_auto_accept(&self.store, on),
+            HostLink::Service { .. } => self.send_service(ClientMsg::SetAutoAcceptCode { on }),
+        }
+    }
+
     pub fn connect_code(&mut self, code: DeviceCode) {
         self.start_connect(None, move |store, signal, cfg, waiting| {
             Box::pin(
@@ -560,6 +574,7 @@ impl AppState {
                         .collect(),
                     sessions,
                     service: None,
+                    auto_accept_code: s.auto_accept_code(),
                 }
             }
             HostLink::Service { tx, status } => {
@@ -704,6 +719,7 @@ mod tests {
             }],
             net: NetState::Ready,
             sas: false,
+            auto_accept_code: false,
         }
     }
 
@@ -726,6 +742,12 @@ mod tests {
         assert_eq!(v.trusted, vec![(Uuid::from_u128(7), "노트북".to_string())]);
         assert_eq!(v.sessions, vec![(4, "데스크톱".to_string())]);
         assert_eq!(v.service, Some(ServiceState::Connected));
+        assert!(!v.auto_accept_code);
+        let on = HostStatus {
+            auto_accept_code: true,
+            ..s
+        };
+        assert!(host_view_from_status(Some(&on), true).auto_accept_code);
     }
 
     #[test]

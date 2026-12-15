@@ -95,13 +95,14 @@ async fn agent_main(dir: &std::path::Path, stop_handle: Option<isize>) -> i32 {
         if dev_pipe { " (REMOTE_PIPE_NAME)" } else { "" }
     );
     // Opened only after the pipe guard: a second agent never touches the store.
-    let store = match Store::open(dir) {
+    let mut store = match Store::open(dir) {
         Ok(s) => s,
         Err(e) => {
             log!("agent: cannot open store {}: {e}", dir.display());
             return 1;
         }
     };
+    hostside::log_settings(&mut store);
     let server = Arc::new(server);
     let store = Arc::new(Mutex::new(store));
     let hosts = Arc::new(Mutex::new(HostRegistry::default()));
@@ -245,6 +246,7 @@ fn apply(cmd: HostCommand, side: &HostSide, code_tx: &mpsc::UnboundedSender<()>)
             log!("host: disconnect session {id}");
             side.hosts.lock().unwrap().stop(id);
         }
+        HostCommand::SetAutoAcceptCode(on) => hostside::set_auto_accept(&side.store, on),
     }
 }
 
@@ -271,6 +273,10 @@ impl link::Approver for PipeApprover {
             if ok { "approved" } else { "denied" }
         );
         ok
+    }
+
+    fn auto_accepted(&self, peer_name: &str, peer_id: Uuid) {
+        log!("host: auto-accepted new device '{peer_name}' ({peer_id}) by code");
     }
 }
 
@@ -313,6 +319,22 @@ mod tests {
             after
         );
         assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn set_auto_accept_persists_and_shows_in_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let side = side(dir.path());
+        assert!(side.status(&NetState::Ready).auto_accept_code);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        apply(HostCommand::SetAutoAcceptCode(false), &side, &tx);
+        assert!(!side.status(&NetState::Ready).auto_accept_code);
+        assert!(!Store::open(dir.path()).unwrap().auto_accept_code());
+        apply(HostCommand::SetAutoAcceptCode(true), &side, &tx);
+        assert!(side.status(&NetState::Ready).auto_accept_code);
+        assert!(Store::open(dir.path()).unwrap().auto_accept_code());
+        // Not a code change: the listener keeps its code subscription.
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

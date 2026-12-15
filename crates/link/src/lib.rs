@@ -68,6 +68,9 @@ pub fn protocol_version(conn: &quinn::Connection) -> u32 {
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, peer_name: &str, peer_id: Uuid) -> bool;
+    /// A new device was let in by its code alone (the host's
+    /// [`Store::auto_accept_code`] is on); [`Approver::approve`] is not called.
+    fn auto_accepted(&self, _peer_name: &str, _peer_id: Uuid) {}
 }
 
 /// `connect_timeout` bounds the signaling phase of every connect, measured from the
@@ -581,7 +584,9 @@ impl Host {
         }
     }
 
-    /// First registration: the user approves once (60 s, silence = deny).
+    /// First registration: with the host's `auto_accept_code` on, the right code
+    /// alone is enough (no `PendingApproval`, no prompt); otherwise the user
+    /// approves once (60 s, silence = deny).
     async fn approve_and_connect(
         self: Arc<Self>,
         session: u64,
@@ -591,17 +596,23 @@ impl Host {
     ) {
         let key = p.keys.seal_key;
         let rt = p.reply_topic;
-        self.reply(
-            &rt,
-            &sealed(&key, session, None, None, &SealedBody::PendingApproval),
-        )
-        .await;
-        let approved = tokio::time::timeout(
-            APPROVAL_TIMEOUT,
-            self.approver.approve(&viewer.name, viewer.device_id),
-        )
-        .await
-        .unwrap_or(false);
+        let auto = self.store.lock().unwrap().auto_accept_code();
+        let approved = if auto {
+            self.approver.auto_accepted(&viewer.name, viewer.device_id);
+            true
+        } else {
+            self.reply(
+                &rt,
+                &sealed(&key, session, None, None, &SealedBody::PendingApproval),
+            )
+            .await;
+            tokio::time::timeout(
+                APPROVAL_TIMEOUT,
+                self.approver.approve(&viewer.name, viewer.device_id),
+            )
+            .await
+            .unwrap_or(false)
+        };
         if !approved {
             let reject = SealedBody::Reject {
                 reason: RejectReason::Denied,

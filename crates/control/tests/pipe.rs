@@ -34,7 +34,7 @@ fn console() -> (Arc<AtomicU32>, Console) {
 }
 
 fn status(code: &str) -> HostStatus {
-    HostStatus { code: code.into(), trusted: vec![], sessions: vec![], net: NetState::Ready, sas: false }
+    HostStatus { code: code.into(), trusted: vec![], sessions: vec![], net: NetState::Ready, sas: false, auto_accept_code: true }
 }
 
 async fn next(rx: &mut UnboundedReceiver<ServerMsg>) -> ServerMsg {
@@ -81,6 +81,10 @@ async fn commands_are_forwarded() {
     assert_eq!(cmd(&mut cmds).await, HostCommand::Disconnect(4));
     a.send(ClientMsg::RegenerateCode);
     assert_eq!(cmd(&mut cmds).await, HostCommand::RegenerateCode);
+    a.send(ClientMsg::SetAutoAcceptCode { on: false });
+    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode(false));
+    a.send(ClientMsg::SetAutoAcceptCode { on: true });
+    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode(true));
 }
 
 #[tokio::test]

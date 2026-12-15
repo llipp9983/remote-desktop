@@ -82,6 +82,30 @@ pub async fn serve(
     }
 }
 
+fn new_devices_note(auto_accept: bool) -> &'static str {
+    if auto_accept {
+        "connect by code alone"
+    } else {
+        "need approval"
+    }
+}
+
+/// After opening the store: a settings file that was ignored, and the setting.
+pub fn log_settings(store: &mut Store) {
+    if let Some(w) = store.take_settings_warning() {
+        log!("store: {w}");
+    }
+    log!("host: new devices {}", new_devices_note(store.auto_accept_code()));
+}
+
+/// Changes and saves the host's "connect by code alone" setting.
+pub fn set_auto_accept(store: &Mutex<Store>, on: bool) {
+    match store.lock().unwrap().set_auto_accept_code(on) {
+        Ok(()) => log!("host: new devices {}", new_devices_note(on)),
+        Err(e) => log!("store: save settings: {e}"),
+    }
+}
+
 /// What the UI shows for this PC's host side.
 pub fn status_of(store: &Store, hosts: &HostRegistry, net: &NetState, sas: bool) -> HostStatus {
     HostStatus {
@@ -101,6 +125,7 @@ pub fn status_of(store: &Store, hosts: &HostRegistry, net: &NetState, sas: bool)
             .collect(),
         net: net.clone(),
         sas,
+        auto_accept_code: store.auto_accept_code(),
     }
 }
 
