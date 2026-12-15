@@ -70,8 +70,21 @@ impl FetchOpener for QuicOpener {
 
 /// The message for local clipboard text, if it goes to the peer: the peer
 /// announced [`features::CLIP_TEXT`] and the text is at most [`MAX_TEXT`] bytes.
+/// (Plain text only; the bridge uses [`outgoing`].)
+#[cfg(test)]
 pub fn outgoing_text(s: String, peer_features: u32) -> Option<ClipMsg> {
-    (peer_features & features::CLIP_TEXT != 0 && s.len() <= MAX_TEXT).then_some(ClipMsg::Text(s))
+    outgoing(s, false, peer_features)
+}
+
+/// [`outgoing_text`]; `private` text goes as `ClipMsg::PrivateText`.
+pub fn outgoing(s: String, private: bool, peer_features: u32) -> Option<ClipMsg> {
+    if peer_features & features::CLIP_TEXT == 0 || s.len() > MAX_TEXT {
+        return None;
+    }
+    Some(match private {
+        true => ClipMsg::PrivateText(s),
+        false => ClipMsg::Text(s),
+    })
 }
 
 /// Remembers the text both sides are known to have (the last sent or
@@ -197,36 +210,47 @@ async fn run(
     let mut echo = TextEcho::default();
     loop {
         tokio::select! {
-            c = local.recv() => match c {
-                Ok(LocalClip::Text(s)) => {
-                    if !echo.should_send(&s) {
-                        continue;
-                    }
-                    let len = s.len();
-                    match outgoing_text(s, peer_features) {
-                        Some(m) => {
-                            if let ClipMsg::Text(t) = &m {
-                                echo.shared(t);
-                            }
-                            if to_peer.send(m).await.is_err() {
-                                break;
-                            }
-                        }
-                        None if len > MAX_TEXT => {
-                            log!("clipboard: text of {len} bytes not sent (max {MAX_TEXT})");
-                        }
-                        None => {}
-                    }
+            c = local.recv() => {
+                let (s, private) = match c {
+                    Ok(LocalClip::Text(s)) => (s, false),
+                    Ok(LocalClip::PrivateText(s)) => (s, true),
+                    // Clipboard files: Task 9.
+                    Ok(LocalClip::Files(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if !echo.should_send(&s) {
+                    continue;
                 }
-                // Clipboard files: Task 9.
-                Ok(LocalClip::Files(_)) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+                let len = s.len();
+                let Some(m) = outgoing(s, private, peer_features) else {
+                    if len > MAX_TEXT {
+                        log!("clipboard: text of {len} bytes not sent (max {MAX_TEXT})");
+                    }
+                    continue;
+                };
+                let sent = match &m {
+                    ClipMsg::Text(t) | ClipMsg::PrivateText(t) => t.clone(),
+                    ClipMsg::Files { .. } => String::new(),
+                };
+                // Never wait on the peer here: the peer's messages must keep
+                // flowing. A full queue drops this text (newer content follows).
+                match to_peer.try_send(m) {
+                    Ok(()) => echo.shared(&sent),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        log!("clipboard: peer is slow; text of {len} bytes dropped");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
             m = from_peer.recv() => match m {
                 Some(ClipMsg::Text(s)) => {
                     echo.shared(&s);
                     clip.set_text(s);
+                }
+                Some(ClipMsg::PrivateText(s)) => {
+                    echo.shared(&s);
+                    clip.set_private_text(s);
                 }
                 // Clipboard files: Task 9.
                 Some(ClipMsg::Files { .. }) => {}
@@ -266,6 +290,18 @@ mod tests {
         assert_eq!(outgoing_text("a".repeat(MAX_TEXT + 1), features::ALL), None);
         assert_eq!(outgoing_text("a".into(), features::PUSH), None);
         assert_eq!(outgoing_text("a".into(), 0), None);
+    }
+
+    #[test]
+    fn private_text_goes_as_private() {
+        assert_eq!(
+            outgoing("pw".into(), true, features::CLIP_TEXT),
+            Some(ClipMsg::PrivateText("pw".into()))
+        );
+        assert_eq!(outgoing("pw".into(), true, features::PUSH), None);
+        assert_eq!(outgoing("a".repeat(MAX_TEXT + 1), true, features::ALL), None);
+        // The clipboard thread reads no more than can be sent.
+        assert_eq!(clip::MAX_TEXT_UNITS, MAX_TEXT);
     }
 
     #[test]

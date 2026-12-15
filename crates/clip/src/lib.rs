@@ -12,12 +12,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 
+/// Longest clipboard text read, in UTF-16 units of its memory block: bigger
+/// copies are not read at all (equal to `xfer::MAX_TEXT`; UTF-8 is never
+/// shorter than this unit count, so nothing sendable is skipped).
+pub const MAX_TEXT_UNITS: usize = 1024 * 1024;
+
 /// What another program put on the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalClip {
     Text(String),
     /// Files and folders copied in Explorer (`CF_HDROP`), full paths.
     Files(Vec<PathBuf>),
+    /// Text the source marked private: the clipboard also had
+    /// `ExcludeClipboardContentFromMonitorProcessing` or
+    /// `CanIncludeInClipboardHistory` = 0 (password managers do this).
+    PrivateText(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,8 +59,17 @@ impl Clipboard {
     /// Puts `s` on the clipboard as Unicode text, with our window as its owner
     /// (so the change is not reported back). Done on the clipboard thread;
     /// returns at once. A failure is logged (see [`set_log`]).
+    /// Only the newest text not yet applied is kept: a burst of calls puts
+    /// just the last one on the clipboard.
     pub fn set_text(&self, s: String) {
-        self.shared.send(thread::Cmd::SetText(s));
+        self.shared.set_text(s, false);
+    }
+
+    /// [`set_text`](Self::set_text), with `CanIncludeInClipboardHistory` and
+    /// `CanUploadToCloudClipboard` set to 0: the text stays out of Win+V
+    /// history and the cloud clipboard.
+    pub fn set_private_text(&self, s: String) {
+        self.shared.set_text(s, true);
     }
 }
 

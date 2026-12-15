@@ -1,9 +1,9 @@
 //! The clipboard thread: OLE, a message-only window that listens for
-//! clipboard changes, and commands from other threads (sent over a channel,
-//! then a posted `WM_APP` wakes the window).
-use crate::{hdrop, log, ClipError, LocalClip};
+//! clipboard changes, and requests from other threads (left in a shared slot
+//! that keeps only the newest text, then a posted `WM_APP` wakes the window).
+use crate::{hdrop, log, ClipError, LocalClip, MAX_TEXT_UNITS};
 use std::cell::RefCell;
-use std::sync::{mpsc, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use windows::core::{w, PCWSTR};
@@ -29,16 +29,20 @@ const OPEN_PAUSE: Duration = Duration::from_millis(50);
 const EVENTS: usize = 16;
 const CLASS: PCWSTR = w!("RemoteClipboardWatcher");
 
-pub(crate) enum Cmd {
-    SetText(String),
-    Quit,
+/// Work waiting for the thread. Bounded by construction: a newer text
+/// replaces one not applied yet.
+#[derive(Default)]
+struct Pending {
+    /// (text, private)
+    text: Option<(String, bool)>,
+    quit: bool,
 }
 
-/// What the clip handles share: the thread's window and channels. Dropping it
-/// ends the thread.
+/// What the clip handles share: the thread's window, events and pending work.
+/// Dropping it ends the thread.
 pub(crate) struct Shared {
     pub(crate) events: broadcast::Sender<LocalClip>,
-    cmds: mpsc::Sender<Cmd>,
+    pending: Arc<Mutex<Pending>>,
     /// The message-only window (`HWND` is not `Send`).
     hwnd: isize,
 }
@@ -46,31 +50,39 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn start() -> Result<Shared, ClipError> {
         let (events, _) = broadcast::channel(EVENTS);
-        let (cmds, cmd_rx) = mpsc::channel();
+        let pending = Arc::new(Mutex::new(Pending::default()));
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let tx = events.clone();
+        let (tx, work) = (events.clone(), pending.clone());
         std::thread::Builder::new()
             .name("clip".into())
-            .spawn(move || run(ready_tx, cmd_rx, tx))
+            .spawn(move || run(ready_tx, work, tx))
             .map_err(|e| ClipError::Start(e.to_string()))?;
         let hwnd = ready_rx
             .recv()
             .map_err(|_| ClipError::Start("the thread ended".into()))??;
-        Ok(Shared { events, cmds, hwnd })
+        Ok(Shared {
+            events,
+            pending,
+            hwnd,
+        })
     }
 
-    pub(crate) fn send(&self, cmd: Cmd) {
-        if self.cmds.send(cmd).is_ok() {
-            // SAFETY: posting to a window of another thread; a window that is
-            // already gone only makes the call fail.
-            _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0)) };
-        }
+    pub(crate) fn set_text(&self, text: String, private: bool) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).text = Some((text, private));
+        self.wake();
+    }
+
+    fn wake(&self) {
+        // SAFETY: posting to a window of another thread; a window that is
+        // already gone only makes the call fail.
+        _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0)) };
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.send(Cmd::Quit);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).quit = true;
+        self.wake();
     }
 }
 
@@ -79,7 +91,7 @@ struct State {
     hwnd: HWND,
     pid: u32,
     events: broadcast::Sender<LocalClip>,
-    cmds: mpsc::Receiver<Cmd>,
+    pending: Arc<Mutex<Pending>>,
 }
 
 thread_local! {
@@ -88,7 +100,7 @@ thread_local! {
 
 fn run(
     ready: mpsc::SyncSender<Result<isize, ClipError>>,
-    cmds: mpsc::Receiver<Cmd>,
+    pending: Arc<Mutex<Pending>>,
     events: broadcast::Sender<LocalClip>,
 ) {
     let fail = |what: &str, e: windows::core::Error| {
@@ -121,7 +133,7 @@ fn run(
             // SAFETY: plain query.
             pid: unsafe { GetCurrentProcessId() },
             events,
-            cmds,
+            pending,
         })
     });
     _ = ready.send(Ok(hwnd.0 as isize));
@@ -223,14 +235,22 @@ fn on_update() {
     else {
         return;
     };
-    if owner_pid() == pid {
+    // Nobody listens (no session) or we made the change: nothing to read.
+    if events.receiver_count() == 0 || owner_pid() == pid {
         return;
     }
     let read = with_open(hwnd, || {
         if hdrop::has_files() {
             hdrop::read_files().map(|f| (!f.is_empty()).then_some(LocalClip::Files(f)))
         } else if hdrop::has_text() {
-            hdrop::read_text().map(|t| Some(LocalClip::Text(t)))
+            let Some(text) = hdrop::read_text(MAX_TEXT_UNITS)? else {
+                log("clip: clipboard text too long; not synced");
+                return Ok(None);
+            };
+            Ok(Some(match hdrop::is_private() {
+                true => LocalClip::PrivateText(text),
+                false => LocalClip::Text(text),
+            }))
         } else {
             Ok(None)
         }
@@ -243,27 +263,27 @@ fn on_update() {
     }
 }
 
+/// Applies the pending work: the newest text only, then a quit.
 fn on_commands() {
-    loop {
-        let next = STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.cmds.try_recv())));
-        let Some((hwnd, Ok(cmd))) = next else {
-            return;
-        };
-        match cmd {
-            Cmd::SetText(text) => {
-                if let Err(e) = with_open(hwnd, || hdrop::write_text(&text)) {
-                    log(&format!("clip: cannot put text on the clipboard: {e}"));
-                }
-            }
-            Cmd::Quit => {
-                // SAFETY: our own window, on its thread; the loop then ends.
-                unsafe {
-                    _ = RemoveClipboardFormatListener(hwnd);
-                    _ = DestroyWindow(hwnd);
-                    PostQuitMessage(0);
-                }
-                return;
-            }
+    let Some((hwnd, pending)) = STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.pending.clone())))
+    else {
+        return;
+    };
+    let (text, quit) = {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        (p.text.take(), p.quit)
+    };
+    if let Some((text, private)) = text {
+        if let Err(e) = with_open(hwnd, || hdrop::write_text(&text, private)) {
+            log(&format!("clip: cannot put text on the clipboard: {e}"));
+        }
+    }
+    if quit {
+        // SAFETY: our own window, on its thread; the loop then ends.
+        unsafe {
+            _ = RemoveClipboardFormatListener(hwnd);
+            _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
         }
     }
 }

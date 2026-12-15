@@ -125,6 +125,10 @@ pub enum ClipMsg {
     Text(String),
     /// Files were copied; fetched on paste with `FetchMsg` naming `offer`.
     Files { offer: u64, count: u32 },
+    /// Text the source marked as private (e.g. copied from a password
+    /// manager): the receiver keeps it out of clipboard history and the cloud
+    /// clipboard.
+    PrivateText(String),
 }
 
 #[cfg(test)]
@@ -176,6 +180,7 @@ mod tests {
         rt(FetchMsg::Gone);
         rt(ClipMsg::Text("안녕\r\nhi".into()));
         rt(ClipMsg::Files { offer: 1, count: 4 });
+        rt(ClipMsg::PrivateText("pw".into()));
         rt(entry);
     }
 
@@ -185,5 +190,6 @@ mod tests {
         assert_eq!(encode(&PushMsg::Failed(Refusal::NoUser))[0], 6);
         assert_eq!(encode(&FetchMsg::Gone), [4]);
         assert_eq!(encode(&ClipMsg::Files { offer: 0, count: 0 })[0], 1);
+        assert_eq!(encode(&ClipMsg::PrivateText(String::new())), [2, 0]);
     }
 }
