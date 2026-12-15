@@ -1,12 +1,13 @@
 //! Rendezvous / message exchange: `Signal` trait with in-memory and MQTT implementations.
 
+mod fanout;
 mod mqtt;
 
 pub use mqtt::{default_brokers, BrokerAddr, MqttSignal};
 
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,19 +23,87 @@ pub enum SignalError {
 #[async_trait]
 pub trait Signal: Send + Sync {
     async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<(), SignalError>;
-    async fn subscribe(&self, topic: &str) -> Result<mpsc::Receiver<Vec<u8>>, SignalError>;
+    /// Messages published on `topic` from now on. Dropping the returned
+    /// [`Subscription`] releases it; once the last one for a topic is gone the
+    /// implementation unsubscribes (so short-lived reply topics never pile up).
+    async fn subscribe(&self, topic: &str) -> Result<Subscription, SignalError>;
+}
+
+type DropHook = Box<dyn FnOnce() + Send + Sync>;
+
+/// Receiving end of one [`Signal::subscribe`]. Dropping it closes the channel and
+/// tells the signal implementation, which unsubscribes when no receiver is left.
+pub struct Subscription {
+    rx: mpsc::Receiver<Vec<u8>>,
+    on_drop: Option<DropHook>,
+}
+
+impl std::fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscription").finish_non_exhaustive()
+    }
+}
+
+impl Subscription {
+    /// `on_drop` runs (synchronously, after the channel is closed) when the
+    /// subscription is dropped. It must not block.
+    pub fn new(rx: mpsc::Receiver<Vec<u8>>, on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Subscription {
+            rx,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    /// Next message; `None` once the signal is gone.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Close first so the sender side reports `is_closed()` inside the hook.
+        self.rx.close();
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+type Subs = HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>;
+
+/// Removes closed senders of `topic`; drops the topic once none is left.
+/// Returns `true` if the topic was removed.
+fn prune_topic(subs: &mut Subs, topic: &str) -> bool {
+    if let Some(list) = subs.get_mut(topic) {
+        list.retain(|tx| !tx.is_closed());
+        if list.is_empty() {
+            subs.remove(topic);
+            return true;
+        }
+    }
+    false
 }
 
 /// In-process Signal for tests. Messages published with no subscriber are discarded.
 pub struct MemorySignal {
-    subs: Mutex<HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>>,
+    subs: Arc<Mutex<Subs>>,
 }
 
 impl MemorySignal {
     pub fn new() -> Arc<MemorySignal> {
         Arc::new(MemorySignal {
-            subs: Mutex::new(HashMap::new()),
+            subs: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Topics with a live subscription.
+    pub fn topic_count(&self) -> usize {
+        self.subs.lock().unwrap().len()
     }
 }
 
@@ -56,7 +125,7 @@ impl Signal for MemorySignal {
         Ok(())
     }
 
-    async fn subscribe(&self, topic: &str) -> Result<mpsc::Receiver<Vec<u8>>, SignalError> {
+    async fn subscribe(&self, topic: &str) -> Result<Subscription, SignalError> {
         let (tx, rx) = mpsc::channel(64);
         self.subs
             .lock()
@@ -64,7 +133,13 @@ impl Signal for MemorySignal {
             .entry(topic.to_string())
             .or_default()
             .push(tx);
-        Ok(rx)
+        let weak: Weak<Mutex<Subs>> = Arc::downgrade(&self.subs);
+        let topic = topic.to_string();
+        Ok(Subscription::new(rx, move || {
+            if let Some(subs) = weak.upgrade() {
+                prune_topic(&mut subs.lock().unwrap(), &topic);
+            }
+        }))
     }
 }
 
@@ -104,14 +179,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_unsubscribes_when_last_receiver_drops() {
+        let s = MemorySignal::new();
+        let a = s.subscribe("t").await.unwrap();
+        let mut b = s.subscribe("t").await.unwrap();
+        assert_eq!(s.topic_count(), 1);
+        drop(a);
+        assert_eq!(s.topic_count(), 1, "one receiver is still alive");
+        s.publish("t", b"x".to_vec()).await.unwrap();
+        assert_eq!(b.recv().await.unwrap(), b"x");
+        drop(b);
+        assert_eq!(s.topic_count(), 0);
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn mqtt_live_roundtrip() {
         let brokers = default_brokers();
         let a = MqttSignal::connect(&brokers).await.unwrap();
         let b = MqttSignal::connect(&brokers).await.unwrap();
+        assert!(a.connected_brokers() >= 1);
         let topic = format!("remote-test/{:016x}", rand::random::<u64>());
+        let mut rx = b.subscribe(&topic).await.unwrap();
         let r = timeout(Duration::from_secs(10), async {
-            let mut rx = b.subscribe(&topic).await.unwrap();
             a.publish(&topic, b"ping".to_vec()).await.unwrap();
             rx.recv().await
         })
@@ -119,6 +209,11 @@ mod tests {
         .expect("timeout")
         .expect("closed");
         assert_eq!(r, b"ping");
+        // Sent over every connected broker, delivered once.
+        assert!(timeout(Duration::from_secs(2), rx.recv()).await.is_err(), "duplicate");
+        assert_eq!(b.topic_count(), 1);
+        drop(rx);
+        assert_eq!(b.topic_count(), 0);
     }
 
     #[tokio::test]
