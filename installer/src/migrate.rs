@@ -19,8 +19,15 @@ pub enum Migrated {
 ///
 /// `machine_data` must already exist and be secured (`sys::secure_dir`): a folder
 /// a user created there beforehand is moved aside first, so it never counts as an
-/// existing machine store. Copied files inherit its protected DACL.
-pub fn copy_host_data(user_data: &Path, machine_data: &Path) -> io::Result<Migrated> {
+/// existing machine store. Copied files inherit its protected DACL; `reown`
+/// (`sys::own_by_admins`) then makes Administrators their owner, since only
+/// SYSTEM/Administrators-owned entries pass the next `secure_dir`. A file that
+/// cannot be re-owned is deleted again (error).
+pub fn copy_host_data(
+    user_data: &Path,
+    machine_data: &Path,
+    reown: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Migrated> {
     let identity = user_data.join("identity.json");
     if machine_data.join("identity.json").exists() || !identity.is_file() {
         return Ok(Migrated::Nothing);
@@ -30,13 +37,37 @@ pub fn copy_host_data(user_data: &Path, machine_data: &Path) -> io::Result<Migra
     // present, so an interrupted copy is retried next time.
     let trusted = user_data.join("trusted.json");
     if trusted.is_file() {
-        std::fs::copy(&trusted, machine_data.join("trusted.json"))?;
+        let to = machine_data.join("trusted.json");
+        std::fs::copy(&trusted, &to)?;
+        reown_or_remove(&to, reown)?;
         copied.push("trusted.json");
     }
     let tmp = machine_data.join("identity.json.tmp");
     std::fs::copy(&identity, &tmp)?;
-    std::fs::rename(&tmp, machine_data.join("identity.json"))?;
+    let to = machine_data.join("identity.json");
+    std::fs::rename(&tmp, &to)?;
+    reown_or_remove(&to, reown)?;
     Ok(Migrated::Copied(copied))
+}
+
+fn reown_or_remove(path: &Path, reown: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    reown(path).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Appends `text` to `setup.log` in the machine data folder and re-owns it (see
+/// [`copy_host_data`]); best effort: a log that cannot be re-owned is deleted, so
+/// it never makes the store look planted.
+pub fn append_setup_log(data_dir: &Path, text: &str, reown: &mut impl FnMut(&Path) -> io::Result<()>) {
+    use std::io::Write;
+    let path = data_dir.join("setup.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(text.as_bytes());
+    }
+    if path.exists() {
+        let _ = reown_or_remove(&path, reown);
+    }
 }
 
 /// Whether the phase-1 per-user install is on this account.
@@ -72,6 +103,65 @@ mod tests {
     use std::fs::{read_to_string as read, write};
     use tempfile::tempdir;
 
+    fn no_reown(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Records the files handed to the re-own step.
+    #[derive(Default)]
+    struct Reowned(Vec<String>);
+
+    impl Reowned {
+        fn f(&mut self) -> impl FnMut(&Path) -> io::Result<()> + '_ {
+            |p: &Path| {
+                assert!(p.exists(), "re-owned after it was written: {}", p.display());
+                self.0.push(p.file_name().unwrap().to_string_lossy().into_owned());
+                Ok(())
+            }
+        }
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn every_file_the_installer_writes_into_the_data_folder_is_reowned() {
+        // The elevated installer's files may get the admin's own SID as owner
+        // (owner policy, UAC off); `children_trusted` accepts only
+        // SYSTEM/Administrators, so each one must be re-owned to Administrators
+        // or the next update would move the live store aside.
+        let (u, m) = (tempdir().unwrap(), tempdir().unwrap());
+        write(u.path().join("identity.json"), "I").unwrap();
+        write(u.path().join("trusted.json"), "T").unwrap();
+        let mut r = Reowned::default();
+        copy_host_data(u.path(), m.path(), &mut r.f()).unwrap();
+        append_setup_log(m.path(), "[1] setup\n", &mut r.f());
+        append_setup_log(m.path(), "[2] setup\n", &mut r.f());
+        assert_eq!(read(m.path().join("setup.log")).unwrap(), "[1] setup\n[2] setup\n");
+        let mut got = r.0.clone();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, entries(m.path()), "re-owned = everything in the folder");
+        assert_eq!(r.0.iter().filter(|n| *n == "setup.log").count(), 2, "after each append");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_reowned_is_not_left_behind() {
+        let (u, m) = (tempdir().unwrap(), tempdir().unwrap());
+        write(u.path().join("identity.json"), "I").unwrap();
+        write(u.path().join("trusted.json"), "T").unwrap();
+        let mut fail = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
+        assert!(copy_host_data(u.path(), m.path(), &mut fail).is_err());
+        append_setup_log(m.path(), "x\n", &mut fail);
+        assert!(entries(m.path()).is_empty(), "{:?}", entries(m.path()));
+    }
+
     #[test]
     fn copies_identity_and_trusted_when_machine_store_is_empty() {
         let (u, m) = (tempdir().unwrap(), tempdir().unwrap());
@@ -79,7 +169,7 @@ mod tests {
         write(u.path().join("trusted.json"), "T").unwrap();
         write(u.path().join("peers.json"), "P").unwrap();
         assert_eq!(
-            copy_host_data(u.path(), m.path()).unwrap(),
+            copy_host_data(u.path(), m.path(), &mut no_reown).unwrap(),
             Migrated::Copied(vec!["identity.json", "trusted.json"])
         );
         assert_eq!(read(m.path().join("identity.json")).unwrap(), "I");
@@ -93,7 +183,7 @@ mod tests {
         write(u.path().join("identity.json"), "USER").unwrap();
         write(u.path().join("trusted.json"), "USER").unwrap();
         write(m.path().join("identity.json"), "MACHINE").unwrap();
-        assert_eq!(copy_host_data(u.path(), m.path()).unwrap(), Migrated::Nothing);
+        assert_eq!(copy_host_data(u.path(), m.path(), &mut no_reown).unwrap(), Migrated::Nothing);
         assert_eq!(read(m.path().join("identity.json")).unwrap(), "MACHINE");
         assert!(!m.path().join("trusted.json").exists());
     }
@@ -102,12 +192,12 @@ mod tests {
     fn nothing_to_copy_without_user_identity() {
         let (u, m) = (tempdir().unwrap(), tempdir().unwrap());
         // Empty user folder.
-        assert_eq!(copy_host_data(u.path(), m.path()).unwrap(), Migrated::Nothing);
+        assert_eq!(copy_host_data(u.path(), m.path(), &mut no_reown).unwrap(), Migrated::Nothing);
         // Missing user folder, but a stray trusted.json elsewhere does not count.
         let missing = u.path().join("no-such-folder");
-        assert_eq!(copy_host_data(&missing, m.path()).unwrap(), Migrated::Nothing);
+        assert_eq!(copy_host_data(&missing, m.path(), &mut no_reown).unwrap(), Migrated::Nothing);
         write(u.path().join("trusted.json"), "T").unwrap();
-        assert_eq!(copy_host_data(u.path(), m.path()).unwrap(), Migrated::Nothing);
+        assert_eq!(copy_host_data(u.path(), m.path(), &mut no_reown).unwrap(), Migrated::Nothing);
         assert_eq!(std::fs::read_dir(m.path()).unwrap().count(), 0);
     }
 
@@ -116,7 +206,7 @@ mod tests {
         let (u, m) = (tempdir().unwrap(), tempdir().unwrap());
         write(u.path().join("identity.json"), "I").unwrap();
         assert_eq!(
-            copy_host_data(u.path(), m.path()).unwrap(),
+            copy_host_data(u.path(), m.path(), &mut no_reown).unwrap(),
             Migrated::Copied(vec!["identity.json"])
         );
         assert!(!m.path().join("trusted.json").exists());

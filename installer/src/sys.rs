@@ -86,9 +86,11 @@ unsafe fn process_user(process: HANDLE) -> Option<Vec<u8>> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
-        let mut buf = vec![0u8; 256];
+        // u64s: aligned for the TOKEN_USER (pointer) read below.
+        let mut buf = [0u64; 64];
         let mut len = 0u32;
-        let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), buf.len() as u32, &mut len);
+        let size = std::mem::size_of_val(&buf) as u32;
+        let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size, &mut len);
         let _ = CloseHandle(token);
         r.ok()?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
@@ -449,6 +451,30 @@ fn win32_io(e: windows::core::Error) -> io::Error {
     }
 }
 
+/// Makes BUILTIN\Administrators the owner of `path` (a file the installer wrote
+/// into the machine data folder). An elevated token's default owner may be the
+/// admin's own SID (owner policy "object creator", UAC off), which the next
+/// [`secure_dir`] would take for a planted file.
+pub fn own_by_admins(path: &Path) -> io::Result<()> {
+    let mut admins = well_known(WinBuiltinAdministratorsSid)?;
+    let path = HSTRING::from(path.as_os_str());
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(path.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(PSID(admins.as_mut_ptr().cast())),
+            None,
+            None,
+            None,
+        )
+    };
+    if err.is_err() {
+        return Err(io::Error::from_raw_os_error(err.0 as i32));
+    }
+    Ok(())
+}
+
 /// Owner = Administrators and the protected DACL, in one call (children inherit).
 fn set_owner_and_dacl(dir: &Path) -> io::Result<()> {
     let mut admins = well_known(WinBuiltinAdministratorsSid)?;
@@ -522,7 +548,7 @@ mod tests {
         std::fs::write(user.join("identity.json"), b"USER").unwrap();
         std::fs::create_dir(&dir).unwrap(); // stands in for create_protected
         assert_eq!(
-            crate::migrate::copy_host_data(&user, &dir).unwrap(),
+            crate::migrate::copy_host_data(&user, &dir, &mut |_: &Path| Ok(())).unwrap(),
             crate::migrate::Migrated::Copied(vec!["identity.json"])
         );
         assert_eq!(std::fs::read(dir.join("identity.json")).unwrap(), b"USER");
@@ -571,6 +597,21 @@ mod tests {
         let mut system = well_known(WinLocalSystemSid).unwrap();
         let n = unsafe { GetLengthSid(PSID(system.as_mut_ptr().cast())) } as usize;
         assert_ne!(me, system[..n].to_vec(), "tests do not run as SYSTEM");
+    }
+
+    #[test]
+    fn reowning_needs_elevation_and_unelevated_files_stay_untrusted() {
+        // Unelevated, Administrators is deny-only in the token, so it cannot be
+        // made the owner; elevated (the installer) it can. Either way a file is
+        // trusted only once its owner is SYSTEM/Administrators.
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("setup.log");
+        std::fs::write(&f, b"x").unwrap();
+        match own_by_admins(&f) {
+            Ok(()) => assert!(owner_trusted(&f).unwrap(), "re-owned to Administrators"),
+            Err(_) => assert!(!owner_trusted(&f).unwrap()),
+        }
+        assert_eq!(RealDir.children_trusted(dir.path()).unwrap(), owner_trusted(&f).unwrap());
     }
 
     #[test]

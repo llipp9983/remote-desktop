@@ -84,6 +84,11 @@ fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String
             if machine_ui_was_running {
                 let _ = shell::launch_unelevated(&m.app_exe(), "--autostart", &m.dir);
             }
+            // The phase-1 app is removed only after success: still there, so
+            // bring it back too if it was running.
+            if old_ui_was_running {
+                let _ = shell::launch_unelevated(&u.app_exe(), "--autostart", &u.dir);
+            }
             return Err(e);
         }
         let problems = rollback::roll_back(&mut RealUndo(m));
@@ -131,7 +136,7 @@ fn install_machine(m: &MachineLayout, u: &UserLayout) -> Result<(), String> {
         .map_err(|e| format!("제거 정보를 등록할 수 없습니다.\n\n{e}"))?;
 
     let moved = sys::secure_dir(&m.data_dir)?;
-    let migrated = migrate::copy_host_data(&u.data_dir, &m.data_dir)
+    let migrated = migrate::copy_host_data(&u.data_dir, &m.data_dir, &mut |p: &Path| sys::own_by_admins(p))
         .map_err(|e| fail("코드와 등록된 기기를 옮길 수 없습니다", &u.data_dir, e))?;
     setup_log(&m.data_dir, &moved, &migrated, u);
 
@@ -184,9 +189,9 @@ impl rollback::Undo for RealUndo<'_> {
     }
 }
 
-/// Appends what happened to the machine data to `setup.log` there (best effort).
+/// Appends what happened to the machine data to `setup.log` there (best effort,
+/// re-owned to Administrators like every file the installer writes there).
 fn setup_log(data_dir: &Path, moved: &[std::path::PathBuf], migrated: &migrate::Migrated, u: &UserLayout) {
-    use std::io::Write;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -201,9 +206,7 @@ fn setup_log(data_dir: &Path, moved: &[std::path::PathBuf], migrated: &migrate::
             lines.push_str(&format!("  copied {} from {}\n", files.join(", "), u.data_dir.display()))
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("setup.log")) {
-        let _ = f.write_all(lines.as_bytes());
-    }
+    migrate::append_setup_log(data_dir, &lines, &mut |p: &Path| sys::own_by_admins(p));
 }
 
 fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String> {
