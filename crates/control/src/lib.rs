@@ -7,7 +7,7 @@ pub mod msg;
 pub mod route;
 pub mod server;
 
-pub use client::{probe, server_trusted, ControlClient, PipeProbe};
+pub use client::{probe, server_trusted, service_installed, ControlClient, PipeProbe};
 pub use frame::{read_msg, write_msg};
 pub use msg::*;
 pub use route::{approval_targets, Approvals, ClientInfo, Resolved};

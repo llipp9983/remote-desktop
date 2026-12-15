@@ -7,6 +7,7 @@ mod approve;
 mod hosts;
 mod hostside;
 mod logfile;
+mod mode;
 mod render;
 mod state;
 mod ui;
@@ -184,6 +185,11 @@ fn main() -> eframe::Result {
     // Started at sign-in: stay out of the way until needed (an approval request
     // still brings the window up).
     let autostart = std::env::args().any(|a| a == "--autostart");
+    // The agent hosts when the service is installed (or a dev pipe is named);
+    // otherwise this process hosts itself.
+    let pipe = control::pipe_name();
+    let host_mode = mode::choose_mode(control::probe(&pipe.0), mode::service_installed(), pipe.1);
+    log!("ui: host mode {host_mode:?}");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -208,7 +214,8 @@ fn main() -> eframe::Result {
                 rs.target_format
             );
             render::init(&rs);
-            let state = state::AppState::new(store, cc.egui_ctx.clone(), auto_connect);
+            let state =
+                state::AppState::new(store, cc.egui_ctx.clone(), auto_connect, host_mode, pipe);
             Ok(Box::new(ui::RemoteApp::new(state, rs, autostart)) as Box<dyn eframe::App>)
         }),
     );

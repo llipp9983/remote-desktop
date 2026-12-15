@@ -5,7 +5,8 @@ use crate::approve::UiApprover;
 use crate::hosts::HostRegistry;
 use crate::hostside::{self, HostSide};
 use crate::log;
-use control::NetState;
+use crate::mode::HostMode;
+use control::{ClientMsg, ControlClient, HostStatus, NetState};
 use eframe::egui;
 use link::{ConnectError, Link, LinkConfig};
 use pairing::{Peer, Store};
@@ -82,6 +83,73 @@ pub enum AppEvent {
         msg: String,
     },
     Online(HashMap<Uuid, bool>),
+    /// Service mode: connected to the agent's control pipe.
+    ServiceUp(Arc<ControlClient>),
+    /// Service mode: the agent's latest status.
+    ServiceStatus(HostStatus),
+    /// Service mode: the pipe closed (agent stopped, restarted or crashed).
+    ServiceDown,
+    /// Service mode: the agent speaks another protocol version; retrying stopped.
+    ServiceVersionMismatch,
+}
+
+/// Shown where the network error goes when the agent is a different version.
+pub const SERVICE_VERSION_MISMATCH: &str =
+    "원격 서비스와 버전이 다릅니다. 설치 파일을 다시 실행하세요";
+
+/// Who runs the host side.
+pub enum HostLink {
+    /// Portable: this process hosts (store + registry here).
+    Local {
+        hosts: Arc<Mutex<HostRegistry>>,
+        code_changed: mpsc::UnboundedSender<()>,
+    },
+    /// Service mode: the agent hosts; `tx` while the pipe is up.
+    Service {
+        tx: Option<Arc<ControlClient>>,
+        status: Option<HostStatus>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    Connecting,
+    Connected,
+}
+
+/// What the home screen shows for this PC's host side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostView {
+    /// `None` while the agent is not connected (or has not reported yet).
+    pub code: Option<String>,
+    pub trusted: Vec<(Uuid, String)>,
+    /// (session id, viewer name) of everyone controlling this PC.
+    pub sessions: Vec<(u64, String)>,
+    /// `None` in portable mode.
+    pub service: Option<ServiceState>,
+}
+
+/// Service mode view: the last status, but only while the pipe is up, so nothing
+/// stale (a [끊기] on a gone session id) shows while reconnecting.
+fn host_view_from_status(s: Option<&HostStatus>, connected: bool) -> HostView {
+    match s.filter(|_| connected) {
+        Some(s) => HostView {
+            code: Some(s.code.clone()),
+            trusted: s
+                .trusted
+                .iter()
+                .map(|t| (t.device_id, t.name.clone()))
+                .collect(),
+            sessions: s.sessions.iter().map(|v| (v.id, v.name.clone())).collect(),
+            service: Some(ServiceState::Connected),
+        },
+        None => HostView {
+            code: None,
+            trusted: Vec::new(),
+            sessions: Vec::new(),
+            service: Some(ServiceState::Connecting),
+        },
+    }
 }
 
 pub struct AppState {
@@ -92,11 +160,11 @@ pub struct AppState {
     rx: Receiver<AppEvent>,
     net: Option<(Arc<dyn Signal>, LinkConfig)>,
     pub net_error: Option<String>,
-    code_changed: mpsc::UnboundedSender<()>,
+    /// Service mode: why the agent cannot be used (shown instead of "연결하는 중").
+    pub service_error: Option<String>,
     probe_now: Arc<Notify>,
     pub approvals: VecDeque<ApprovalRequest>,
-    /// Sessions in which someone controls this PC (shared with the network task).
-    pub hosts: Arc<Mutex<HostRegistry>>,
+    host: HostLink,
     pub connecting: Option<Connecting>,
     pub connect_error: Option<String>,
     pub online: HashMap<Uuid, bool>,
@@ -114,7 +182,14 @@ fn send(tx: &Sender<AppEvent>, ctx: &egui::Context, ev: AppEvent) {
 }
 
 impl AppState {
-    pub fn new(store: Store, ctx: egui::Context, auto_connect: Option<AutoConnect>) -> AppState {
+    /// `pipe` = control pipe name and whether it is a development override.
+    pub fn new(
+        store: Store,
+        ctx: egui::Context,
+        auto_connect: Option<AutoConnect>,
+        mode: HostMode,
+        pipe: (String, bool),
+    ) -> AppState {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("remote-net")
@@ -122,15 +197,42 @@ impl AppState {
             .expect("tokio runtime");
         let store = Arc::new(Mutex::new(store));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (code_changed, code_rx) = mpsc::unbounded_channel();
         let probe_now = Arc::new(Notify::new());
-        let hosts = Arc::new(Mutex::new(HostRegistry::default()));
+        let (host, local) = match mode {
+            HostMode::Portable => {
+                let (code_changed, code_rx) = mpsc::unbounded_channel();
+                let hosts = Arc::new(Mutex::new(HostRegistry::default()));
+                let local = Some((hosts.clone(), code_rx));
+                (
+                    HostLink::Local {
+                        hosts,
+                        code_changed,
+                    },
+                    local,
+                )
+            }
+            HostMode::Service => {
+                let (name, dev) = pipe;
+                rt.spawn(crate::approve::service_link(
+                    name,
+                    dev,
+                    tx.clone(),
+                    ctx.clone(),
+                ));
+                (
+                    HostLink::Service {
+                        tx: None,
+                        status: None,
+                    },
+                    None,
+                )
+            }
+        };
         rt.spawn(net_main(
             store.clone(),
-            hosts.clone(),
+            local,
             tx.clone(),
             ctx.clone(),
-            code_rx,
             probe_now.clone(),
         ));
         AppState {
@@ -141,10 +243,10 @@ impl AppState {
             rx,
             net: None,
             net_error: None,
-            code_changed,
+            service_error: None,
             probe_now,
             approvals: VecDeque::new(),
-            hosts,
+            host,
             connecting: None,
             connect_error: None,
             online: HashMap::new(),
@@ -200,12 +302,15 @@ impl AppState {
                     self.net_error = Some(e);
                 }
                 AppEvent::Approval(mut req) => {
-                    req.replaces = self
-                        .store
-                        .lock()
-                        .unwrap()
-                        .find_trusted(&req.peer_id)
-                        .is_some();
+                    // The agent computes `replaces` from its own store.
+                    if matches!(self.host, HostLink::Local { .. }) {
+                        req.replaces = self
+                            .store
+                            .lock()
+                            .unwrap()
+                            .find_trusted(&req.peer_id)
+                            .is_some();
+                    }
                     self.approvals.push_back(req);
                     new_approval = true;
                 }
@@ -240,6 +345,25 @@ impl AppState {
                     }
                 }
                 AppEvent::Online(map) => self.online = map,
+                AppEvent::ServiceUp(client) => {
+                    if let HostLink::Service { tx, .. } = &mut self.host {
+                        *tx = Some(client);
+                    }
+                }
+                AppEvent::ServiceStatus(s) => {
+                    if let HostLink::Service { status, .. } = &mut self.host {
+                        *status = Some(s);
+                    }
+                }
+                AppEvent::ServiceDown => {
+                    if let HostLink::Service { tx, status } = &mut self.host {
+                        *tx = None;
+                        *status = None;
+                    }
+                }
+                AppEvent::ServiceVersionMismatch => {
+                    self.service_error = Some(SERVICE_VERSION_MISMATCH.to_string());
+                }
             }
         }
         // Answered or expired requests leave the queue.
@@ -254,14 +378,27 @@ impl AppState {
         }
     }
 
+    /// Sends a command to the agent if the pipe is up (service mode only).
+    fn send_service(&self, m: ClientMsg) {
+        match &self.host {
+            HostLink::Service { tx: Some(c), .. } => c.send(m),
+            HostLink::Service { tx: None, .. } => log!("ui: service not connected; {m:?} dropped"),
+            HostLink::Local { .. } => {}
+        }
+    }
+
     /// Regenerates this PC's code; old code stops working for new registrations.
     pub fn regenerate_code(&mut self) {
+        let HostLink::Local { code_changed, .. } = &self.host else {
+            self.send_service(ClientMsg::RegenerateCode);
+            return;
+        };
         let mut s = self.store.lock().unwrap();
         s.identity_mut().regenerate_code();
         if let Err(e) = s.save_identity() {
             log!("store: save identity: {e}");
         }
-        let _ = self.code_changed.send(());
+        let _ = code_changed.send(());
     }
 
     pub fn connect_code(&mut self, code: DeviceCode) {
@@ -390,26 +527,53 @@ impl AppState {
 
     /// The device can no longer connect, and its live sessions end at once.
     pub fn remove_trusted(&mut self, id: &Uuid) {
-        match crate::hosts::remove_trusted(&self.store, &self.hosts, id) {
+        let HostLink::Local { hosts, .. } = &self.host else {
+            self.send_service(ClientMsg::RemoveTrusted { device_id: *id });
+            return;
+        };
+        match crate::hosts::remove_trusted(&self.store, hosts, id) {
             Ok(0) => log!("host: removed trusted device {id}"),
             Ok(n) => log!("host: removed trusted device {id}; ended {n} live session(s)"),
             Err(e) => log!("store: remove trusted: {e}"),
         }
     }
 
-    /// (id, viewer name) of every session controlling this PC.
-    pub fn host_sessions(&self) -> Vec<(u64, String)> {
-        self.hosts.lock().unwrap().list()
+    /// Code, trusted devices and live host sessions: from this process's store and
+    /// registry (portable) or from the agent's last status (service mode).
+    pub fn host_view(&self) -> HostView {
+        match &self.host {
+            HostLink::Local { hosts, .. } => {
+                let sessions = hosts.lock().unwrap().list();
+                let s = self.store.lock().unwrap();
+                HostView {
+                    code: Some(s.identity().code.display()),
+                    trusted: s
+                        .trusted()
+                        .iter()
+                        .map(|t| (t.device_id, t.name.clone()))
+                        .collect(),
+                    sessions,
+                    service: None,
+                }
+            }
+            HostLink::Service { tx, status } => {
+                host_view_from_status(status.as_ref(), tx.is_some())
+            }
+        }
     }
 
     /// App exit: ends host sessions (they say `Bye`) and gives them, and any viewer
     /// sessions just closed, a moment to deliver it before the runtime is dropped.
+    /// In service mode the agent's sessions are not this process's to end.
     pub fn shutdown(&mut self, viewers_closed: bool) {
-        self.hosts.lock().unwrap().close();
-        let until = Instant::now() + Duration::from_millis(1500);
-        while !self.hosts.lock().unwrap().is_empty() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-            self.poll();
+        if let HostLink::Local { hosts, .. } = &self.host {
+            let hosts = hosts.clone();
+            hosts.lock().unwrap().close();
+            let until = Instant::now() + Duration::from_millis(1500);
+            while !hosts.lock().unwrap().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+                self.poll();
+            }
         }
         if viewers_closed {
             std::thread::sleep(Duration::from_millis(300));
@@ -417,21 +581,25 @@ impl AppState {
     }
 
     pub fn disconnect_host(&mut self, id: u64) {
-        self.hosts.lock().unwrap().stop(id);
+        match &self.host {
+            HostLink::Local { hosts, .. } => hosts.lock().unwrap().stop(id),
+            HostLink::Service { .. } => self.send_service(ClientMsg::Disconnect { session: id }),
+        }
     }
 }
 
 type ConnectFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Link, ConnectError>> + Send>>;
 
-/// Startup: connect to the MQTT brokers (retrying), then host forever and probe
-/// peers every 10 s. STUN names are resolved per session by `link`.
+/// Startup: connect to the MQTT brokers (retrying), probe peers every 10 s and,
+/// in portable mode (`local` = registry + code-change receiver), host forever.
+/// In service mode the agent hosts; this signaling is only for the viewer side.
+/// STUN names are resolved per session by `link`.
 async fn net_main(
     store: Arc<Mutex<Store>>,
-    hosts: Arc<Mutex<HostRegistry>>,
+    local: Option<(Arc<Mutex<HostRegistry>>, mpsc::UnboundedReceiver<()>)>,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
-    mut code_rx: mpsc::UnboundedReceiver<()>,
     probe_now: Arc<Notify>,
 ) {
     let cfg = LinkConfig::default();
@@ -457,6 +625,9 @@ async fn net_main(
         probe_now,
     ));
 
+    let Some((hosts, mut code_rx)) = local else {
+        return;
+    };
     let approver = Arc::new(UiApprover {
         tx: tx.clone(),
         ctx: ctx.clone(),
@@ -506,5 +677,58 @@ async fn probe_loop(
             _ = tokio::time::sleep(PROBE_INTERVAL) => {}
             _ = probe_now.notified() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use control::{SessionView, TrustedView};
+
+    fn status() -> HostStatus {
+        HostStatus {
+            code: "ABCD-EFGH-JKLM".into(),
+            trusted: vec![TrustedView {
+                device_id: Uuid::from_u128(7),
+                name: "노트북".into(),
+            }],
+            sessions: vec![SessionView {
+                id: 4,
+                name: "데스크톱".into(),
+            }],
+            net: NetState::Ready,
+            sas: false,
+        }
+    }
+
+    #[test]
+    fn view_before_first_status_has_no_code() {
+        let v = host_view_from_status(None, false);
+        assert_eq!(v.code, None);
+        assert!(matches!(v.service, Some(ServiceState::Connecting)));
+        // Connected but no status yet: still nothing to show.
+        let v = host_view_from_status(None, true);
+        assert_eq!(v.code, None);
+        assert!(matches!(v.service, Some(ServiceState::Connecting)));
+    }
+
+    #[test]
+    fn view_mirrors_status() {
+        let s = status();
+        let v = host_view_from_status(Some(&s), true);
+        assert_eq!(v.code.as_deref(), Some("ABCD-EFGH-JKLM"));
+        assert_eq!(v.trusted, vec![(Uuid::from_u128(7), "노트북".to_string())]);
+        assert_eq!(v.sessions, vec![(4, "데스크톱".to_string())]);
+        assert_eq!(v.service, Some(ServiceState::Connected));
+    }
+
+    #[test]
+    fn view_after_disconnect_keeps_nothing_stale() {
+        let s = status();
+        let v = host_view_from_status(Some(&s), false);
+        assert_eq!(v.code, None);
+        assert!(v.sessions.is_empty());
+        assert!(v.trusted.is_empty());
+        assert_eq!(v.service, Some(ServiceState::Connecting));
     }
 }

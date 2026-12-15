@@ -164,6 +164,17 @@ impl Drop for Sc {
     }
 }
 
+/// Whether the service `name` is installed (running or not). Works unelevated.
+pub fn service_installed(name: &str) -> bool {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let scm = Sc(scm);
+        OpenServiceW(scm.0, &HSTRING::from(name), SERVICE_QUERY_STATUS).map(Sc).is_ok()
+    }
+}
+
 /// Process id of the service `name` while it is running.
 fn service_pid(name: &str) -> Option<u32> {
     unsafe {
@@ -198,6 +209,12 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(parent, Some(std::process::id()));
+    }
+
+    #[test]
+    fn installed_service_is_seen_unelevated() {
+        assert!(service_installed("Schedule"));
+        assert!(!service_installed("RemoteDesktopHost-does-not-exist"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Main window: this PC's code, code entry, "내 컴퓨터" cards, the devices allowed
 //! to control this PC, the "connected now" banner and the one-time approval dialog.
-use crate::state::AppState;
+use crate::state::{AppState, HostView, ServiceState};
 use eframe::egui;
 use proto::DeviceCode;
 use std::time::{Duration, Instant};
@@ -45,22 +45,31 @@ impl HomeUi {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.banner(ui, st);
-                    self.my_code(ui, st);
+                    let view = st.host_view();
+                    self.banner(ui, st, &view);
+                    self.my_code(ui, &view);
                     ui.add_space(14.0);
                     self.connect_box(ui, st);
                     ui.add_space(18.0);
                     self.peer_cards(ui, st);
                     ui.add_space(18.0);
-                    self.trusted_list(ui, st);
+                    self.trusted_list(ui, &view);
                 });
         });
         self.dialogs(&ctx, st);
     }
 
-    fn banner(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
+    fn banner(&mut self, ui: &mut egui::Ui, st: &mut AppState, view: &HostView) {
+        if let Some(e) = &st.service_error {
+            ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(200, 40, 40)));
+            ui.add_space(4.0);
+        } else if view.service == Some(ServiceState::Connecting) {
+            ui.label(egui::RichText::new("원격 서비스에 연결하는 중…").color(egui::Color32::GRAY));
+            ui.add_space(4.0);
+        }
         let mut stop = None;
-        for (id, name) in st.host_sessions() {
+        for (id, name) in &view.sessions {
+            let id = *id;
             egui::Frame::group(ui.style())
                 .fill(egui::Color32::from_rgb(255, 244, 214))
                 .show(ui, |ui| {
@@ -90,20 +99,29 @@ impl HomeUi {
         }
     }
 
-    fn my_code(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
-        let code = st.store.lock().unwrap().identity().code.display();
+    fn my_code(&mut self, ui: &mut egui::Ui, view: &HostView) {
+        let code = view.code.clone();
+        let known = code.is_some();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("이 컴퓨터 코드:").size(16.0));
-            ui.label(egui::RichText::new(&code).size(22.0).monospace().strong());
+            let shown = code.as_deref().unwrap_or("—");
+            ui.label(egui::RichText::new(shown).size(22.0).monospace().strong());
             let copied = self
                 .copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            if ui.button(if copied { "복사됨" } else { "복사" }).clicked() {
+            let copy = ui.add_enabled(
+                known,
+                egui::Button::new(if copied { "복사됨" } else { "복사" }),
+            );
+            if let (true, Some(code)) = (copy.clicked(), &code) {
                 ui.ctx().copy_text(code.clone());
                 self.copied_at = Some(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
             }
-            if ui.button("새로 만들기").clicked() {
+            if ui
+                .add_enabled(known, egui::Button::new("새로 만들기"))
+                .clicked()
+            {
                 self.confirm_regen = true;
             }
         });
@@ -244,8 +262,8 @@ impl HomeUi {
         }
     }
 
-    fn trusted_list(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
-        let trusted = st.store.lock().unwrap().trusted().to_vec();
+    fn trusted_list(&mut self, ui: &mut egui::Ui, view: &HostView) {
+        let trusted = &view.trusted;
         egui::CollapsingHeader::new(format!(
             "이 컴퓨터를 조작할 수 있는 기기 ({})",
             trusted.len()
@@ -255,11 +273,11 @@ impl HomeUi {
             if trusted.is_empty() {
                 ui.label(egui::RichText::new("없음").color(egui::Color32::GRAY));
             }
-            for t in &trusted {
+            for (device_id, name) in trusted {
                 ui.horizontal(|ui| {
-                    ui.label(&t.name);
+                    ui.label(name);
                     if ui.small_button("삭제").clicked() {
-                        self.delete_trusted = Some((t.device_id, t.name.clone()));
+                        self.delete_trusted = Some((*device_id, name.clone()));
                     }
                 });
             }
@@ -398,23 +416,6 @@ impl HomeUi {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approval_text_is_verbatim() {
-        assert_eq!(
-            approval_text("거실 PC", false),
-            "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다."
-        );
-        assert_eq!(
-            approval_text("거실 PC", true),
-            "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다.\n이미 등록된 기기를 대체합니다."
-        );
-    }
-}
-
 /// A small pencil icon (the malgun font has no ✏ glyph).
 fn draw_pencil(
     painter: &egui::Painter,
@@ -437,4 +438,21 @@ fn draw_pencil(
         colour,
         egui::Stroke::NONE,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_text_is_verbatim() {
+        assert_eq!(
+            approval_text("거실 PC", false),
+            "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다."
+        );
+        assert_eq!(
+            approval_text("거실 PC", true),
+            "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다.\n이미 등록된 기기를 대체합니다."
+        );
+    }
 }
