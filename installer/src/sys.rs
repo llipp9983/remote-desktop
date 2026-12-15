@@ -730,6 +730,11 @@ impl InstallFs for RealInstallFs {
         }
     }
 
+    fn system_root(&mut self) -> Option<PathBuf> {
+        let windows = known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows).ok()?;
+        installdir::normalize(&windows).ok().map(|(root, _)| root)
+    }
+
     fn entries(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         std::fs::read_dir(dir)?
             .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
@@ -765,7 +770,10 @@ mod tests {
         assert!(installdir::dos_target_ok(target.as_deref()), "{target:?}");
         let bus = fs.bus_type(&root);
         assert!(bus.is_some(), "bus type readable unelevated");
-        assert!(!installdir::external_bus(bus), "{bus:?}");
+        let system = fs.system_root().expect("Windows drive");
+        assert!(system.to_string_lossy().ends_with(":\\"), "{}", system.display());
+        // eMMC / Windows To Go machines report SD/MMC/USB for the Windows drive.
+        assert!(!installdir::external_bus(bus) || system == root, "{bus:?}");
         assert!(fs.admin_only(&root, true).unwrap(), "{}", root.display());
         assert!(fs.admin_only(&pf, false).unwrap(), "{}", pf.display());
         let plan = installdir::check(&mut fs, &pf.join("RemoteInstallDirTest-none")).unwrap();

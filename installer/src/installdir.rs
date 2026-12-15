@@ -168,6 +168,8 @@ pub trait InstallFs {
     fn dos_device(&mut self, root: &Path) -> Option<String>;
     /// `STORAGE_BUS_TYPE` of the drive's device (`None`: could not be read).
     fn bus_type(&mut self, root: &Path) -> Option<u32>;
+    /// The drive root of the Windows folder (`C:\`).
+    fn system_root(&mut self) -> Option<PathBuf>;
     fn node(&mut self, path: &Path) -> io::Result<Node>;
     /// Whether this existing folder is owned by one of [`TRUSTED_SIDS`] and only
     /// they can rename or delete it, change its permissions, or delete its
@@ -196,7 +198,12 @@ pub fn check(fs: &mut impl InstallFs, dir: &Path) -> Result<Plan, String> {
     if fs.drive_type(&root) != DRIVE_FIXED || !dos_target_ok(fs.dos_device(&root).as_deref()) {
         return Err(format!("{MSG_NOT_FIXED}\n\n{}", dir.display()));
     }
-    if external_bus(fs.bus_type(&root)) {
+    // eMMC devices report SD/MMC and Windows To Go reports USB for the Windows
+    // drive itself; that drive is as safe as Windows is, so it is never refused.
+    let system = fs
+        .system_root()
+        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&root.to_string_lossy()));
+    if !system && external_bus(fs.bus_type(&root)) {
         return Err(format!("{MSG_EXTERNAL}\n\n{}", dir.display()));
     }
     if !fs.has_acls(&root) {
@@ -241,14 +248,19 @@ fn foreign_check(fs: &mut impl InstallFs, dir: &Path) -> Result<Vec<String>, Str
     let names = fs.entries(dir).map_err(|e| io_msg(dir, e))?;
     let foreign: Vec<&str> = names.iter().map(String::as_str).filter(|n| !is_ours(n)).collect();
     if !foreign.is_empty() {
-        return Err(format!(
-            "이미 있는 폴더에 다른 파일이 있어 설치할 수 없습니다: {}\n({})\n\n\
-             이 폴더를 지운 뒤 다시 고르거나, 다른 위치를 고르세요.",
-            dir.display(),
-            foreign.join(", ")
-        ));
+        return Err(foreign_msg(dir, &foreign));
     }
     Ok(names)
+}
+
+/// Refusal for an existing install folder holding files that are not ours.
+pub fn foreign_msg(dir: &Path, foreign: &[&str]) -> String {
+    format!(
+        "이미 있는 폴더에 다른 파일이 있어 설치할 수 없습니다: {}\n({})\n\n\
+         이 폴더를 지운 뒤 다시 고르거나, 다른 위치를 고르세요.",
+        dir.display(),
+        foreign.join(", ")
+    )
 }
 
 fn lock(fs: &mut impl InstallFs, dir: &Path) -> Result<(), String> {
@@ -668,6 +680,9 @@ mod tests {
         fn bus_type(&mut self, _: &Path) -> Option<u32> {
             None
         }
+        fn system_root(&mut self) -> Option<PathBuf> {
+            None
+        }
         fn node(&mut self, path: &Path) -> io::Result<Node> {
             use std::os::windows::fs::MetadataExt;
             Ok(match std::fs::symlink_metadata(path) {
@@ -699,17 +714,18 @@ mod tests {
         }
     }
 
-    /// A fake world: path → (node, admin_only, owner_trusted, entries).
+    /// A fake world: path → (node, admin_only, entries).
     #[derive(Default)]
     struct Fake {
         drive: u32,
         acls: bool,
-        nodes: HashMap<PathBuf, (Node, bool, bool, Vec<String>)>,
+        nodes: HashMap<PathBuf, (Node, bool, Vec<String>)>,
         log: Vec<String>,
         /// `create` fails with AlreadyExists (someone was faster).
         squat: bool,
         dos: String,
         bus: Option<u32>,
+        system: String,
     }
 
     impl Fake {
@@ -719,16 +735,17 @@ mod tests {
                 acls: true,
                 dos: r"\Device\HarddiskVolume4".into(),
                 bus: Some(17),
+                system: r"C:\".into(),
                 ..Default::default()
             };
-            f.dir(r"D:\", true, true);
+            f.dir(r"D:\", true);
             f
         }
-        fn dir(&mut self, p: &str, admin_only: bool, owner: bool) {
-            self.nodes.insert(PathBuf::from(p), (Node::Dir, admin_only, owner, vec![]));
+        fn dir(&mut self, p: &str, admin_only: bool) {
+            self.nodes.insert(PathBuf::from(p), (Node::Dir, admin_only, vec![]));
         }
-        fn get(&self, p: &Path) -> (Node, bool, bool, Vec<String>) {
-            self.nodes.get(p).cloned().unwrap_or((Node::Missing, false, false, vec![]))
+        fn get(&self, p: &Path) -> (Node, bool, Vec<String>) {
+            self.nodes.get(p).cloned().unwrap_or((Node::Missing, false, vec![]))
         }
     }
 
@@ -745,6 +762,9 @@ mod tests {
         fn bus_type(&mut self, _: &Path) -> Option<u32> {
             self.bus
         }
+        fn system_root(&mut self) -> Option<PathBuf> {
+            Some(PathBuf::from(&self.system))
+        }
         fn node(&mut self, p: &Path) -> io::Result<Node> {
             Ok(self.get(p).0)
         }
@@ -752,14 +772,14 @@ mod tests {
             Ok(self.get(p).1)
         }
         fn entries(&mut self, p: &Path) -> io::Result<Vec<String>> {
-            Ok(self.get(p).3)
+            Ok(self.get(p).2)
         }
         fn create(&mut self, p: &Path) -> io::Result<()> {
             self.log.push(format!("create {}", p.display()));
             if self.squat {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
-            self.nodes.insert(p.to_path_buf(), (Node::Dir, true, true, vec![]));
+            self.nodes.insert(p.to_path_buf(), (Node::Dir, true, vec![]));
             Ok(())
         }
         fn lock(&mut self, p: &Path) -> io::Result<()> {
@@ -791,7 +811,7 @@ mod tests {
     fn folders_above_must_be_admin_only() {
         // D:\Games: made by a user (or inheriting "Modify" for users): refused.
         let mut f = Fake::new();
-        f.dir(r"D:\Games", false, false);
+        f.dir(r"D:\Games", false);
         let e = check(&mut f, Path::new(r"D:\Games\Remote")).unwrap_err();
         assert!(e.contains(r"D:\Games"), "{e}");
         // Created by us (missing): fine, and created top first.
@@ -802,15 +822,15 @@ mod tests {
         );
         // A drive root that lets users delete its children: refused.
         let mut f = Fake::new();
-        f.dir(r"D:\", false, true);
+        f.dir(r"D:\", false);
         assert!(check(&mut f, Path::new(r"D:\Remote")).is_err());
         // A junction above: refused.
         let mut f = Fake::new();
-        f.nodes.insert(PathBuf::from(r"D:\Link"), (Node::Reparse, true, true, vec![]));
+        f.nodes.insert(PathBuf::from(r"D:\Link"), (Node::Reparse, true, vec![]));
         assert!(check(&mut f, Path::new(r"D:\Link\Remote")).is_err());
         // A file in the way.
         let mut f = Fake::new();
-        f.nodes.insert(PathBuf::from(r"D:\Remote"), (Node::NotDir, true, true, vec![]));
+        f.nodes.insert(PathBuf::from(r"D:\Remote"), (Node::NotDir, true, vec![]));
         assert!(check(&mut f, Path::new(r"D:\Remote")).is_err());
     }
 
@@ -820,7 +840,7 @@ mod tests {
         // Users: a handle opened before our lock keeps DELETE, so the folder could
         // be renamed away after the copy and replaced. Never adopted.
         let mut f = Fake::new();
-        f.dir(r"D:\Remote", false, true);
+        f.dir(r"D:\Remote", false);
         assert_eq!(check(&mut f, Path::new(r"D:\Remote")).unwrap_err(), existing_dir_msg(Path::new(r"D:\Remote")));
         assert!(prepare(&mut f, Path::new(r"D:\Remote"), true).is_err());
         assert!(f.log.is_empty(), "{:?}", f.log);
@@ -855,6 +875,28 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_drive_is_never_refused_for_its_bus() {
+        // eMMC laptops/tablets report SD/MMC, Windows To Go reports USB for C:;
+        // the default Program Files location must still work there.
+        for bus in [7, 12, 13] {
+            let mut f = Fake { bus: Some(bus), system: r"d:\".into(), ..Fake::new() };
+            assert!(check(&mut f, Path::new(r"D:\Remote")).is_ok(), "{bus} on the system drive");
+            let mut f = Fake { bus: Some(bus), system: r"C:\".into(), ..Fake::new() };
+            let e = check(&mut f, Path::new(r"D:\Remote")).unwrap_err();
+            assert!(e.starts_with(MSG_EXTERNAL), "{bus} on another drive: {e}");
+        }
+    }
+
+    #[test]
+    fn foreign_files_text_is_pinned() {
+        assert_eq!(
+            foreign_msg(Path::new(r"D:\Remote"), &["save.dat", "sub"]),
+            "이미 있는 폴더에 다른 파일이 있어 설치할 수 없습니다: D:\\Remote\n(save.dat, sub)\n\n\
+             이 폴더를 지운 뒤 다시 고르거나, 다른 위치를 고르세요."
+        );
+    }
+
+    #[test]
     fn subst_letters_are_refused() {
         assert!(dos_target_ok(Some(r"\Device\HarddiskVolume3")));
         assert!(!dos_target_ok(Some(r"\??\C:\Users\kim\stuff")), "subst");
@@ -876,7 +918,7 @@ mod tests {
         );
         // A folder above that users can change gets the same text.
         let mut f = Fake::new();
-        f.dir(r"D:\Games", false, false);
+        f.dir(r"D:\Games", false);
         assert_eq!(check(&mut f, Path::new(r"D:\Games\Remote")).unwrap_err(), unsafe_folder_msg(Path::new(r"D:\Games")));
     }
 
@@ -885,7 +927,7 @@ mod tests {
         // A standard user may create D:\Remote before the install and keep a handle
         // that survives our re-lock: never adopt it.
         let mut f = Fake::new();
-        f.dir(r"D:\Remote", false, false);
+        f.dir(r"D:\Remote", false);
         let e = check(&mut f, Path::new(r"D:\Remote")).unwrap_err();
         assert_eq!(e, existing_dir_msg(Path::new(r"D:\Remote")));
         assert!(prepare(&mut f, Path::new(r"D:\Remote"), true).is_err());
@@ -896,7 +938,7 @@ mod tests {
     fn fresh_prepare_order() {
         // Existing admin folder with our old files: lock first, then delete them.
         let mut f = Fake::new();
-        f.nodes.insert(PathBuf::from(r"D:\Remote"), (Node::Dir, true, true, vec!["remote.exe".into()]));
+        f.nodes.insert(PathBuf::from(r"D:\Remote"), (Node::Dir, true, vec!["remote.exe".into()]));
         prepare(&mut f, Path::new(r"D:\Remote"), true).unwrap();
         assert_eq!(f.log, [r"lock D:\Remote", r"remove D:\Remote\remote.exe"]);
         // Missing: created protected (no separate lock needed, but harmless).
@@ -915,13 +957,13 @@ mod tests {
         // The folder above is not checked again (it was when installed, or it is
         // Program Files); the folder is re-locked.
         let mut f = Fake::new();
-        f.dir(r"D:\Games", false, false);
-        f.nodes.insert(PathBuf::from(r"D:\Games\Remote"), (Node::Dir, true, true, vec!["remote.exe".into(), "x.log".into()]));
+        f.dir(r"D:\Games", false);
+        f.nodes.insert(PathBuf::from(r"D:\Games\Remote"), (Node::Dir, true, vec!["remote.exe".into(), "x.log".into()]));
         prepare(&mut f, Path::new(r"D:\Games\Remote"), false).unwrap();
         assert_eq!(f.log, [r"lock D:\Games\Remote"]);
         // Gone: prepared like a fresh install (and so checked).
         let mut f = Fake::new();
-        f.dir(r"D:\Games", false, false);
+        f.dir(r"D:\Games", false);
         assert!(prepare(&mut f, Path::new(r"D:\Games\Remote"), false).is_err());
         let mut f = Fake::new();
         prepare(&mut f, Path::new(r"D:\Remote"), false).unwrap();
