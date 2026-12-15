@@ -189,20 +189,12 @@ pub fn check(fs: &mut impl InstallFs, dir: &Path) -> Result<Plan, String> {
             }
             Node::Dir if i < last => {
                 if !fs.admin_only(p, i == 0).map_err(|e| io_msg(p, e))? {
-                    return Err(format!(
-                        "이 위치는 일반 사용자도 폴더 이름을 바꾸거나 지울 수 있어서, 서비스로 실행되는 원격을 \
-                         설치하기에 안전하지 않습니다.\n\
-                         드라이브 바로 아래(예: D:\\ → D:\\Remote)나 Program Files를 선택하세요.\n\n{}",
-                        p.display()
-                    ));
+                    return Err(unsafe_folder_msg(p));
                 }
             }
             Node::Dir => {
                 if !fs.owner_trusted(p).map_err(|e| io_msg(p, e))? {
-                    return Err(format!(
-                        "다른 사용자가 만든 폴더라 설치할 수 없습니다. 다른 위치를 선택하세요.\n\n{}",
-                        p.display()
-                    ));
+                    return Err(unsafe_folder_msg(p));
                 }
                 foreign_check(fs, p)?;
                 return Ok(Plan { create: vec![], exists: true });
@@ -229,6 +221,17 @@ fn foreign_check(fs: &mut impl InstallFs, dir: &Path) -> Result<Vec<String>, Str
 fn lock(fs: &mut impl InstallFs, dir: &Path) -> Result<(), String> {
     fs.lock(dir)
         .map_err(|e| format!("설치 폴더의 권한을 설정할 수 없습니다.\n\n{}\n{e}", dir.display()))
+}
+
+/// Refusal for a folder (on the path, or the install folder itself) that can be
+/// changed without administrator rights. Usually the user made it themselves, so
+/// it says why the place is unsafe, not who made it.
+pub fn unsafe_folder_msg(p: &Path) -> String {
+    format!(
+        "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 원격 서비스를 두기에 안전하지 않습니다.\n\n\
+         드라이브(예: D:\\)를 고르면 D:\\Remote에 설치됩니다. 또는 Program Files 안을 고르세요.\n\n{}",
+        p.display()
+    )
 }
 
 fn reparse_msg(p: &Path) -> String {
@@ -748,13 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_folder_text_is_pinned() {
+        assert_eq!(
+            unsafe_folder_msg(Path::new(r"D:\Games")),
+            "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 원격 서비스를 두기에 안전하지 않습니다.\n\n\
+             드라이브(예: D:\\)를 고르면 D:\\Remote에 설치됩니다. 또는 Program Files 안을 고르세요.\n\nD:\\Games"
+        );
+        // A folder above that users can change gets the same text.
+        let mut f = Fake::new();
+        f.dir(r"D:\Games", false, false);
+        assert_eq!(check(&mut f, Path::new(r"D:\Games\Remote")).unwrap_err(), unsafe_folder_msg(Path::new(r"D:\Games")));
+    }
+
+    #[test]
     fn existing_install_folder_made_by_a_user_is_refused() {
         // A standard user may create D:\Remote before the install and keep a handle
         // that survives our re-lock: never adopt it.
         let mut f = Fake::new();
         f.dir(r"D:\Remote", false, false);
         let e = check(&mut f, Path::new(r"D:\Remote")).unwrap_err();
-        assert!(e.contains("다른 사용자"), "{e}");
+        assert_eq!(e, unsafe_folder_msg(Path::new(r"D:\Remote")));
         assert!(prepare(&mut f, Path::new(r"D:\Remote"), true).is_err());
         assert!(f.log.is_empty(), "{:?}", f.log);
     }

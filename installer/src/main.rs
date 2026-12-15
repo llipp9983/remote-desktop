@@ -155,8 +155,9 @@ fn install(
     Ok(())
 }
 
-/// Fresh install: the location question, until a usable folder is chosen.
-/// `Ok(None)`: the user cancelled (here or in the folder picker).
+/// Fresh install: the location question, until a usable folder is chosen. A
+/// refused folder (the suggested one or a picked one) opens the folder picker
+/// again. `Ok(None)`: the user cancelled (here or in the folder picker).
 fn choose_dir(mut dir: std::path::PathBuf, browse_from: &Path) -> Result<Option<std::path::PathBuf>, String> {
     loop {
         match sys::ask3(&paths::location_question(&dir)) {
@@ -165,15 +166,20 @@ fn choose_dir(mut dir: std::path::PathBuf, browse_from: &Path) -> Result<Option<
                 Ok(_) => return Ok(Some(dir)),
                 Err(e) => sys::error(&e, false),
             },
-            Answer::No => {
-                let Some(picked) = sys::pick_folder(browse_from)? else {
-                    return Ok(None);
-                };
-                let candidate = installdir::final_dir(&picked);
-                match installdir::check(&mut RealInstallFs, &candidate) {
-                    Ok(_) => dir = candidate, // asked again, showing the final folder
-                    Err(e) => sys::error(&e, false),
+            Answer::No => {}
+        }
+        // The picker, again after every refusal, until a usable folder or cancel.
+        loop {
+            let Some(picked) = sys::pick_folder(browse_from)? else {
+                return Ok(None);
+            };
+            let candidate = installdir::final_dir(&picked);
+            match installdir::check(&mut RealInstallFs, &candidate) {
+                Ok(_) => {
+                    dir = candidate; // asked again, showing the final folder
+                    break;
                 }
+                Err(e) => sys::error(&e, false),
             }
         }
     }
