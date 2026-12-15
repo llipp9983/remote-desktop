@@ -249,6 +249,8 @@ fn apply(cmd: HostCommand, side: &HostSide, code_tx: &mpsc::UnboundedSender<()>)
             log!("host: disconnect session {id}");
             side.hosts.lock().unwrap().stop(id);
         }
+        // Only ever from a UI in the console session: the control server
+        // drops the request from any other session.
         HostCommand::SetAutoAcceptCode { on, session } => {
             hostside::set_auto_accept(&side.store, on, &format!("the UI in session {session}"))
         }

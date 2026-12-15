@@ -89,6 +89,38 @@ async fn commands_are_forwarded() {
 }
 
 #[tokio::test]
+async fn auto_accept_setting_only_from_the_console_session() {
+    let name = pipe();
+    let (cell, con) = console();
+    let (server, mut cmds) = ControlServer::bind(&name, con).unwrap();
+    let s = status("GGGG-HHHH-JJJJ");
+    server.set_status(s.clone());
+    let (a, _arx) = join(&name, &s).await;
+    // A client outside the console session (e.g. over Remote Desktop) cannot
+    // change who may connect: ignored, while its other commands still go through.
+    cell.store(my_session().wrapping_add(1), Ordering::SeqCst);
+    a.send(ClientMsg::SetAutoAcceptCode { on: true });
+    a.send(ClientMsg::RegenerateCode);
+    assert_eq!(cmd(&mut cmds).await, HostCommand::RegenerateCode);
+    // Back on the console: forwarded.
+    cell.store(my_session(), Ordering::SeqCst);
+    a.send(ClientMsg::SetAutoAcceptCode { on: false });
+    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode { on: false, session: my_session() });
+}
+
+#[tokio::test]
+async fn auto_accept_setting_ignored_without_a_console_session() {
+    let name = pipe();
+    let (server, mut cmds) = ControlServer::bind(&name, Arc::new(|| None)).unwrap();
+    let s = status("KKKK-LLLL-MMMM");
+    server.set_status(s.clone());
+    let (a, _arx) = join(&name, &s).await;
+    a.send(ClientMsg::SetAutoAcceptCode { on: true });
+    a.send(ClientMsg::RegenerateCode);
+    assert_eq!(cmd(&mut cmds).await, HostCommand::RegenerateCode);
+}
+
+#[tokio::test]
 async fn approval_goes_to_console_client_first_answer_wins() {
     let name = pipe();
     let (_cell, con) = console();

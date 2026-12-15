@@ -91,7 +91,7 @@ impl ControlServer {
         })?;
         let shared: Shared = Arc::default();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let accept = tokio::spawn(accept_loop(name.to_string(), first, shared.clone(), cmd_tx));
+        let accept = tokio::spawn(accept_loop(name.to_string(), first, shared.clone(), cmd_tx, console.clone()));
         Ok((ControlServer { shared, console, accept }, cmd_rx))
     }
 
@@ -233,6 +233,7 @@ async fn accept_loop(
     mut listening: NamedPipeServer,
     shared: Shared,
     cmds: mpsc::UnboundedSender<HostCommand>,
+    console: Console,
 ) {
     // Dropped (and so aborted) together with this task.
     let mut clients = JoinSet::new();
@@ -256,7 +257,7 @@ async fn accept_loop(
         let conn = std::mem::replace(&mut listening, next);
         while clients.try_join_next().is_some() {}
         if connected {
-            clients.spawn(serve_client(conn, shared.clone(), cmds.clone()));
+            clients.spawn(serve_client(conn, shared.clone(), cmds.clone(), console.clone()));
         } else {
             // The client left before we saw it; that instance is dropped.
             tokio::time::sleep(RETRY).await;
@@ -292,7 +293,12 @@ impl Drop for ClientGuard {
     }
 }
 
-async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::UnboundedSender<HostCommand>) {
+async fn serve_client(
+    pipe: NamedPipeServer,
+    shared: Shared,
+    cmds: mpsc::UnboundedSender<HostCommand>,
+    console: Console,
+) {
     let session = client_session(&pipe);
     let (mut rd, mut wr) = tokio::io::split(pipe);
     match tokio::time::timeout(HELLO_TIMEOUT, read_msg::<_, ClientMsg>(&mut rd)).await {
@@ -333,7 +339,15 @@ async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::Unbound
             ClientMsg::RegenerateCode => HostCommand::RegenerateCode,
             ClientMsg::RemoveTrusted { device_id } => HostCommand::RemoveTrusted(device_id),
             ClientMsg::Disconnect { session } => HostCommand::Disconnect(session),
-            ClientMsg::SetAutoAcceptCode { on } => HostCommand::SetAutoAcceptCode { on, session },
+            // Who may connect is decided by the person in front of the PC
+            // (like approvals): a client in another session is ignored.
+            ClientMsg::SetAutoAcceptCode { on } if console() == Some(session) => {
+                HostCommand::SetAutoAcceptCode { on, session }
+            }
+            ClientMsg::SetAutoAcceptCode { on } => {
+                eprintln!("control: auto-accept {on} from session {session} (not the console) ignored");
+                continue;
+            }
             ClientMsg::Answer { approval, allow } => {
                 let mut g = lock(&shared);
                 if let Some(r) = g.approvals.answer(approval, id, allow) {

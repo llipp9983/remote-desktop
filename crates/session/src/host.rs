@@ -534,6 +534,8 @@ pub async fn run_host_with(
     let mut sas_refused_logged = false;
     let mut select_limit = RateLimit::new(SELECT_INTERVAL);
     let mut unknown_monitor_logged = false;
+    // Whether the viewer announces `Features` is settled by its first message.
+    let mut features_settled = false;
     // A `SelectMonitor` that came too soon, applied when `select_limit` allows.
     let mut later_select: Option<String> = None;
     // `Some(reason)` = we end the session and tell the viewer why.
@@ -608,8 +610,11 @@ pub async fn run_host_with(
             msg = ctrl_rx.recv() => {
                 // The viewer sends `Features` (if at all) right after `Hello`:
                 // anything else first means none is coming.
-                if !matches!(msg, Some(Control::Features { .. })) {
-                    streams.no_peer_features();
+                if !features_settled {
+                    features_settled = true;
+                    if !matches!(msg, Some(Control::Features { .. })) {
+                        streams.no_peer_features();
+                    }
                 }
                 match msg {
                     Some(Control::Features { bits }) => streams.set_peer_features(bits),

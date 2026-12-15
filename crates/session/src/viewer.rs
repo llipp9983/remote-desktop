@@ -382,6 +382,9 @@ async fn recv_loop(
     let mut reasm = Reassembler::new();
     // The decode queue overflowed: drop frames until a keyframe.
     let mut skip_until_key = false;
+    // Whether the host announces `Features` is settled by its first other
+    // message.
+    let mut features_settled = false;
     let mut last_request: Option<Instant> = None;
     let mut last_ping: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -404,8 +407,11 @@ async fn recv_loop(
             c = ctrl.recv() => {
                 // The host sends `Features` (if at all) right after `VideoConfig`
                 // and `HostCaps`: anything else first means none is coming.
-                if !matches!(c, Some(Control::VideoConfig { .. } | Control::HostCaps { .. } | Control::Features { .. })) {
-                    streams.no_peer_features();
+                if !features_settled && !matches!(c, Some(Control::VideoConfig { .. } | Control::HostCaps { .. })) {
+                    features_settled = true;
+                    if !matches!(c, Some(Control::Features { .. })) {
+                        streams.no_peer_features();
+                    }
                 }
                 match c {
                     Some(Control::VideoConfig { width, height }) => {
