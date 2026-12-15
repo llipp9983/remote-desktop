@@ -96,6 +96,9 @@ struct Inner {
     fullscreen: bool,
     game: bool,
     game_hint_until: Option<Instant>,
+    /// The bar's 화질 list is open: keep the bar up (the list hangs below it) and
+    /// send no mouse input to the remote until it closes.
+    menu_open: bool,
     quality: Quality,
     /// Unsent fractions of relative mouse motion / wheel notches.
     rel_rest: egui::Vec2,
@@ -178,6 +181,7 @@ impl SessionWindow {
             fullscreen: false,
             game: false,
             game_hint_until: None,
+            menu_open: false,
             quality: Quality::Auto,
             rel_rest: egui::Vec2::ZERO,
             wheel_rest: egui::Vec2::ZERO,
@@ -381,10 +385,11 @@ impl Inner {
         });
         let on_bar =
             hover.is_some_and(|p| self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)));
-        if ended.is_none() && !self.game && (in_zone || on_bar) {
+        if ended.is_none() && !self.game && (in_zone || on_bar || self.menu_open) {
             self.bar_rect = Some(self.top_bar(&ctx, full));
         } else {
             self.bar_rect = None;
+            self.menu_open = false;
         }
 
         // Stats, bottom right.
@@ -485,13 +490,14 @@ impl Inner {
                                 self.set_game(ctx, true);
                             }
                             let before = self.quality;
-                            egui::ComboBox::from_id_salt(("quality", self.id))
+                            let menu = egui::ComboBox::from_id_salt(("quality", self.id))
                                 .selected_text(format!("화질: {}", self.quality.label()))
                                 .show_ui(ui, |ui| {
                                     for q in [Quality::Sharp, Quality::Auto, Quality::Fast] {
                                         ui.selectable_value(&mut self.quality, q, q.label());
                                     }
                                 });
+                            self.menu_open = menu.inner.is_some();
                             if self.quality != before {
                                 if let Some(s) = &self.session {
                                     s.set_bitrate(self.quality.kbps());
@@ -516,7 +522,10 @@ impl Inner {
             return;
         };
         let events = ui.input(|i| i.events.clone());
-        let over_bar = |p: egui::Pos2| self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p));
+        let menu_open = self.menu_open;
+        let over_bar = |p: egui::Pos2| {
+            menu_open || self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p))
+        };
         let to_abs = |p: egui::Pos2| {
             input::view_to_abs(
                 p.x,
