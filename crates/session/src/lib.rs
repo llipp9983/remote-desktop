@@ -138,6 +138,20 @@ pub async fn write_control<W: AsyncWrite + Unpin>(w: &mut W, msg: &Control) -> s
 /// between messages. Not cancel-safe: run it in its own task, not in a `select!`.
 pub async fn read_control<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Control>> {
     use std::io::{Error, ErrorKind};
+    match read_frame(r).await? {
+        None => Ok(None),
+        Some(Ok(m)) => Ok(Some(m)),
+        Some(Err(e)) => Err(Error::new(ErrorKind::InvalidData, e)),
+    }
+}
+
+/// Like [`read_control`], but a well-framed message that does not decode (e.g. a
+/// variant added by a newer peer) is `Some(Err(_))`: the stream is still in step
+/// and the caller may skip it.
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> std::io::Result<Option<Result<Control, proto::ProtoError>>> {
+    use std::io::{Error, ErrorKind};
     let mut len = [0u8; 4];
     let mut got = 0;
     while got < 4 {
@@ -157,9 +171,34 @@ pub async fn read_control<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Op
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    proto::decode(&body)
-        .map(Some)
-        .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    Ok(Some(proto::decode(&body)))
+}
+
+/// Reads control messages into `tx` until the stream ends, fails or `tx` closes.
+/// Frames that do not decode are skipped (logged once): newer peers may send
+/// messages this build does not know.
+pub(crate) async fn forward_controls<R: AsyncRead + Unpin>(
+    mut r: R,
+    tx: tokio::sync::mpsc::Sender<Control>,
+    side: &'static str,
+) {
+    let mut logged = false;
+    loop {
+        match read_frame(&mut r).await {
+            Ok(Some(Ok(m))) => {
+                if tx.send(m).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Some(Err(e))) => {
+                if !logged {
+                    logged = true;
+                    eprintln!("session ({side}): skipped a control message it cannot read: {e}");
+                }
+            }
+            Ok(None) | Err(_) => return,
+        }
+    }
 }
 
 #[cfg(test)]

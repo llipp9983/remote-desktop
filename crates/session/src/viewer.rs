@@ -1,6 +1,6 @@
 //! Viewer side: receives datagrams, reassembles and decodes frames (decoding on a
 //! dedicated thread), and sends input, keyframe requests and pings upstream.
-use crate::{read_control, write_control, Result, SessionError, CLOSE_NORMAL, CLOSE_NOT_TRUSTED};
+use crate::{write_control, Result, SessionError, CLOSE_NORMAL, CLOSE_NOT_TRUSTED};
 use link::Link;
 use media::{Decoder, Nv12Frame};
 use proto::{ByeReason, Control, InputEvent, Reassembler};
@@ -140,7 +140,7 @@ impl ViewerSession {
     pub async fn start(link: Link) -> Result<ViewerSession> {
         let conn = link.conn;
         let lost = |e: &dyn std::fmt::Display| SessionError::Connection(e.to_string());
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| lost(&e))?;
+        let (mut send, recv) = conn.open_bi().await.map_err(|e| lost(&e))?;
         write_control(&mut send, &Control::Hello { device_id: Uuid::nil(), name: String::new() })
             .await
             .map_err(|e| lost(&e))?;
@@ -184,8 +184,10 @@ impl ViewerSession {
         tokio::spawn(write_loop(send, out_rx, conn.clone()));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>(64);
         let reader_shared = shared.clone();
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Control>(64);
+        tokio::spawn(crate::forward_controls(recv, raw_tx, "viewer"));
         tokio::spawn(async move {
-            while let Ok(Some(m)) = read_control(&mut recv).await {
+            while let Some(m) = raw_rx.recv().await {
                 if let Control::Bye { reason } = m {
                     *reader_shared.bye.lock().unwrap() = Some(reason);
                 }
@@ -214,10 +216,12 @@ impl ViewerSession {
         *self.shared.host_caps.lock().unwrap()
     }
 
-    /// Asks the host to send Ctrl+Alt+Del (it ignores this if it cannot, and
-    /// takes at most one per second).
+    /// Asks the host to send Ctrl+Alt+Del (it takes at most one per second). Sent
+    /// only if the host said it can: older hosts would not understand it.
     pub fn send_secure_attention(&self) {
-        _ = self.out.send(Out::Msg(Control::SecureAttention));
+        if self.host_caps() == Some(true) {
+            _ = self.out.send(Out::Msg(Control::SecureAttention));
+        }
     }
 
     pub fn set_bitrate(&self, kbps: u32) {

@@ -1,6 +1,12 @@
 //! Test helper, compiled with the `testutil` feature. Other crates' tests enable it
 //! with `link = { path = "../link", features = ["testutil"] }` in `[dev-dependencies]`.
+use crate::quic::{
+    accept_chosen, client_config_offering, client_endpoint, connect_any, server_config,
+    server_endpoint,
+};
 use crate::{host_listen, viewer_connect_code, Approver, Link, LinkConfig};
+use pairing::Identity;
+use tokio::net::UdpSocket;
 use async_trait::async_trait;
 use pairing::Store;
 use signal::MemorySignal;
@@ -51,4 +57,30 @@ pub async fn linked_pair() -> (Link, Link) {
         .expect("testutil: host saw no connection")
         .expect("testutil: host closed");
     (host_link, viewer)
+}
+
+/// A connected `(host side, viewer side)` pair straight over loopback QUIC (no
+/// signaling), the viewer offering `alpn` (e.g. only `rmt/1`, as an older viewer
+/// does) to a current host. Peer names "host" / "viewer".
+pub async fn linked_pair_offering(alpn: &[&[u8]]) -> (Link, Link) {
+    let host = Identity::create("host");
+    let viewer = Identity::create("viewer");
+    let ssock = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let saddr = ssock.local_addr().expect("addr");
+    let server = server_endpoint(ssock, server_config(&host, viewer.fingerprint()).expect("cfg"))
+        .expect("server endpoint");
+    let ccfg = client_config_offering(&viewer, host.fingerprint(), alpn).expect("cfg");
+    let client = client_endpoint(UdpSocket::bind("127.0.0.1:0").await.expect("bind"), ccfg)
+        .expect("client endpoint");
+    let t = Duration::from_secs(5);
+    let targets = [saddr];
+    let (c, s) = tokio::join!(connect_any(&client, &targets, t), accept_chosen(&server, t));
+    let (c, s) = (c.expect("testutil: viewer connect"), s.expect("testutil: host accept"));
+    // The endpoints must outlive the connections: leak them (tests only).
+    std::mem::forget(server);
+    std::mem::forget(client);
+    (
+        Link { conn: s, peer_id: viewer.device_id, peer_name: "viewer".into() },
+        Link { conn: c, peer_id: host.device_id, peer_name: "host".into() },
+    )
 }

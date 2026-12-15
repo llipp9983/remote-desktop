@@ -392,7 +392,7 @@ pub async fn run_host_filtered(
             other => Err(SessionError::Protocol(format!("expected Hello, got {other:?}"))),
         }
     });
-    let (mut send, mut recv) = tokio::select! {
+    let (mut send, recv) = tokio::select! {
         r = hello => r.map_err(|_| SessionError::Connection("viewer sent no Hello".into()))??,
         _ = stop.cancelled() => {
             conn.close(close_code(Some(stop.bye_reason()), true).into(), b"bye");
@@ -411,18 +411,15 @@ pub async fn run_host_filtered(
         .await
         .map_err(|e| lost(&e))?;
     let sas = guard.sink.supports_secure_attention();
-    write_control(&mut send, &Control::HostCaps { sas })
-        .await
-        .map_err(|e| lost(&e))?;
+    // rmt/1 viewers cannot decode `HostCaps` (it would end their session).
+    if sends_host_caps(link::protocol_version(&conn)) {
+        write_control(&mut send, &Control::HostCaps { sas })
+            .await
+            .map_err(|e| lost(&e))?;
+    }
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Control>(64);
-    let reader = tokio::spawn(async move {
-        while let Ok(Some(m)) = read_control(&mut recv).await {
-            if ctrl_tx.send(m).await.is_err() {
-                break;
-            }
-        }
-    });
+    let reader = tokio::spawn(crate::forward_controls(recv, ctrl_tx, "host"));
     let _reader_abort = AbortOnDrop(reader);
 
     let shared = Arc::new(Shared {
@@ -528,6 +525,11 @@ pub async fn run_host_filtered(
     conn.close(close_code(bye, result.is_ok()).into(), b"bye");
     guard.finish().await;
     result
+}
+
+/// `HostCaps` goes only to viewers that negotiated session protocol 2.
+fn sends_host_caps(protocol_version: u32) -> bool {
+    protocol_version >= 2
 }
 
 /// Lets an action through at most once per `interval` (measured from the last
@@ -797,6 +799,12 @@ impl FrameSource for DesktopSource {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn host_caps_only_for_protocol_2() {
+        assert!(!sends_host_caps(1));
+        assert!(sends_host_caps(2));
+    }
 
     #[test]
     fn rate_limit_once_per_interval_from_last_allowed() {

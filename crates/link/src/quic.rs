@@ -21,7 +21,14 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
-pub const ALPN: &[u8] = b"rmt/1";
+/// Session protocol 1 (phase 1/2 peers).
+pub const ALPN_V1: &[u8] = b"rmt/1";
+/// Session protocol 2: adds `HostCaps` / `SecureAttention`.
+pub const ALPN_V2: &[u8] = b"rmt/2";
+/// What a viewer offers, in order of preference.
+pub const ALPN_OFFERED: &[&[u8]] = &[ALPN_V2, ALPN_V1];
+/// What a host accepts (rustls picks the first of these the client offers).
+pub const ALPN_ACCEPTED: &[&[u8]] = &[ALPN_V2, ALPN_V1];
 /// Payload of the viewer's "this is the connection I use" unidirectional stream.
 pub const CHOSEN: &[u8] = b"RMT-CHOSEN";
 const SERVER_NAME: &str = "rmt.local";
@@ -156,8 +163,19 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-/// Client side (viewer): presents `me`'s certificate, accepts only `server_fp`.
+/// Client side (viewer): presents `me`'s certificate, accepts only `server_fp`,
+/// offers [`ALPN_OFFERED`].
 pub fn client_config(me: &Identity, server_fp: [u8; 32]) -> Result<quinn::ClientConfig, String> {
+    client_config_offering(me, server_fp, ALPN_OFFERED)
+}
+
+/// [`client_config`] offering `alpn` instead (tests stand in for older viewers).
+#[doc(hidden)]
+pub fn client_config_offering(
+    me: &Identity,
+    server_fp: [u8; 32],
+    alpn: &[&[u8]],
+) -> Result<quinn::ClientConfig, String> {
     let (certs, key) = cert_and_key(me);
     let mut tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -166,7 +184,7 @@ pub fn client_config(me: &Identity, server_fp: [u8; 32]) -> Result<quinn::Client
         .with_custom_certificate_verifier(PinnedVerifier::new(server_fp))
         .with_client_auth_cert(certs, key)
         .map_err(|e| e.to_string())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     let crypto = QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(transport());
@@ -183,11 +201,27 @@ pub fn server_config(me: &Identity, client_fp: [u8; 32]) -> Result<quinn::Server
         .with_client_cert_verifier(PinnedVerifier::new(client_fp))
         .with_single_cert(certs, key)
         .map_err(|e| e.to_string())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = ALPN_ACCEPTED.iter().map(|p| p.to_vec()).collect();
     let crypto = QuicServerConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     cfg.transport_config(transport());
     Ok(cfg)
+}
+
+/// The ALPN protocol the handshake settled on (`None` before it completes).
+pub fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?
+        .protocol
+}
+
+/// Session protocol version for a negotiated ALPN: 2 for [`ALPN_V2`], else 1.
+pub fn protocol_version(alpn: Option<&[u8]>) -> u32 {
+    match alpn {
+        Some(p) if p == ALPN_V2 => 2,
+        _ => 1,
+    }
 }
 
 fn endpoint(sock: UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint, String> {
@@ -298,6 +332,43 @@ mod tests {
         assert!(!try_pair(stranger.fingerprint(), host.fingerprint(), &host, &viewer).await);
         // Viewer expects a different host.
         assert!(!try_pair(viewer.fingerprint(), stranger.fingerprint(), &host, &viewer).await);
+    }
+
+    /// Connects a host accepting [`ALPN_ACCEPTED`] with a client offering `offer`;
+    /// returns what each side sees as negotiated.
+    async fn negotiate(offer: &[&[u8]]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let host = Identity::create("h");
+        let viewer = Identity::create("v");
+        let ssock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let saddr = ssock.local_addr().unwrap();
+        let server =
+            server_endpoint(ssock, server_config(&host, viewer.fingerprint()).unwrap()).unwrap();
+        let csock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ccfg = client_config_offering(&viewer, host.fingerprint(), offer).unwrap();
+        let client = client_endpoint(csock, ccfg).unwrap();
+        let t = Duration::from_secs(2);
+        let targets = [saddr];
+        let (c, s) = tokio::join!(connect_any(&client, &targets, t), accept_chosen(&server, t));
+        (negotiated_alpn(&c.unwrap()), negotiated_alpn(&s.unwrap()))
+    }
+
+    #[test]
+    fn alpn_lists_prefer_v2_and_keep_v1() {
+        assert_eq!(ALPN_V1, b"rmt/1");
+        assert_eq!(ALPN_V2, b"rmt/2");
+        assert_eq!(ALPN_OFFERED, &[ALPN_V2, ALPN_V1]);
+        assert_eq!(ALPN_ACCEPTED, &[ALPN_V2, ALPN_V1]);
+        assert_eq!(protocol_version(Some(b"rmt/2")), 2);
+        assert_eq!(protocol_version(Some(b"rmt/1")), 1);
+        assert_eq!(protocol_version(None), 1);
+    }
+
+    #[tokio::test]
+    async fn new_peers_negotiate_v2_old_viewers_v1() {
+        let v2 = Some(ALPN_V2.to_vec());
+        let v1 = Some(ALPN_V1.to_vec());
+        assert_eq!(negotiate(ALPN_OFFERED).await, (v2.clone(), v2));
+        assert_eq!(negotiate(&[ALPN_V1]).await, (v1.clone(), v1));
     }
 
     #[tokio::test]

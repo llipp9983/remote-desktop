@@ -59,6 +59,12 @@ pub struct Link {
     pub peer_name: String,
 }
 
+/// Session protocol version of a link connection (see [`quic::ALPN_V2`]): 2 when
+/// both sides speak `rmt/2`, 1 with an older peer.
+pub fn protocol_version(conn: &quinn::Connection) -> u32 {
+    quic::protocol_version(quic::negotiated_alpn(conn).as_deref())
+}
+
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, peer_name: &str, peer_id: Uuid) -> bool;

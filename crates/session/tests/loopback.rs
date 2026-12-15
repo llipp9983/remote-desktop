@@ -697,6 +697,8 @@ async fn secure_attention_reaches_sink_rate_limited() {
         stop.clone(),
     ));
     let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    // The viewer sends it only once the host said it can.
+    assert!(wait_until(Duration::from_secs(1), || viewer.host_caps() == Some(true)).await);
     for _ in 0..3 {
         viewer.send_secure_attention();
     }
@@ -724,4 +726,98 @@ async fn secure_attention_unsupported_is_ignored() {
     write_control(&mut v.send, &Control::Input(key.clone())).await.unwrap();
     assert!(wait_until(Duration::from_secs(1), || rec.events.lock().unwrap().contains(&key)).await);
     assert!(!task.is_finished());
+}
+
+// ------------------------------------------------------------------ protocol versions
+
+/// Writes one control frame with an arbitrary body (e.g. a variant this build
+/// does not know).
+async fn write_raw_frame(send: &mut quinn::SendStream, body: &[u8]) {
+    let mut buf = (body.len() as u32).to_le_bytes().to_vec();
+    buf.extend_from_slice(body);
+    send.write_all(&buf).await.unwrap();
+}
+
+/// An old (rmt/1) viewer gets no `HostCaps`: the message after `VideoConfig` is
+/// the `Pong` to its ping, and the session stays up.
+#[tokio::test]
+async fn rmt1_viewer_gets_no_host_caps() {
+    let (host, viewer) = link::testutil::linked_pair_offering(&[link::quic::ALPN_V1]).await;
+    assert_eq!(link::protocol_version(&host.conn), 1);
+    let rec = Recorder::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(run_host(
+        host,
+        Box::new(IdleSource { dropped }),
+        Box::new(SasSink(Arc::default())),
+        CancellationToken::new(),
+    ));
+    let (mut send, mut recv) = viewer.conn.open_bi().await.unwrap();
+    write_control(&mut send, &Control::Hello { device_id: uuid::Uuid::nil(), name: String::new() })
+        .await
+        .unwrap();
+    let first = read_control(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(first, Control::VideoConfig { .. }));
+    write_control(&mut send, &Control::Ping { t_us: 9 }).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(2), read_control(&mut recv))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next, Control::Pong { t_us: 9 }, "no HostCaps for an rmt/1 viewer");
+    assert!(!task.is_finished());
+    drop(rec);
+}
+
+/// A new viewer on an old (rmt/1) host never sends `SecureAttention` (an old host
+/// could not decode it), and reports no caps.
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_on_rmt1_host_sends_no_secure_attention() {
+    let (host, viewer_link) = link::testutil::linked_pair_offering(&[link::quic::ALPN_V1]).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(run_host(
+        host,
+        Box::new(IdleSource { dropped }),
+        Box::new(SasSink(count.clone())),
+        CancellationToken::new(),
+    ));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(viewer.host_caps(), None);
+    viewer.send_secure_attention();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(!task.is_finished());
+}
+
+/// A frame the host cannot decode (a newer variant) is skipped, not fatal.
+#[tokio::test]
+async fn host_skips_unknown_control_frame() {
+    let (mut v, _, rec, task) = raw_session().await;
+    write_raw_frame(&mut v.send, &[200, 1, 2, 3]).await;
+    let key = InputEvent::Key { scancode: 0x1E, extended: false, down: true };
+    write_control(&mut v.send, &Control::Input(key.clone())).await.unwrap();
+    assert!(wait_until(Duration::from_secs(1), || rec.events.lock().unwrap().contains(&key)).await);
+    assert!(!task.is_finished());
+}
+
+/// A frame the viewer cannot decode is skipped: later messages still arrive and
+/// the session is not ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_skips_unknown_control_frame() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    let (mut send, mut recv) = host.conn.accept_bi().await.unwrap();
+    assert!(matches!(read_control(&mut recv).await.unwrap(), Some(Control::Hello { .. })));
+    write_control(&mut send, &Control::VideoConfig { width: 64, height: 48 }).await.unwrap();
+    write_raw_frame(&mut send, &[200]).await;
+    write_control(&mut send, &Control::HostCaps { sas: true }).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(1), || viewer.host_caps() == Some(true)).await,
+        "message after the unknown frame was not handled"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(viewer.end_reason(), None);
+    assert!(!viewer.is_closed());
 }
