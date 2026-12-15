@@ -8,12 +8,13 @@ use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::Interface;
+use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardOwner, OpenClipboard,
     RemoveClipboardFormatListener,
 };
-use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Com::{CoDecrementMTAUsage, CoIncrementMTAUsage, IDataObject};
 use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -140,6 +141,16 @@ fn run(
         }
         return fail("AddClipboardFormatListener", e);
     }
+    // Keeps the process MTA alive while this thread runs: virtual files'
+    // streams live there (so Explorer's reads never run on this thread).
+    // SAFETY: undone below before the thread ends.
+    let mta = match unsafe { CoIncrementMTAUsage() } {
+        Ok(cookie) => Some(cookie),
+        Err(e) => {
+            log(&format!("clip: no MTA for copied files: {e}"));
+            None
+        }
+    };
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             hwnd,
@@ -159,8 +170,13 @@ fn run(
         }
     }
     STATE.with(|s| s.borrow_mut().take());
-    // SAFETY: matches the OleInitialize above.
-    unsafe { OleUninitialize() };
+    // SAFETY: matches the OleInitialize and CoIncrementMTAUsage above.
+    unsafe {
+        OleUninitialize();
+        if let Some(cookie) = mta {
+            _ = CoDecrementMTAUsage(cookie);
+        }
+    }
 }
 
 fn create_window() -> windows::core::Result<HWND> {
@@ -249,13 +265,15 @@ fn on_update() {
     else {
         return;
     };
+    // Our virtual files (and their source) are released once something else
+    // is on the clipboard, even a copy made elsewhere in this process.
+    if !files_are_current() {
+        set_files(None);
+    }
     if owner_pid() == pid {
         // We made the change: nothing to report.
         return;
     }
-    // Another program took the clipboard: our virtual files (and their
-    // source) are no longer on it.
-    set_files(None);
     if events.receiver_count() == 0 {
         // Nobody listens (no session): nothing to read.
         return;
@@ -301,6 +319,17 @@ fn ole_set(obj: Option<&IDataObject>) -> windows::core::Result<()> {
     }
 }
 
+/// Our virtual files are what the clipboard holds now.
+fn files_are_current() -> bool {
+    let Some(files) = STATE.with(|s| s.borrow().as_ref().and_then(|s| s.files.clone())) else {
+        return false;
+    };
+    // `windows`' wrapper folds S_FALSE ("not current") into Ok: call it raw.
+    windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(pdataobj: *mut core::ffi::c_void) -> windows::core::HRESULT);
+    // SAFETY: a live data object of ours, on the OLE thread that set it.
+    unsafe { OleIsCurrentClipboard(files.as_raw()) == S_OK }
+}
+
 /// Replaces our virtual files on record (released once off the clipboard).
 fn set_files(files: Option<IDataObject>) {
     STATE.with(|s| {
@@ -312,8 +341,7 @@ fn set_files(files: Option<IDataObject>) {
 
 /// Applies the pending work: the newest put only, then a quit.
 fn on_commands() {
-    let Some((hwnd, pid, pending)) =
-        STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.pid, s.pending.clone())))
+    let Some((hwnd, pending)) = STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.pending.clone())))
     else {
         return;
     };
@@ -344,13 +372,13 @@ fn on_commands() {
     if quit {
         // Our virtual files cannot outlive this thread (flushing would fetch
         // them all): take them off the clipboard if they are still on it.
-        let ours = STATE.with(|s| s.borrow_mut().as_mut().and_then(|s| s.files.take()));
-        if ours.is_some() && owner_pid() == pid {
+        // (Only ours: never a copy made since, even in this process.)
+        if files_are_current() {
             if let Err(e) = ole_set(None) {
                 log(&format!("clip: cannot take files off the clipboard: {e}"));
             }
         }
-        drop(ours);
+        set_files(None);
         // SAFETY: our own window, on its thread; the loop then ends.
         unsafe {
             _ = RemoveClipboardFormatListener(hwnd);

@@ -5,8 +5,12 @@
 //! and a Cancel button (`FD_PROGRESSUI`); cancelling releases the stream,
 //! which drops the source's reader.
 //!
-//! The object lives on the clipboard thread (an STA): calls from Explorer, a
-//! process of its own, arrive there through COM, one at a time.
+//! The data object is put on the clipboard by the clipboard thread (an STA).
+//! Each file's stream is made in the process MTA (see [`in_mta`]) and is not
+//! agile, so Explorer's reads always run on COM's MTA threads: a read waiting
+//! for the network never stalls the clipboard thread, which other programs'
+//! copies wait on (`WM_DESTROYCLIPBOARD`). Both objects take calls from
+//! several threads at once (state behind a mutex or atomics).
 use crate::log;
 use proto::EntryHeader;
 use std::io::{self, Read};
@@ -14,15 +18,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{implement, Ref, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_FAIL, E_NOTIMPL, E_POINTER, FILETIME,
+    GlobalFree, DATA_S_SAMEFORMATETC, DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_FAIL, E_NOTIMPL, E_POINTER, FILETIME,
     HGLOBAL, OLE_E_ADVISENOTSUPPORTED, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, S_FALSE, S_OK,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{
     IAdviseSink, IBindCtx, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl,
     IStream, IStream_Impl, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, LOCKTYPE, STATFLAG, STATSTG, STGC, STGMEDIUM,
-    STGMEDIUM_0, STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, TYMED_HGLOBAL, TYMED_ISTREAM,
+    STGMEDIUM_0, STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_SET, TYMED_HGLOBAL,
+    TYMED_ISTREAM, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
+use windows::Win32::System::Com::StructuredStorage::CoGetInterfaceAndReleaseStream;
+use windows::core::Interface;
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::DROPEFFECT_COPY;
@@ -82,8 +90,16 @@ fn shown(entries: Vec<EntryHeader>) -> Vec<Shown> {
     let flags = [FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME, FD_PROGRESSUI, FD_UNICODE]
         .iter()
         .fold(0u32, |acc, f| acc | f.0 as u32);
+    let total = entries.len();
     let mut out = Vec::new();
     for (i, e) in entries.into_iter().enumerate() {
+        if out.len() >= limits.max_entries as usize {
+            log(&format!(
+                "clip: only the first {} of {total} copied entries are offered",
+                out.len()
+            ));
+            break;
+        }
         if let Err(err) = xfer::safe_rel_path(&e.path, &limits) {
             log(&format!("clip: virtual file {:?} left out: {err}", e.path));
             continue;
@@ -141,6 +157,9 @@ fn hglobal_medium(mem: HGLOBAL) -> STGMEDIUM {
 }
 
 /// The data object put on the clipboard for the peer's copied files.
+/// Agile (the `implement` default): other processes' calls on it run on COM
+/// threads, not the clipboard thread (OLE's own rendering of a format for a
+/// non-OLE program does run there).
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 pub(crate) struct VirtualFiles {
     src: Arc<dyn FileSource>,
@@ -199,14 +218,12 @@ impl VirtualFiles {
             log(&format!("clip: cannot open copied file {}: {e}", entry.index));
             windows::core::Error::from(E_FAIL)
         })?;
-        let stream: IStream = PullStream {
-            inner: Mutex::new(Pull {
-                reader,
-                size: entry.size,
-                pos: 0,
-            }),
-        }
-        .into();
+        let pull = Pull {
+            reader,
+            size: entry.size,
+            pos: 0,
+        };
+        let stream = in_mta(pull)?;
         Ok(STGMEDIUM {
             tymed: TYMED_ISTREAM.0 as u32,
             u: STGMEDIUM_0 {
@@ -214,6 +231,52 @@ impl VirtualFiles {
             },
             pUnkForRelease: std::mem::ManuallyDrop::new(None),
         })
+    }
+}
+
+/// Makes the stream for `pull` on a thread of the process MTA (kept alive by
+/// the clipboard thread's `CoIncrementMTAUsage`) and returns a proxy to it
+/// for the calling thread. Handed to Explorer, the proxy is marshaled as a
+/// reference to the MTA object, so Explorer's `Read` calls go to COM's MTA
+/// threads, never to the clipboard thread.
+fn in_mta(pull: Pull) -> windows::core::Result<IStream> {
+    // The marshaled interface crosses threads as a raw pointer (COM streams
+    // made by CoMarshalInterThreadInterfaceInStream may be used anywhere).
+    struct Marshaled(*mut core::ffi::c_void);
+    // SAFETY: see above; the stream is only read once, by the caller.
+    unsafe impl Send for Marshaled {}
+
+    let made = std::thread::Builder::new()
+        .name("clip-stream".into())
+        .spawn(move || -> windows::core::Result<Marshaled> {
+            // SAFETY: undone below on this thread.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+            let stream: IStream = PullStream {
+                inner: Mutex::new(pull),
+            }
+            .into();
+            // SAFETY: an interface of this apartment, marshaled for another
+            // thread of this process.
+            let r = unsafe { CoMarshalInterThreadInterfaceInStream(&IStream::IID, &stream) }
+                .map(|m| Marshaled(m.into_raw()));
+            drop(stream);
+            // SAFETY: matches the CoInitializeEx above. The MTA (and so the
+            // object, held by its marshaled reference) outlives this thread.
+            unsafe { CoUninitialize() };
+            r
+        })
+        .map_err(|e| {
+            log(&format!("clip: cannot start a stream thread: {e}"));
+            windows::core::Error::from(E_FAIL)
+        })?
+        .join()
+        .map_err(|_| windows::core::Error::from(E_FAIL))??;
+    // SAFETY: the stream made above; CoGetInterfaceAndReleaseStream releases
+    // its reference (so not dropped here). Read on this thread it yields a
+    // proxy (or the object itself in an MTA).
+    unsafe {
+        let marshaled = std::mem::ManuallyDrop::new(IStream::from_raw(made.0));
+        CoGetInterfaceAndReleaseStream(&*marshaled)
     }
 }
 
@@ -280,12 +343,17 @@ impl IDataObject_Impl for VirtualFiles_Impl {
         }
     }
 
-    fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
-        // SAFETY: COM passes a writable FORMATETC (or null).
-        if let Some(out) = unsafe { out.as_mut() } {
-            out.ptd = std::ptr::null_mut();
+    fn GetCanonicalFormatEtc(&self, f: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
+        // SAFETY: COM passes a readable and a writable FORMATETC (or null).
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            return E_POINTER;
+        };
+        // SAFETY: as above.
+        if let Some(f) = unsafe { f.as_ref() } {
+            *out = *f;
         }
-        E_NOTIMPL
+        out.ptd = std::ptr::null_mut();
+        DATA_S_SAMEFORMATETC
     }
 
     fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> windows::core::Result<()> {
@@ -370,7 +438,9 @@ impl Pull {
 }
 
 /// One file's contents as Explorer reads them (`CFSTR_FILECONTENTS`).
-#[implement(IStream)]
+/// Not agile (no free-threaded marshaler): it stays in the apartment it was
+/// made in, the MTA (see [`in_mta`]), so its calls run on COM's MTA threads.
+#[implement(IStream, Agile = false)]
 struct PullStream {
     inner: Mutex<Pull>,
 }
@@ -415,14 +485,21 @@ impl ISequentialStream_Impl for PullStream_Impl {
 
 impl IStream_Impl for PullStream_Impl {
     fn Seek(&self, distance: i64, origin: STREAM_SEEK, new_pos: *mut u64) -> windows::core::Result<()> {
-        // Only "where am I" (0 from the current position): the bytes come
-        // from the network, once, in order.
-        if distance != 0 || origin != STREAM_SEEK_CUR {
+        // Only "where am I" (0 from the current position, or the current
+        // position from the start): the bytes come from the network, once,
+        // in order.
+        let pos = self.pull().pos;
+        let stays = match origin {
+            STREAM_SEEK_CUR => distance == 0,
+            STREAM_SEEK_SET => u64::try_from(distance) == Ok(pos),
+            _ => false,
+        };
+        if !stays {
             return Err(STG_E_INVALIDFUNCTION.into());
         }
         if !new_pos.is_null() {
             // SAFETY: COM passes a writable position (or null).
-            unsafe { *new_pos = self.pull().pos };
+            unsafe { *new_pos = pos };
         }
         Ok(())
     }
@@ -492,7 +569,15 @@ mod tests {
         }
     }
 
+    /// The test thread in the MTA (streams are made there; see `in_mta`).
+    fn mta() {
+        // SAFETY: a thread of the test harness; left initialized (it ends
+        // with the test).
+        _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    }
+
     fn contents(obj: &IDataObject, lindex: i32) -> windows::core::Result<STGMEDIUM> {
+        mta();
         let f = FORMATETC {
             cfFormat: format(CFSTR_FILECONTENTS),
             ptd: std::ptr::null_mut(),
@@ -529,9 +614,16 @@ mod tests {
         // SAFETY: valid position out-pointer.
         unsafe { s.Seek(0, STREAM_SEEK_CUR, Some(&mut pos)) }.unwrap();
         assert_eq!(pos, 2);
-        // SAFETY: as above.
-        let e = unsafe { s.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None) }.unwrap_err();
-        assert_eq!(e.code(), STG_E_INVALIDFUNCTION);
+        // To the current position from the start: allowed.
+        pos = 0;
+        // SAFETY: valid position out-pointer.
+        unsafe { s.Seek(2, STREAM_SEEK_SET, Some(&mut pos)) }.unwrap();
+        assert_eq!(pos, 2);
+        for (d, o) in [(0, STREAM_SEEK_SET), (1, STREAM_SEEK_CUR), (3, STREAM_SEEK_SET)] {
+            // SAFETY: as above.
+            let e = unsafe { s.Seek(d, o, None) }.unwrap_err();
+            assert_eq!(e.code(), STG_E_INVALIDFUNCTION, "seek {d} from {o:?}");
+        }
         // SAFETY: valid buffer.
         let hr = unsafe { s.Write(buf.as_ptr().cast(), 1, None) };
         assert_eq!(hr, STG_E_ACCESSDENIED);
@@ -560,5 +652,24 @@ mod tests {
         ]);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].index, 1);
+    }
+
+    #[test]
+    fn entries_are_capped_at_max_entries() {
+        let max = xfer::Limits::default().max_entries as usize;
+        let many = (0..max + 5)
+            .map(|i| EntryHeader { path: format!("f{i}"), dir: false, size: 0, mtime_ms: 0 })
+            .collect();
+        assert_eq!(shown(many).len(), max);
+    }
+
+    #[test]
+    fn canonical_format_is_the_same() {
+        let obj = VirtualFiles::object(Arc::new(Two));
+        let f = our_formats()[0];
+        let mut out = FORMATETC::default();
+        // SAFETY: valid FORMATETCs.
+        assert_eq!(unsafe { obj.GetCanonicalFormatEtc(&f, &mut out) }, DATA_S_SAMEFORMATETC);
+        assert_eq!((out.cfFormat, out.ptd), (f.cfFormat, std::ptr::null_mut()));
     }
 }

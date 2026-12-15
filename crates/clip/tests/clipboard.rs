@@ -578,3 +578,122 @@ fn files_are_released_when_another_program_copies() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// A file whose first read blocks until `release` is signalled (or 15 s);
+/// the read reports the name of the thread it runs on.
+struct Stalled {
+    entered: std::sync::mpsc::SyncSender<Option<String>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+struct StalledReader {
+    entered: std::sync::mpsc::SyncSender<Option<String>>,
+    release: std::sync::mpsc::Receiver<()>,
+    done: bool,
+}
+
+impl Read for StalledReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        _ = self.entered.try_send(std::thread::current().name().map(String::from));
+        _ = self.release.recv_timeout(Duration::from_secs(15));
+        self.done = true;
+        buf[0] = b'x';
+        Ok(1)
+    }
+}
+
+impl FileSource for Stalled {
+    fn manifest(&self) -> io::Result<Vec<EntryHeader>> {
+        Ok(vec![file("slow.bin", vec![0]).0])
+    }
+    fn open(&self, _: u32) -> io::Result<Box<dyn Read + Send>> {
+        let release = self.release.lock().unwrap().take().ok_or(io::ErrorKind::Other)?;
+        Ok(Box::new(StalledReader {
+            entered: self.entered.clone(),
+            release,
+            done: false,
+        }))
+    }
+}
+
+/// Set in the child process that plays Explorer.
+const PASTER: &str = "CLIP_TEST_PASTER";
+
+/// Explorer's part, in a process of its own (in this process OLE hands back
+/// our object itself, so its calls would never cross apartments): reads file
+/// 0 of the clipboard's virtual files and prints `read <bytes>`. Does nothing
+/// unless started by `stalled_read_does_not_block_the_clipboard_thread`.
+#[test]
+fn paster_child() {
+    if std::env::var_os(PASTER).is_none() {
+        return;
+    }
+    let _ole = ole();
+    let obj = clipboard_files();
+    descriptors(&obj);
+    match read_all(&contents(&obj, 0).unwrap()) {
+        Ok(b) => println!("read {}", String::from_utf8_lossy(&b)),
+        Err(e) => println!("failed {e}"),
+    }
+}
+
+#[test]
+fn stalled_read_does_not_block_the_clipboard_thread() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let mut rx = clip.subscribe();
+    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+    let (release, release_rx) = std::sync::mpsc::channel();
+    clip.set_virtual_files(Arc::new(Stalled {
+        entered: entered_tx,
+        release: Mutex::new(Some(release_rx)),
+    }));
+    let paster = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "paster_child", "--nocapture", "--test-threads=1"])
+        .env(PASTER, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let thread = entered.recv_timeout(Duration::from_secs(10)).expect("the read never started");
+    // Another program copies while the read waits for "the network": its
+    // EmptyClipboard waits on our clipboard thread (WM_DESTROYCLIPBOARD).
+    let start = Instant::now();
+    powershell("Set-Clipboard -Value '읽는 중 복사'");
+    let got = wait_for(&mut rx, Duration::from_secs(5), |c| matches!(c, LocalClip::Text(_)));
+    let took = start.elapsed();
+    _ = release.send(());
+    let out = paster.wait_with_output().unwrap();
+    assert_ne!(thread.as_deref(), Some("clip"), "the read ran on the clipboard thread");
+    assert_eq!(got, Some(LocalClip::Text("읽는 중 복사".into())));
+    assert!(took < Duration::from_secs(6), "the copy waited for the read: {took:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("read x"),
+        "paster: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn quit_leaves_a_later_copy_of_this_process_alone() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let other = Clipboard::start().unwrap();
+    let _ole = ole();
+    let src = Mem::new(vec![file("a.txt", b"a".to_vec())]);
+    clip.set_virtual_files(src.clone());
+    drop(clipboard_files());
+    // Another window of this process (say egui) copies text.
+    other.set_text("이 프로세스의 복사".into());
+    let end = Instant::now() + Duration::from_secs(3);
+    while Arc::strong_count(&src) > 1 {
+        assert!(Instant::now() < end, "the file source is still held");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(clip);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(clipboard_text(), "이 프로세스의 복사");
+}
