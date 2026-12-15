@@ -78,6 +78,7 @@ fn bad_char(c: char) -> bool {
         || ('\u{2066}'..='\u{2069}').contains(&c)
         || c == '\u{200e}'
         || c == '\u{200f}'
+        || c == '\u{061c}'
 }
 
 fn check_component(part: &str) -> Result<(), NameError> {
@@ -130,7 +131,7 @@ mod tests {
         assert_eq!(safe_rel_path("a:b", &l), Err(NameError::BadChar));
         assert_eq!(safe_rel_path("a\u{1f}", &l), Err(NameError::BadChar));
         assert_eq!(safe_rel_path("a\0", &l), Err(NameError::BadChar));
-        for c in ['\u{80}', '\u{9f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}'] {
+        for c in ['\u{80}', '\u{9f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}'] {
             assert_eq!(safe_rel_path(&format!("a{c}b.txt"), &l), Err(NameError::BadChar), "{:X}", c as u32);
         }
         assert!(safe_rel_path("a\u{a0}b", &l).is_ok()); // just past C1: NBSP is fine

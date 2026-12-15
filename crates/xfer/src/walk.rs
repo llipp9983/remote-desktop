@@ -32,6 +32,10 @@ pub fn walk(roots: &[PathBuf], limits: &Limits) -> io::Result<Vec<LocalEntry>> {
     let mut out = Vec::new();
     let mut tops: HashSet<String> = HashSet::new();
     for root in roots {
+        // "junc\\" would make symlink_metadata follow the junction: rebuild
+        // the path from its components, which drops trailing separators.
+        let root: PathBuf = root.components().collect();
+        let root = &root;
         let meta = fs::symlink_metadata(root)?;
         if is_link(root, &meta) {
             eprintln!("xfer: skipped link {}", root.display());
@@ -90,8 +94,10 @@ fn list_dir(abs: &Path) -> io::Result<Vec<(String, PathBuf, fs::Metadata)>> {
         let ent = match ent {
             Ok(ent) => ent,
             Err(e) => {
-                eprintln!("xfer: skipped unreadable entry in {}: {e}", abs.display());
-                continue;
+                // The iterator may keep returning the same error: stop here,
+                // keeping what was listed so far.
+                eprintln!("xfer: listing {} stopped early: {e}", abs.display());
+                break;
             }
         };
         let kid_abs = ent.path();
@@ -231,8 +237,12 @@ mod tests {
         assert_eq!(tag, 0xA000_0003, "IO_REPARSE_TAG_MOUNT_POINT");
         let got = walk(std::slice::from_ref(&f), &Limits::default()).unwrap();
         assert_eq!(paths(&got), ["f", "f/a.txt"]);
-        // A junction given as a root is skipped too.
+        // A junction given as a root is skipped too, also with a trailing separator.
         assert!(walk(&[f.join("junc")], &Limits::default()).unwrap().is_empty());
+        let trailing = PathBuf::from(format!("{}\\", f.join("junc").display()));
+        assert!(walk(&[trailing], &Limits::default()).unwrap().is_empty());
+        let trailing = PathBuf::from(format!("{}/", f.join("junc").display()));
+        assert!(walk(&[trailing], &Limits::default()).unwrap().is_empty());
     }
 
     #[test]
@@ -265,7 +275,6 @@ mod tests {
         fs::write(f.join("locked").join("x"), "x").unwrap();
         fs::write(f.join("ok.txt"), "o").unwrap();
         let locked = f.join("locked");
-        // Deny listing the folder to Everyone (owner may do this unelevated).
         let icacls = |args: &[&str]| {
             std::process::Command::new("icacls")
                 .arg(&locked)
@@ -274,20 +283,27 @@ mod tests {
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         };
+        /// Removes the deny entry even when an assertion fails, so the
+        /// tempdir can be deleted.
+        struct Undeny<F: Fn(&[&str]) -> bool>(F);
+        impl<F: Fn(&[&str]) -> bool> Drop for Undeny<F> {
+            fn drop(&mut self) {
+                if !(self.0)(&["/remove:d", "*S-1-1-0"]) {
+                    eprintln!("icacls undo failed");
+                }
+            }
+        }
+        // Deny listing the folder to Everyone (owner may do this unelevated).
         if !icacls(&["/deny", "*S-1-1-0:(RD)"]) {
             eprintln!("icacls deny failed; test skipped");
             return;
         }
-        let got = walk(std::slice::from_ref(&f), &Limits::default());
-        let undo = icacls(&["/remove:d", "*S-1-1-0"]);
-        assert!(undo, "icacls undo");
+        let _undeny = Undeny(&icacls);
         // The locked folder is left out entirely (not sent as an empty folder).
-        assert_eq!(paths(&got.unwrap()), ["f", "f/ok.txt"]);
+        let got = walk(std::slice::from_ref(&f), &Limits::default()).unwrap();
+        assert_eq!(paths(&got), ["f", "f/ok.txt"]);
         // As a root it is an error.
-        assert!(icacls(&["/deny", "*S-1-1-0:(RD)"]));
-        let got = walk(std::slice::from_ref(&locked), &Limits::default());
-        assert!(icacls(&["/remove:d", "*S-1-1-0"]));
-        assert!(got.is_err());
+        assert!(walk(std::slice::from_ref(&locked), &Limits::default()).is_err());
     }
 
     #[test]
