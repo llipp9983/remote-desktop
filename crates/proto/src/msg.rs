@@ -52,6 +52,10 @@ pub enum Control {
     Monitors { list: Vec<MonitorInfo>, current: String },
     /// Viewer -> host: show this monitor (a `device` from the last `Monitors`).
     SelectMonitor { device: String },
+    /// Both ways (rmt/2 only; viewer: right after `Hello`, host: right after
+    /// `HostCaps`): the side streams this side accepts ([`crate::features`] bits).
+    /// The peer opens a kind only once its bit was announced here.
+    Features { bits: u32 },
 }
 
 /// One host monitor in [`Control::Monitors`].
@@ -168,6 +172,12 @@ mod tests {
             current: r"\\.\DISPLAY1".into(),
         });
         rt(Control::SelectMonitor { device: r"\\.\DISPLAY2".into() });
+    }
+
+    #[test]
+    fn features_is_variant_12() {
+        assert_eq!(encode(&Control::Features { bits: 7 })[0], 12);
+        rt(Control::Features { bits: crate::features::ALL });
     }
 
     #[test]

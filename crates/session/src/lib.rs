@@ -10,18 +10,23 @@
 //! * **Video** = QUIC datagrams, each one fragment from [`proto::fragment`]. Frame
 //!   ids count up from 0 per session. After every [`Control::VideoConfig`] the
 //!   first frame sent is a keyframe (the viewer's `Reassembler` relies on it).
+//! * **Side streams** = every other bidirectional stream (either side opens them,
+//!   after the peer's [`Control::Features`] listed the kind): one
+//!   [`proto::StreamKind`] tag byte, then that kind's messages. See [`streams`].
 //! * **End**: whoever ends the session says `Bye`, finishes its send stream, waits
 //!   briefly for it to be acknowledged, then closes the connection with
 //!   [`CLOSE_NORMAL`] (or [`CLOSE_ERROR`] when the host failed, or
 //!   [`CLOSE_NOT_TRUSTED`] when the host removed the viewer's registration).
 pub mod host;
 pub mod monitors;
+pub mod streams;
 pub mod viewer;
 
 pub use host::{
     reject, run_host, run_host_filtered, run_host_with, send_budget, DatagramFilter,
     DesktopSource, HostOptions, HostStop, MonitorList, SAS_INTERVAL,
 };
+pub use streams::{StreamHandler, Streams, FILE_STREAM_PRIORITY, STREAM_UNKNOWN, TAG_TIMEOUT};
 pub use tokio_util::sync::CancellationToken;
 pub use viewer::{EndReason, Stats, ViewerSession};
 

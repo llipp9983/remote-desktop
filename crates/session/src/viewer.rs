@@ -1,5 +1,6 @@
 //! Viewer side: receives datagrams, reassembles and decodes frames (decoding on a
 //! dedicated thread), and sends input, keyframe requests and pings upstream.
+use crate::streams::{accept_loop, AbortOnDrop, StreamHandler, Streams};
 use crate::{write_control, Result, SessionError, CLOSE_NORMAL, CLOSE_NOT_TRUSTED};
 use link::Link;
 use media::{Decoder, Nv12Frame};
@@ -136,18 +137,40 @@ pub struct ViewerSession {
     out: mpsc::UnboundedSender<Out>,
     shared: Arc<Shared>,
     conn: quinn::Connection,
+    streams: Streams,
+    /// Accepts the host's side streams; stops with the session.
+    _side_streams: AbortOnDrop,
 }
 
 impl ViewerSession {
     /// Opens the control stream, says `Hello` and starts receiving. The link is
-    /// already authenticated, so `Hello` carries a nil id and an empty name.
+    /// already authenticated, so `Hello` carries a nil id and an empty name. No
+    /// side streams: [`start_with`](Self::start_with)`(link, 0, None)`.
     pub async fn start(link: Link) -> Result<ViewerSession> {
+        ViewerSession::start_with(link, 0, None).await
+    }
+
+    /// [`start`](Self::start), accepting the side streams in `features`
+    /// ([`proto::features`] bits; told to rmt/2 hosts in `Control::Features`
+    /// right after `Hello`, not sent when 0) and handing the ones the host opens
+    /// to `handler` (`None` = they are stopped).
+    pub async fn start_with(
+        link: Link,
+        features: u32,
+        handler: Option<Arc<dyn StreamHandler>>,
+    ) -> Result<ViewerSession> {
         let conn = link.conn;
         let lost = |e: &dyn std::fmt::Display| SessionError::Connection(e.to_string());
         let (mut send, recv) = conn.open_bi().await.map_err(|e| lost(&e))?;
         write_control(&mut send, &Control::Hello { device_id: Uuid::nil(), name: String::new() })
             .await
             .map_err(|e| lost(&e))?;
+        // rmt/1 hosts cannot decode `Features` (it would end their session).
+        if features != 0 && link::protocol_version(&conn) >= 2 {
+            write_control(&mut send, &Control::Features { bits: features })
+                .await
+                .map_err(|e| lost(&e))?;
+        }
 
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
@@ -202,9 +225,29 @@ impl ViewerSession {
                 }
             }
         });
-        tokio::spawn(recv_loop(conn.clone(), ctrl_rx, frame_tx, out_tx.clone(), shared.clone()));
+        let streams = Streams::new(conn.clone());
+        tokio::spawn(recv_loop(
+            conn.clone(),
+            ctrl_rx,
+            frame_tx,
+            out_tx.clone(),
+            shared.clone(),
+            streams.clone(),
+        ));
+        let side = AbortOnDrop(tokio::spawn(accept_loop(streams.clone(), handler)));
 
-        Ok(ViewerSession { out: out_tx, shared, conn })
+        Ok(ViewerSession { out: out_tx, shared, conn, streams, _side_streams: side })
+    }
+
+    /// Opens side streams towards the host (see [`Streams::open`]).
+    pub fn streams(&self) -> Streams {
+        self.streams.clone()
+    }
+
+    /// The host's `Features` bits; `None` until they arrived (and forever from
+    /// rmt/1 hosts and rmt/2 hosts too old to send them).
+    pub fn peer_features(&self) -> Option<u32> {
+        self.streams.peer_features()
     }
 
     /// The newest decoded frame (only the newest is kept).
@@ -324,6 +367,7 @@ async fn recv_loop(
     frames: std::sync::mpsc::SyncSender<Vec<u8>>,
     out: mpsc::UnboundedSender<Out>,
     shared: Arc<Shared>,
+    streams: Streams,
 ) {
     let mut reasm = Reassembler::new();
     // The decode queue overflowed: drop frames until a keyframe.
@@ -358,6 +402,7 @@ async fn recv_loop(
                 Some(Control::Monitors { list, current }) => {
                     *shared.monitors.lock().unwrap() = Some((list, current));
                 }
+                Some(Control::Features { bits }) => streams.set_peer_features(bits),
                 Some(Control::Bye { .. }) | None => break,
                 Some(_) => {}
             },

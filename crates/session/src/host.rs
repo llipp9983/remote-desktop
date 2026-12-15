@@ -1,5 +1,6 @@
 //! Host side: the session loop and the desktop frame source.
 use crate::monitors::{self, MONITOR_POLL, SELECT_INTERVAL};
+use crate::streams::{accept_loop, AbortOnDrop, StreamHandler, Streams};
 use crate::{
     read_control, write_control, FrameSource, InputSink, Result, SessionError, SourceEvent,
     CLOSE_ERROR, CLOSE_NORMAL, CLOSE_NOT_TRUSTED,
@@ -137,6 +138,14 @@ pub struct HostOptions {
     /// every [`MONITOR_POLL`], and the set `SelectMonitor` may choose from. `None`
     /// = no monitor list (the viewer shows no monitor buttons).
     pub monitors: Option<MonitorList>,
+    /// Side streams this host accepts ([`proto::features`] bits), told to rmt/2
+    /// viewers in `Control::Features` right after `HostCaps`. 0 (the default) =
+    /// none, and no `Features` message is sent (the wire stays as before).
+    pub features: u32,
+    /// Handles the side streams the viewer opens; also hands out the session's
+    /// [`Streams`] for opening streams towards the viewer. `None` = streams the
+    /// viewer opens are stopped.
+    pub handler: Option<Arc<dyn StreamHandler>>,
     /// Test hook, see [`DatagramFilter`].
     #[doc(hidden)]
     pub filter: Option<DatagramFilter>,
@@ -431,7 +440,7 @@ pub async fn run_host_with(
     stop: impl Into<HostStop>,
     opts: HostOptions,
 ) -> Result<()> {
-    let HostOptions { monitors, mut filter } = opts;
+    let HostOptions { monitors, features, handler, mut filter } = opts;
     let stop: HostStop = stop.into();
     let conn = link.conn;
     let mut guard = HostGuard { sink, shared: None, encoder: None, done: false };
@@ -469,6 +478,15 @@ pub async fn run_host_with(
             .await
             .map_err(|e| lost(&e))?;
     }
+    if v2 && features != 0 {
+        write_control(&mut send, &Control::Features { bits: features })
+            .await
+            .map_err(|e| lost(&e))?;
+    }
+    // The control stream (the viewer's first) is taken: from here on every
+    // stream the viewer opens is a side stream.
+    let streams = Streams::new(conn.clone());
+    let _side_streams = AbortOnDrop(tokio::spawn(accept_loop(streams.clone(), handler)));
     let monitors = monitors.filter(|_| v2);
     let mut current = source.current_display().unwrap_or_default();
     let mut list: Vec<MonitorInfo> = Vec::new();
@@ -625,6 +643,7 @@ pub async fn run_host_with(
                         break (Ok(()), None);
                     }
                 }
+                Some(Control::Features { bits }) => streams.set_peer_features(bits),
                 Some(Control::Bye { .. }) | None => break (Ok(()), None),
                 Some(_) => {}
             },
@@ -698,15 +717,6 @@ impl RateLimit {
 async fn sleep_until_allowed(limit: &RateLimit) {
     if let Some(due) = limit.next_allowed() {
         tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
-    }
-}
-
-/// Aborts a spawned task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 

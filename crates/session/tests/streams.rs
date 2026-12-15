@@ -1,0 +1,230 @@
+//! Feature negotiation and tagged side streams over a real loopback QUIC `Link`
+//! pair, without a GPU (the host's source only ever idles).
+use proto::{features, Control, InputEvent, StreamKind};
+use session::{
+    read_control, read_frame, run_host_with, write_control, CancellationToken, FrameSource,
+    HostOptions, InputSink, SessionError, SourceEvent, StreamHandler, Streams, ViewerSession,
+    STREAM_UNKNOWN,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+// ------------------------------------------------------------------ helpers
+
+/// A 1x1 static screen.
+struct IdleSource;
+
+impl FrameSource for IdleSource {
+    fn size(&self) -> (u32, u32) {
+        (1, 1)
+    }
+    fn next(&mut self, _force_key: bool) -> Result<SourceEvent, SessionError> {
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(SourceEvent::Idle)
+    }
+    fn set_bitrate(&mut self, _kbps: u32) {}
+}
+
+struct NullSink;
+
+impl InputSink for NullSink {
+    fn inject(&mut self, _ev: &InputEvent) {}
+    fn release_all(&mut self) {}
+}
+
+type Got = (StreamKind, Vec<u8>, Streams);
+
+/// Reads each stream to its end and reports (kind, bytes, streams).
+struct Recording(mpsc::UnboundedSender<Got>);
+
+impl StreamHandler for Recording {
+    fn on_stream(&self, kind: StreamKind, _send: quinn::SendStream, mut recv: quinn::RecvStream, streams: Streams) {
+        let tx = self.0.clone();
+        tokio::spawn(async move {
+            let bytes = recv.read_to_end(1 << 16).await.unwrap_or_default();
+            _ = tx.send((kind, bytes, streams));
+        });
+    }
+}
+
+fn recording() -> (Arc<dyn StreamHandler>, mpsc::UnboundedReceiver<Got>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (Arc::new(Recording(tx)), rx)
+}
+
+fn spawn_host(
+    link: link::Link,
+    features: u32,
+    handler: Option<Arc<dyn StreamHandler>>,
+) -> tokio::task::JoinHandle<Result<(), SessionError>> {
+    let opts = HostOptions { features, handler, ..Default::default() };
+    tokio::spawn(run_host_with(link, Box::new(IdleSource), Box::new(NullSink), CancellationToken::new(), opts))
+}
+
+async fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cond()
+}
+
+async fn next_got(rx: &mut mpsc::UnboundedReceiver<Got>) -> Got {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("handler got no stream")
+        .expect("handler gone")
+}
+
+async fn read_msg(recv: &mut quinn::RecvStream) -> Control {
+    tokio::time::timeout(Duration::from_secs(2), read_control(recv))
+        .await
+        .expect("no control message")
+        .unwrap()
+        .expect("control stream ended")
+}
+
+// ------------------------------------------------------------------ tests
+
+#[tokio::test(flavor = "multi_thread")]
+async fn features_exchanged_on_rmt2() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let (handler, mut got) = recording();
+    let task = spawn_host(host, features::ALL, Some(handler));
+    let viewer = ViewerSession::start_with(viewer_link, features::PUSH, None).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || viewer.peer_features() == Some(features::ALL)).await,
+        "viewer never learned the host's features"
+    );
+    let (mut send, _recv) = viewer.streams().open(StreamKind::Push).await.unwrap();
+    send.write_all(b"x").await.unwrap();
+    send.finish().unwrap();
+    let (kind, _, host_streams) = next_got(&mut got).await;
+    assert_eq!(kind, StreamKind::Push);
+    assert!(
+        wait_until(Duration::from_secs(2), || host_streams.peer_features() == Some(features::PUSH)).await,
+        "host never learned the viewer's features"
+    );
+    assert!(!task.is_finished());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_features_on_rmt1() {
+    let (host, viewer_link) = link::testutil::linked_pair_offering(&[link::quic::ALPN_V1]).await;
+    let (handler, mut got) = recording();
+    let task = spawn_host(host, features::ALL, Some(handler));
+    let viewer = ViewerSession::start_with(viewer_link, features::ALL, None).await.unwrap();
+    assert!(wait_until(Duration::from_secs(2), || viewer.video_size() == Some((1, 1))).await);
+    assert!(wait_until(Duration::from_secs(2), || viewer.stats().rtt_ms > 0.0).await, "no pongs");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(viewer.peer_features(), None);
+    assert!(viewer.streams().open(StreamKind::Push).await.is_err());
+    assert!(got.try_recv().is_err());
+    assert!(!task.is_finished());
+    assert_eq!(viewer.end_reason(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handler_gets_kind_and_bytes() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let (host_handler, mut host_got) = recording();
+    let (viewer_handler, mut viewer_got) = recording();
+    let _task = spawn_host(host, features::ALL, Some(host_handler));
+    let viewer = ViewerSession::start_with(viewer_link, features::ALL, Some(viewer_handler)).await.unwrap();
+    assert!(wait_until(Duration::from_secs(2), || viewer.peer_features().is_some()).await);
+
+    let (mut send, _recv) = viewer.streams().open(StreamKind::Push).await.unwrap();
+    send.write_all(b"hi").await.unwrap();
+    send.finish().unwrap();
+    let (kind, bytes, host_streams) = next_got(&mut host_got).await;
+    assert_eq!((kind, bytes.as_slice()), (StreamKind::Push, &b"hi"[..]));
+
+    assert!(wait_until(Duration::from_secs(2), || host_streams.peer_features() == Some(features::ALL)).await);
+    let (mut send, _recv) = host_streams.open(StreamKind::Fetch).await.unwrap();
+    send.write_all(b"yo").await.unwrap();
+    send.finish().unwrap();
+    let (kind, bytes, _) = next_got(&mut viewer_got).await;
+    assert_eq!((kind, bytes.as_slice()), (StreamKind::Fetch, &b"yo"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_tag_is_stopped() {
+    let (host, viewer) = link::testutil::linked_pair().await;
+    let (handler, mut got) = recording();
+    let task = spawn_host(host, features::ALL, Some(handler));
+    let (mut ctl, mut ctl_recv) = viewer.conn.open_bi().await.unwrap();
+    write_control(&mut ctl, &Control::Hello { device_id: uuid::Uuid::nil(), name: String::new() })
+        .await
+        .unwrap();
+    assert!(matches!(read_msg(&mut ctl_recv).await, Control::VideoConfig { .. }));
+    assert_eq!(read_msg(&mut ctl_recv).await, Control::HostCaps { sas: false });
+    assert_eq!(read_msg(&mut ctl_recv).await, Control::Features { bits: features::ALL });
+
+    let (mut send, _recv) = viewer.conn.open_bi().await.unwrap();
+    send.write_all(&[0x7f]).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await.unwrap();
+    assert_eq!(stopped, Ok(Some(STREAM_UNKNOWN.into())));
+    assert!(got.try_recv().is_err(), "handler must not see an unknown tag");
+
+    write_control(&mut ctl, &Control::Ping { t_us: 5 }).await.unwrap();
+    assert_eq!(read_msg(&mut ctl_recv).await, Control::Pong { t_us: 5 });
+    assert!(!task.is_finished());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_refused_without_peer_feature() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let (handler, mut got) = recording();
+    let _task = spawn_host(host, features::CLIP_TEXT, Some(handler));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    assert!(wait_until(Duration::from_secs(2), || viewer.peer_features() == Some(features::CLIP_TEXT)).await);
+    match viewer.streams().open(StreamKind::Push).await {
+        Err(SessionError::Protocol(m)) => assert_eq!(m, "상대가 지원하지 않는 기능"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(viewer.streams().open(StreamKind::Fetch).await.is_err());
+    let (mut send, _recv) = viewer.streams().open(StreamKind::Clip).await.unwrap();
+    send.finish().unwrap();
+    assert_eq!(next_got(&mut got).await.0, StreamKind::Clip);
+}
+
+/// An rmt/2 host from before this change (phase 3) cannot decode `Features`
+/// (variant 12) and skips it; the viewer's next messages still arrive in step.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_rmt2_host_skips_viewer_features() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let viewer = ViewerSession::start_with(viewer_link, features::PUSH, None).await.unwrap();
+    let (mut send, mut recv) = host.conn.accept_bi().await.unwrap();
+    assert!(matches!(read_msg(&mut recv).await, Control::Hello { .. }));
+    write_control(&mut send, &Control::VideoConfig { width: 1, height: 1 }).await.unwrap();
+    write_control(&mut send, &Control::HostCaps { sas: false }).await.unwrap();
+
+    // The frame right after `Hello`: what the old host's `forward_controls` skips.
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await.unwrap();
+    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+    recv.read_exact(&mut body).await.unwrap();
+    assert_eq!(body[0], 12, "Features right after Hello");
+    assert!(body[0] > 9, "a phase-3 host knows variants 0..=9 only");
+
+    // ...and the stream is still in step: the next frames decode (pings come).
+    let ping = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_frame(&mut recv).await.unwrap() {
+                Some(Ok(Control::Ping { t_us })) => break t_us,
+                Some(_) => continue,
+                None => panic!("control stream ended"),
+            }
+        }
+    })
+    .await
+    .expect("no ping after Features");
+    write_control(&mut send, &Control::Pong { t_us: ping }).await.unwrap();
+    assert!(wait_until(Duration::from_secs(1), || viewer.stats().rtt_ms > 0.0).await);
+    assert_eq!(viewer.peer_features(), None, "the old host announced nothing");
+    assert_eq!(viewer.end_reason(), None);
+}
