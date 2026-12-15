@@ -1,0 +1,12 @@
+[package]
+name = "xfer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+proto = { path = "../proto" }
+rand.workspace = true
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile.workspace = true
