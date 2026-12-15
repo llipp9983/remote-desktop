@@ -98,7 +98,9 @@ pub enum PushMsg {
     End,
     /// Receiver -> sender: saved under these top-level names.
     Done { saved: Vec<String> },
-    /// Receiver -> sender: saving failed (nothing was kept).
+    /// Receiver -> sender: saving failed. Before `End` nothing was kept; when
+    /// giving final names after `End` failed, top-level items moved before the
+    /// failure may already be in the destination (they are kept).
     Failed(Refusal),
 }
 

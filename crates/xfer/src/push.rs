@@ -260,6 +260,11 @@ pub async fn refuse_push(mut d: Duplex, r: Refusal) {
 /// and only gets its final (never overwriting) names after `End`. On any
 /// failure or cancel the staging folder is deleted. Turning the push down
 /// returns `Refused`; a save failure `Save` (the sender is told either way).
+/// `Save(SaveFailed)` / `Save(DiskFull)` after `End` can mean some top-level
+/// items were already moved to their final names in `dest` (they stay).
+///
+/// Cancel with the token; aborting the task may leave a file being written,
+/// which can keep the staging folder from being deleted.
 pub async fn receive_push(
     dest: &Path,
     d: Duplex,
@@ -267,7 +272,7 @@ pub async fn receive_push(
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, PushError> {
     let Duplex { mut send, mut recv } = d;
-    let mut rx = Receiver { staging: None, file: None };
+    let mut rx = Receiver { file: None, staging: None };
     let r = rx.run(dest, &mut recv, &mut send, limits, cancel).await;
     // An open file must be closed before its folder can be deleted.
     rx.close_file().await;
@@ -292,9 +297,11 @@ pub async fn receive_push(
 }
 
 /// What a receive keeps open, so it can be closed before the cleanup.
+/// Field order matters: fields drop in declaration order, so if the future is
+/// dropped mid-way the open file goes before the staging folder is deleted.
 struct Receiver {
-    staging: Option<Staging>,
     file: Option<tokio::fs::File>,
+    staging: Option<Staging>,
 }
 
 /// Waits for `fut` unless `cancel` fires first.
@@ -328,7 +335,12 @@ fn free_bytes(dest: &Path, limits: &Limits) -> io::Result<u64> {
     if let Some(free) = limits.free_bytes_override {
         return Ok(free);
     }
-    let w = wide(dest);
+    // GetDiskFreeSpaceExW wants a directory name ending in a backslash.
+    let mut dir = dest.as_os_str().to_owned();
+    if !dir.to_string_lossy().ends_with(['\\', '/']) {
+        dir.push("\\");
+    }
+    let w = wide(Path::new(&dir));
     let mut free = 0u64;
     // SAFETY: `w` is NUL-terminated and outlives the call; `free` is a valid out-pointer.
     unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.map_err(io::Error::from)?;
@@ -367,9 +379,13 @@ impl Receiver {
         if entries > limits.max_entries {
             return Err(PushError::Refused(Refusal::TooMany));
         }
-        let free = free_bytes(dest, limits).map_err(|e| PushError::Refused(save_refusal(&e)))?;
-        if total.saturating_add(limits.reserve_bytes) > free {
-            return Err(PushError::Refused(Refusal::DiskFull));
+        match free_bytes(dest, limits) {
+            Ok(free) if total.saturating_add(limits.reserve_bytes) > free => {
+                return Err(PushError::Refused(Refusal::DiskFull));
+            }
+            Ok(_) => {}
+            // Unknown: go ahead; a real shortage shows up as DiskFull on write.
+            Err(e) => eprintln!("xfer: free space of {} unknown ({e}); not checked", dest.display()),
         }
         let staging = Staging::create(dest).map_err(|e| PushError::Refused(save_refusal(&e)))?;
         let root = staging.path().to_owned();

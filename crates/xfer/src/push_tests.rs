@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -363,4 +364,29 @@ async fn file_shorter_than_planned_fails_the_push() {
     assert_eq!(sent.unwrap_err(), PushError::Read("s.bin".into()));
     assert_eq!(got.unwrap_err(), PushError::PeerCancelled);
     assert!(names(dest.path()).is_empty());
+}
+
+#[test]
+fn free_space_query_works_with_or_without_trailing_separator() {
+    let t = tempfile::tempdir().unwrap();
+    let l = Limits::default();
+    assert!(super::free_bytes(t.path(), &l).unwrap() > 0);
+    let trailing = PathBuf::from(format!("{}\\", t.path().display()));
+    assert!(super::free_bytes(&trailing, &l).unwrap() > 0);
+    assert!(super::free_bytes(&t.path().join("missing"), &l).is_err());
+}
+
+#[tokio::test]
+async fn unknown_free_space_does_not_refuse() {
+    // A destination whose free space cannot be read: not refused up front
+    // (it then fails to create the staging folder there instead).
+    let t = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("a.txt"), "a").unwrap();
+    let plan = plan_push(&[src.path().join("a.txt")], &Limits::default()).unwrap();
+    let missing = t.path().join("missing");
+    let (a, b) = pair();
+    let (sent, got) = tokio::join!(send(&plan, a), recv(&missing, b, Limits::default()));
+    assert_eq!(got.unwrap_err(), PushError::Refused(Refusal::SaveFailed));
+    assert_eq!(sent.unwrap_err(), PushError::Refused(Refusal::SaveFailed));
 }
