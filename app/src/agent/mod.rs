@@ -69,7 +69,7 @@ pub fn run(stop_handle: Option<isize>) -> i32 {
 }
 
 /// `WTSGetActiveConsoleSessionId`, `None` while no session is attached.
-fn console_session() -> Option<u32> {
+pub(crate) fn console_session() -> Option<u32> {
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     match unsafe { WTSGetActiveConsoleSessionId() } {
         0xFFFF_FFFF => None,

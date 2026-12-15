@@ -37,8 +37,8 @@ pub struct HostSide {
 pub enum FilesMode {
     /// This process runs as the signed-in user (portable): it saves itself.
     Local,
-    /// The agent (SYSTEM) hands the work to a user helper process (Task 6;
-    /// until then the agent accepts no files).
+    /// The agent (SYSTEM) hands the work to a user helper process started as
+    /// the signed-in user for each session (`helper::relay::HelperSide`).
     Helper,
 }
 
@@ -226,25 +226,44 @@ async fn open_capture() -> Result<DesktopSource, String> {
     }
 }
 
-/// What a session offers the viewer for side streams (`Features` bits and
-/// their handler).
-fn file_features(files: FilesMode) -> (u32, Option<Arc<dyn session::StreamHandler>>) {
+/// What a session offers the viewer for side streams: `Features` bits, their
+/// handler, and the user helper to shut down when the session ends.
+struct FileSide {
+    features: u32,
+    handler: Option<Arc<dyn session::StreamHandler>>,
+    helper: Option<Arc<crate::helper::relay::HelperSide>>,
+}
+
+fn file_side(files: FilesMode) -> FileSide {
     match files {
         FilesMode::Local => match crate::userside::desktop_dir() {
             Ok(dir) => {
                 let side = crate::userside::UserSide::new(dir);
-                (
-                    proto::features::PUSH,
-                    Some(Arc::new(crate::userside::LocalHandler(side))),
-                )
+                FileSide {
+                    features: proto::features::PUSH,
+                    handler: Some(Arc::new(crate::userside::LocalHandler(side))),
+                    helper: None,
+                }
             }
             Err(e) => {
                 log!("host: no Desktop folder ({e}); receiving files is off");
-                (0, None)
+                FileSide {
+                    features: 0,
+                    handler: None,
+                    helper: None,
+                }
             }
         },
-        // Task 6 brings the user helper; until then nothing is offered.
-        FilesMode::Helper => (0, None),
+        // Offered even while nobody is signed in: pushes are then refused
+        // with `NoUser`, which the viewer explains. CLIP_* follow in Tasks 7 and 9.
+        FilesMode::Helper => {
+            let side = crate::helper::relay::HelperSide::start(tokio::runtime::Handle::current());
+            FileSide {
+                features: proto::features::PUSH,
+                handler: Some(side.clone()),
+                helper: Some(side),
+            }
+        }
     }
 }
 
@@ -270,7 +289,11 @@ async fn host_session_inner(link: Link, stop: HostStop, sas: bool, files: FilesM
         sas,
     };
     let name = link.peer_name.clone();
-    let (features, handler) = file_features(files);
+    let FileSide {
+        features,
+        handler,
+        helper,
+    } = file_side(files);
     let opts = session::HostOptions {
         features,
         handler,
@@ -282,6 +305,9 @@ async fn host_session_inner(link: Link, stop: HostStop, sas: bool, files: FilesM
         ..Default::default()
     };
     let r = session::run_host_with(link, Box::new(src), Box::new(sink), stop.clone(), opts).await;
+    if let Some(helper) = helper {
+        helper.shutdown();
+    }
     match r {
         Ok(()) if stop.reason() == Some(ByeReason::NotTrusted) => {
             log!("host: session with '{name}' ended (device removed)")

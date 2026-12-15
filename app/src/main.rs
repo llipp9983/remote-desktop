@@ -1,10 +1,12 @@
 //! `remote.exe`: home screen, one-time approval dialog and session windows.
 //! `remote.exe --agent [--stop-handle <n>]`: the windowless host role.
 //! `remote.exe --service`: the `RemoteDesktopHost` service (started by the SCM).
+//! `remote.exe --user-helper <pipe>`: the agent's per-session helper (signed-in user).
 #![windows_subsystem = "windows"]
 
 mod agent;
 mod approve;
+mod helper;
 mod hosts;
 mod hostside;
 mod logfile;
@@ -169,6 +171,12 @@ fn install_fonts(ctx: &egui::Context) {
     }
 }
 
+/// `--user-helper <pipe>`: the agent's pipe name.
+fn user_helper_arg(args: &[String]) -> Option<&str> {
+    let i = args.iter().position(|a| a == "--user-helper")?;
+    args.get(i + 1).map(String::as_str)
+}
+
 /// `--stop-handle <n>`: decimal event handle inherited from the service.
 fn stop_handle_arg(args: &[String]) -> Option<isize> {
     let i = args.iter().position(|a| a == "--stop-handle")?;
@@ -179,6 +187,14 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--service") {
         std::process::exit(service::run());
+    }
+    if args.iter().any(|a| a == "--user-helper") {
+        // No window, no single-instance mutex: one helper per host session.
+        let code = match user_helper_arg(&args) {
+            Some(pipe) => helper::run(pipe),
+            None => 2,
+        };
+        std::process::exit(code);
     }
     if args.iter().any(|a| a == "--agent") {
         // No window, no UI single-instance mutex (the pipe name is the agent's guard).
@@ -253,7 +269,7 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{instance_mutex_name, stop_handle_arg};
+    use super::{instance_mutex_name, stop_handle_arg, user_helper_arg};
     use std::path::Path;
 
     #[test]
@@ -268,6 +284,20 @@ mod tests {
             stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "x"])),
             None
         );
+    }
+
+    #[test]
+    fn user_helper_takes_the_pipe_name() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            user_helper_arg(&args(&[
+                "remote",
+                "--user-helper",
+                r"\\.\pipe\remote-helper-1"
+            ])),
+            Some(r"\\.\pipe\remote-helper-1")
+        );
+        assert_eq!(user_helper_arg(&args(&["remote", "--user-helper"])), None);
     }
 
     #[test]

@@ -127,6 +127,11 @@ fn wide(s: &str) -> Vec<u16> {
 /// the job before [`stop_agent`] has returned.
 pub struct Job(HANDLE);
 
+// SAFETY: a job object handle is a kernel handle, usable from any thread; it
+// is only closed in `Drop`.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
 impl Job {
     pub fn new() -> windows::core::Result<Job> {
         unsafe {
@@ -312,6 +317,192 @@ pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
     }
 }
 
+/// Why the user helper could not be started.
+#[derive(Debug)]
+pub enum HelperSpawnError {
+    /// Nobody is signed in on the session (`WTSQueryUserToken`: `ERROR_NO_TOKEN`,
+    /// or no console session at all).
+    NoUser,
+    Failed(windows::core::Error),
+}
+
+impl std::fmt::Display for HelperSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HelperSpawnError::NoUser => f.write_str("no signed-in user"),
+            HelperSpawnError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// The primary token of the user signed in on a session.
+pub struct UserToken(Owned);
+
+// SAFETY: a token handle is a kernel handle, usable from any thread; it is only
+// closed in `Drop` (of `Owned`).
+unsafe impl Send for UserToken {}
+unsafe impl Sync for UserToken {}
+
+impl UserToken {
+    /// The user's SID as a string (`S-1-5-21-...`).
+    pub fn sid(&self) -> windows::core::Result<String> {
+        token_sid(self.0 .0)
+    }
+}
+
+/// `WTSQueryUserToken(session)` (needs SeTcbPrivilege: LocalSystem), then a
+/// primary duplicate of it. `ERROR_NO_TOKEN` = nobody signed in = `NoUser`.
+pub fn query_user_token(session: u32) -> Result<UserToken, HelperSpawnError> {
+    use windows::Win32::Foundation::ERROR_NO_TOKEN;
+    use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
+    unsafe {
+        let mut raw = HANDLE::default();
+        if let Err(e) = WTSQueryUserToken(session, &mut raw) {
+            return Err(if e.code() == ERROR_NO_TOKEN.to_hresult() {
+                HelperSpawnError::NoUser
+            } else {
+                HelperSpawnError::Failed(e)
+            });
+        }
+        let raw = Owned(raw);
+        let mut token = HANDLE::default();
+        DuplicateTokenEx(
+            raw.0,
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut token,
+        )
+        .map_err(HelperSpawnError::Failed)?;
+        Ok(UserToken(Owned(token)))
+    }
+}
+
+/// The SID of this process's own user, as a string.
+pub fn own_sid() -> windows::core::Result<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let token = Owned(token);
+        token_sid(token.0)
+    }
+}
+
+/// `TokenUser` of `token` as a string SID.
+fn token_sid(token: HANDLE) -> windows::core::Result<String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+    unsafe {
+        // TOKEN_USER plus the SID it points into; u64 storage for alignment.
+        let mut buf = [0u64; 32];
+        let mut len = 0u32;
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            &mut len,
+        )?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text)?;
+        let s = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        s.map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED))
+    }
+}
+
+/// Starts `"<this exe>" --user-helper <pipe>` as `user` (with the user's own
+/// environment block) on `winsta0\default`, inside `job`; inherits no handle.
+/// This process is the helper's parent: the helper trusts the pipe only if its
+/// server is its parent.
+pub fn start_user_helper(
+    user: &UserToken,
+    pipe: &str,
+    job: &Job,
+) -> Result<HANDLE, HelperSpawnError> {
+    let exe = std::env::current_exe().map_err(|e| HelperSpawnError::Failed(e.into()))?;
+    unsafe {
+        let mut env = std::ptr::null_mut();
+        CreateEnvironmentBlock(&mut env, Some(user.0 .0), false)
+            .map_err(HelperSpawnError::Failed)?;
+        let env = EnvBlock(env);
+        launch(&Launch {
+            token: Some(user.0 .0),
+            exe: &exe,
+            args: &helper_args(pipe),
+            inherit: &[],
+            env: Some(env.0),
+            desktop: Some("winsta0\\default"),
+            job,
+        })
+        .map_err(HelperSpawnError::Failed)
+    }
+}
+
+/// Development only (`REMOTE_HELPER_SELF=1`): the helper with this process's
+/// own token and environment (an unelevated agent has no `WTSQueryUserToken`).
+#[cfg(debug_assertions)]
+pub fn start_self_helper(pipe: &str, job: &Job) -> windows::core::Result<HANDLE> {
+    let exe = std::env::current_exe().map_err(windows::core::Error::from)?;
+    launch(&Launch {
+        token: None,
+        exe: &exe,
+        args: &helper_args(pipe),
+        inherit: &[],
+        env: None,
+        desktop: None,
+        job,
+    })
+}
+
+/// Tests only: the helper from `exe` (the built `remote.exe`) with this
+/// process's environment plus `extra`, and this process's token.
+#[cfg(test)]
+pub fn start_exe_helper(
+    exe: &std::path::Path,
+    extra: &[(&str, &std::path::Path)],
+    pipe: &str,
+    job: &Job,
+) -> windows::core::Result<HANDLE> {
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)))
+        .collect();
+    vars.extend(
+        extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.display().to_string())),
+    );
+    vars.sort_by_key(|(k, _)| k.to_uppercase());
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in vars {
+        block.extend(format!("{k}={v}").encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    launch(&Launch {
+        token: None,
+        exe,
+        args: &helper_args(pipe),
+        inherit: &[],
+        env: Some(block.as_ptr().cast()),
+        desktop: None,
+        job,
+    })
+}
+
+fn helper_args(pipe: &str) -> String {
+    format!("--user-helper \"{pipe}\"")
+}
+
 /// Signals the stop event, waits up to `grace` for the agent to exit, then
 /// terminates it. Returns the exit code (if it could be read); the handles are
 /// closed.
@@ -488,6 +679,30 @@ mod tests {
         );
         assert!(started.elapsed() >= Duration::from_millis(500));
         drop(job);
+    }
+
+    #[test]
+    fn unprivileged_user_token_query_fails_not_as_no_user() {
+        // Without SeTcbPrivilege WTSQueryUserToken is refused: an error, but not
+        // "nobody signed in" (that would hide the real cause).
+        assert!(matches!(
+            query_user_token(1),
+            Err(HelperSpawnError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn own_sid_is_a_user_sid() {
+        let sid = own_sid().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+    }
+
+    #[test]
+    fn helper_args_quote_the_pipe() {
+        assert_eq!(
+            helper_args(r"\\.\pipe\remote-helper-1"),
+            r#"--user-helper "\\.\pipe\remote-helper-1""#
+        );
     }
 
     #[test]

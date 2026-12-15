@@ -72,7 +72,7 @@ impl ControlClient {
         dev_override: bool,
     ) -> io::Result<(ControlClient, mpsc::UnboundedReceiver<ServerMsg>)> {
         let pipe = open_pipe(name).await?;
-        let from_service = match (server_pid(&pipe).ok().and_then(parent_pid), service_pid(crate::SERVICE_NAME)) {
+        let from_service = match (pipe_server_pid(&pipe).ok().and_then(parent_pid), service_pid(crate::SERVICE_NAME)) {
             (Some(parent), Some(service)) => parent == service,
             _ => false,
         };
@@ -170,7 +170,8 @@ async fn open_pipe(name: &str) -> io::Result<NamedPipeClient> {
     }
 }
 
-fn server_pid(pipe: &NamedPipeClient) -> io::Result<u32> {
+/// Process id of the server end of a connected pipe client.
+pub fn pipe_server_pid(pipe: &NamedPipeClient) -> io::Result<u32> {
     let mut pid = 0;
     let h = HANDLE(pipe.as_raw_handle());
     unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.map_err(io::Error::other)?;
@@ -186,7 +187,11 @@ impl Drop for Owned {
 }
 
 /// Parent of `pid` from a process snapshot (works unelevated).
-fn parent_pid(pid: u32) -> Option<u32> {
+///
+/// A standard user cannot open a SYSTEM process's token, so "who is the pipe
+/// server" is answered by process ids: the user helper trusts its pipe only if
+/// [`pipe_server_pid`] is its own parent (the agent that created it).
+pub fn parent_pid(pid: u32) -> Option<u32> {
     unsafe {
         let snap = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
