@@ -82,6 +82,42 @@ fn error_box(text: &str) {
     }
 }
 
+/// Name of the per-data-folder single-instance mutex (two test copies with different
+/// `REMOTE_DATA_DIR`s may still run side by side).
+fn instance_mutex_name(dir: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new(); // fixed keys: same in every process
+    dir.to_string_lossy().to_lowercase().hash(&mut h);
+    format!("Local\\RemoteDesktop-{:016x}", h.finish())
+}
+
+/// `true` if this is the only copy for `dir`. Otherwise brings the running copy's
+/// window to the front (e.g. the shortcut was opened while sign-in already started
+/// it minimized) and returns `false`. The mutex lives until the process exits.
+fn single_instance(dir: &std::path::Path) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let name = HSTRING::from(instance_mutex_name(dir));
+    unsafe {
+        // The handle is never closed: the mutex lives as long as this process.
+        if CreateMutexW(None, false, &name).is_err() {
+            return true; // cannot tell; run
+        }
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        if let Ok(w) = FindWindowW(None, &HSTRING::from("원격")) {
+            let _ = ShowWindow(w, SW_RESTORE);
+            let _ = SetForegroundWindow(w);
+        }
+    }
+    false
+}
+
 fn set_dpi_awareness() {
     // The embedded manifest already declares PerMonitorV2; this is a fallback
     // (fails harmlessly with ACCESS_DENIED when the manifest applied).
@@ -114,6 +150,9 @@ fn install_fonts(ctx: &egui::Context) {
 fn main() -> eframe::Result {
     set_dpi_awareness();
     let dir = data_dir();
+    if !single_instance(&dir) {
+        return Ok(());
+    }
     logfile::init(&dir);
     let store = match pairing::Store::open(&dir) {
         Ok(s) => s,
@@ -128,6 +167,9 @@ fn main() -> eframe::Result {
     };
     log!("remote: started, data dir {}", dir.display());
     let auto_connect = connect_arg();
+    // Started at sign-in: stay out of the way until needed (an approval request
+    // still brings the window up).
+    let autostart = std::env::args().any(|a| a == "--autostart");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -153,7 +195,7 @@ fn main() -> eframe::Result {
             );
             render::init(&rs);
             let state = state::AppState::new(store, cc.egui_ctx.clone(), auto_connect);
-            Ok(Box::new(ui::RemoteApp::new(state, rs)) as Box<dyn eframe::App>)
+            Ok(Box::new(ui::RemoteApp::new(state, rs, autostart)) as Box<dyn eframe::App>)
         }),
     );
     if let Err(e) = &r {
@@ -161,4 +203,21 @@ fn main() -> eframe::Result {
         error_box(&format!("화면을 시작할 수 없습니다.\n\n{e}"));
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instance_mutex_name;
+    use std::path::Path;
+
+    #[test]
+    fn one_instance_per_data_folder() {
+        let a = instance_mutex_name(Path::new(r"C:\Users\Kim\AppData\Roaming\Remote"));
+        assert_eq!(
+            a,
+            instance_mutex_name(Path::new(r"c:\users\kim\appdata\roaming\remote"))
+        );
+        assert_ne!(a, instance_mutex_name(Path::new(r"D:\test\viewer")));
+        assert!(a.starts_with(r"Local\RemoteDesktop-"));
+    }
 }

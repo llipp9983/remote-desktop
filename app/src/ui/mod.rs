@@ -15,11 +15,19 @@ pub struct RemoteApp {
     render_state: egui_wgpu::RenderState,
     /// A window waiting for its [다시 연결]: (window id, connect attempt).
     reconnecting: Option<(u64, u64)>,
+    /// Started at sign-in: minimize once the window exists (a command sent before
+    /// the first frame is ignored).
+    start_minimized: bool,
 }
 
 impl RemoteApp {
-    pub fn new(state: AppState, render_state: egui_wgpu::RenderState) -> RemoteApp {
+    pub fn new(
+        state: AppState,
+        render_state: egui_wgpu::RenderState,
+        start_minimized: bool,
+    ) -> RemoteApp {
         RemoteApp {
+            start_minimized,
             state,
             home: home::HomeUi::default(),
             windows: Vec::new(),
@@ -33,6 +41,20 @@ impl eframe::App for RemoteApp {
     /// Runs even while the main window is minimized: an approval request brings it
     /// to the front.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.start_minimized {
+            // eframe shows the window after its first paint, which would undo an
+            // earlier minimize: wait a few frames (repainting until then).
+            if ctx.cumulative_frame_nr() >= 3 {
+                self.start_minimized = false;
+                crate::log!("ui: started at sign-in; minimizing");
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Minimized(true),
+                );
+            } else {
+                ctx.request_repaint();
+            }
+        }
         if self.state.poll() {
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::ROOT,
