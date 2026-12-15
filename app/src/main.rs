@@ -136,6 +136,20 @@ fn set_dpi_awareness() {
     }
 }
 
+/// Presents without waiting for vsync, with at most one queued frame: a decoded
+/// remote frame reaches the screen on the next paint instead of 1–3 refreshes
+/// later. Windowed, the compositor still keeps it tear-free. Every viewport
+/// repaints only on demand (new frame, input, timers), so this does not spin.
+fn low_latency_wgpu() -> egui_wgpu::WgpuConfiguration {
+    egui_wgpu::WgpuConfiguration {
+        surface: egui_wgpu::SurfaceConfig {
+            present_mode: egui_wgpu::wgpu::PresentMode::AutoNoVsync,
+            desired_maximum_frame_latency: Some(1),
+        },
+        ..Default::default()
+    }
+}
+
 fn install_fonts(ctx: &egui::Context) {
     match std::fs::read(FONT_PATH) {
         Ok(bytes) => {
@@ -203,6 +217,7 @@ fn main() -> eframe::Result {
             .with_inner_size([560.0, 640.0])
             .with_min_inner_size([420.0, 400.0]),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: low_latency_wgpu(),
         ..Default::default()
     };
     let r = eframe::run_native(
