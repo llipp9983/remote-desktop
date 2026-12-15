@@ -25,6 +25,8 @@ const VK_LCONTROL: u32 = 0xA2;
 const VK_RCONTROL: u32 = 0xA3;
 const VK_LMENU: u32 = 0xA4;
 const VK_RMENU: u32 = 0xA5;
+/// Left Ctrl scancode: the "menu mask" tapped before a lone Alt's release.
+const SC_LCTRL: u16 = 0x1D;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mods {
@@ -98,6 +100,13 @@ pub struct KeyState {
     forwarded: Vec<Fwd>,
     /// G swallowed by the hotkey; its key-up is swallowed as well.
     hotkey_g_down: bool,
+    /// An Alt was forwarded with nothing else held and no other key has been
+    /// forwarded since: releasing it alone would open the remote window's menu bar.
+    lone_alt: bool,
+}
+
+fn is_alt(vk: u32) -> bool {
+    matches!(vk, VK_MENU | VK_LMENU | VK_RMENU)
 }
 
 fn key_up(f: &Fwd) -> InputEvent {
@@ -123,6 +132,7 @@ impl KeyState {
         self.forwarded.clear();
         self.mods = Mods::default();
         self.hotkey_g_down = false;
+        self.lone_alt = false;
         v
     }
 
@@ -145,6 +155,13 @@ impl KeyState {
             }
             if let Some(i) = self.forwarded.iter().position(|f| f.sc == key.sc && f.ext == key.ext) {
                 let f = self.forwarded.remove(i);
+                if is_alt(f.vk) && std::mem::take(&mut self.lone_alt) && mode == 1 {
+                    // RDP-style menu mask: a Ctrl tap between Alt down and up keeps
+                    // the remote's menu bar from activating (windowed mode only; in
+                    // full/game mode a lone Alt goes through untouched).
+                    d.forward.push(InputEvent::Key { scancode: SC_LCTRL, extended: false, down: true });
+                    d.forward.push(InputEvent::Key { scancode: SC_LCTRL, extended: false, down: false });
+                }
                 d.forward.push(key_up(&f));
                 d.pass_local = !f.swallowed;
             }
@@ -168,6 +185,10 @@ impl KeyState {
         if should_forward(vk, judged, mode) {
             let swallowed = !is_mod(vk) || (mode == 2 && (vk == VK_LWIN || vk == VK_RWIN));
             let f = Fwd { swallowed, ..key };
+            let repeat = self.forwarded.iter().any(|g| g.sc == f.sc && g.ext == f.ext);
+            if !repeat {
+                self.lone_alt = is_alt(vk) && self.forwarded.is_empty();
+            }
             self.forwarded.retain(|g| !(g.sc == f.sc && g.ext == f.ext));
             self.forwarded.push(f);
             d.forward.push(InputEvent::Key { scancode, extended, down: true });
@@ -346,6 +367,7 @@ mod tests {
     const VK_LSHIFT: u32 = 0xA0;
     const SC_ALT: u16 = 0x38;
     const SC_TAB: u16 = 0x0F;
+    const SC_CTRL: u16 = 0x1D;
 
     fn key(sc: u16, down: bool) -> InputEvent {
         InputEvent::Key { scancode: sc, extended: false, down }
@@ -360,9 +382,39 @@ mod tests {
         let d = k.on_key(1, VK_TAB, SC_TAB, false, true);
         assert!(d.forward.is_empty());
         assert!(d.pass_local);
+        // The remote saw a lone Alt (Tab stayed local): mask it so its menu bar
+        // does not activate.
+        let d = k.on_key(1, VK_LMENU, SC_ALT, false, false);
+        assert_eq!(d.forward, vec![key(SC_CTRL, true), key(SC_CTRL, false), key(SC_ALT, false)]);
+        assert!(d.pass_local);
+    }
+
+    #[test]
+    fn mode1_lone_alt_tap_is_masked_with_ctrl() {
+        let mut k = KeyState::default();
+        k.on_key(1, VK_LMENU, SC_ALT, false, true);
+        k.on_key(1, VK_LMENU, SC_ALT, false, true); // auto-repeat
+        let d = k.on_key(1, VK_LMENU, SC_ALT, false, false);
+        assert_eq!(d.forward, vec![key(SC_CTRL, true), key(SC_CTRL, false), key(SC_ALT, false)]);
+        // Alt+A: a real chord, no mask.
+        k.on_key(1, VK_LMENU, SC_ALT, false, true);
+        k.on_key(1, VK_A, 0x1E, false, true);
+        k.on_key(1, VK_A, 0x1E, false, false);
         let d = k.on_key(1, VK_LMENU, SC_ALT, false, false);
         assert_eq!(d.forward, vec![key(SC_ALT, false)]);
-        assert!(d.pass_local);
+        // Shift held first (e.g. Alt+Shift): not a lone tap.
+        k.on_key(1, VK_LSHIFT, 0x2A, false, true);
+        k.on_key(1, VK_LMENU, SC_ALT, false, true);
+        let d = k.on_key(1, VK_LMENU, SC_ALT, false, false);
+        assert_eq!(d.forward, vec![key(SC_ALT, false)]);
+    }
+
+    #[test]
+    fn mode2_lone_alt_tap_is_not_masked() {
+        let mut k = KeyState::default();
+        k.on_key(2, VK_LMENU, SC_ALT, false, true);
+        let d = k.on_key(2, VK_LMENU, SC_ALT, false, false);
+        assert_eq!(d.forward, vec![key(SC_ALT, false)]);
     }
 
     #[test]
