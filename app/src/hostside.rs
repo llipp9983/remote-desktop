@@ -145,7 +145,7 @@ fn admit_host_session(link: Link, side: &HostSide) {
 /// One admitted connection, until either side ends it.
 async fn host_session(link: Link, id: u64, stop: HostStop, side: HostSide) {
     log!("host: '{}' ({}) connected", link.peer_name, link.peer_id);
-    host_session_inner(link, stop).await;
+    host_session_inner(link, stop, side.sas).await;
     side.hosts.lock().unwrap().finish(id);
     (side.on_change)();
 }
@@ -169,7 +169,7 @@ async fn open_capture() -> Result<DesktopSource, String> {
     }
 }
 
-async fn host_session_inner(link: Link, stop: HostStop) {
+async fn host_session_inner(link: Link, stop: HostStop, sas: bool) {
     let src = match open_capture().await {
         Ok(s) => s,
         Err(e) => {
@@ -186,15 +186,46 @@ async fn host_session_inner(link: Link, stop: HostStop) {
         h: src.size().1 as i32,
     });
     // Follows the input desktop when it may (agent as SYSTEM); otherwise stays put.
-    let injector = input::DesktopInjector::new(rect);
+    let sink = HostSink {
+        inj: input::DesktopInjector::new(rect),
+        sas,
+    };
     let name = link.peer_name.clone();
-    let r = session::run_host(link, Box::new(src), Box::new(injector), stop.clone()).await;
+    let r = session::run_host(link, Box::new(src), Box::new(sink), stop.clone()).await;
     match r {
         Ok(()) if stop.reason() == Some(ByeReason::NotTrusted) => {
             log!("host: session with '{name}' ended (device removed)")
         }
         Ok(()) => log!("host: session with '{name}' ended"),
         Err(e) => log!("host: session with '{name}' failed: {e}"),
+    }
+}
+
+/// The host's input sink: the desktop-following injector, plus Ctrl+Alt+Del
+/// when this process may send it (`sas` = the agent runs as LocalSystem).
+struct HostSink {
+    inj: input::DesktopInjector,
+    sas: bool,
+}
+
+impl session::InputSink for HostSink {
+    fn inject(&mut self, ev: &proto::InputEvent) {
+        session::InputSink::inject(&mut self.inj, ev);
+    }
+    fn release_all(&mut self) {
+        session::InputSink::release_all(&mut self.inj);
+    }
+    fn set_monitor(&mut self, rect: input::Rect) {
+        session::InputSink::set_monitor(&mut self.inj, rect);
+    }
+    fn supports_secure_attention(&self) -> bool {
+        self.sas
+    }
+    fn secure_attention(&mut self) {
+        match crate::sas::send_sas() {
+            Ok(()) => log!("host: Ctrl+Alt+Del sent"),
+            Err(e) => log!("host: Ctrl+Alt+Del failed: {e}"),
+        }
     }
 }
 

@@ -117,6 +117,8 @@ struct Shared {
     /// The host's `Bye`, recorded by the control reader as soon as it is read.
     bye: Mutex<Option<ByeReason>>,
     end: Mutex<Option<EndReason>>,
+    /// `HostCaps.sas`, once the host sent it (older hosts never do).
+    host_caps: Mutex<Option<bool>>,
 }
 
 enum Out {
@@ -155,6 +157,7 @@ impl ViewerSession {
             }),
             bye: Mutex::new(None),
             end: Mutex::new(None),
+            host_caps: Mutex::new(None),
         });
         let (out_tx, out_rx) = mpsc::unbounded_channel();
 
@@ -203,6 +206,18 @@ impl ViewerSession {
 
     pub fn send_input(&self, ev: InputEvent) {
         _ = self.out.send(Out::Msg(Control::Input(ev)));
+    }
+
+    /// Whether the host can send Ctrl+Alt+Del; `None` until its `HostCaps`
+    /// arrived (and forever from hosts too old to send one).
+    pub fn host_caps(&self) -> Option<bool> {
+        *self.shared.host_caps.lock().unwrap()
+    }
+
+    /// Asks the host to send Ctrl+Alt+Del (it ignores this if it cannot, and
+    /// takes at most one per second).
+    pub fn send_secure_attention(&self) {
+        _ = self.out.send(Out::Msg(Control::SecureAttention));
     }
 
     pub fn set_bitrate(&self, kbps: u32) {
@@ -302,6 +317,7 @@ async fn recv_loop(
                     skip_until_key = false;
                 }
                 Some(Control::Pong { t_us }) => shared.stats.lock().unwrap().pong(t_us),
+                Some(Control::HostCaps { sas }) => *shared.host_caps.lock().unwrap() = Some(sas),
                 Some(Control::Bye { .. }) | None => break,
                 Some(_) => {}
             },

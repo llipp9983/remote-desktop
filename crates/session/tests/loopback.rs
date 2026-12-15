@@ -41,6 +41,20 @@ impl InputSink for RecordingSink {
     }
 }
 
+/// A sink that can send Ctrl+Alt+Del and counts how often it was asked to.
+struct SasSink(Arc<AtomicUsize>);
+
+impl InputSink for SasSink {
+    fn inject(&mut self, _ev: &InputEvent) {}
+    fn release_all(&mut self) {}
+    fn supports_secure_attention(&self) -> bool {
+        true
+    }
+    fn secure_attention(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// A `w`x`h` BGRA texture filled with one color.
 fn solid_bgra_texture(gpu: &Gpu, w: u32, h: u32, bgra: [u8; 4]) -> ID3D11Texture2D {
     let pixels: Vec<u8> = bgra.iter().copied().cycle().take((w * h * 4) as usize).collect();
@@ -416,6 +430,12 @@ async fn raw_session() -> (RawViewer, Arc<AtomicUsize>, Recorder, tokio::task::J
         .unwrap()
         .unwrap();
     assert_eq!(first, Control::VideoConfig { width: 64, height: 48 });
+    let caps = tokio::time::timeout(Duration::from_secs(2), read_control(&mut recv))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(caps, Control::HostCaps { sas: false }, "HostCaps right after the first VideoConfig");
     (RawViewer { conn: viewer.conn, send, recv }, keyframes, rec, task)
 }
 
@@ -570,6 +590,8 @@ async fn idle_session(
         .unwrap();
     let first = read_control(&mut recv).await.unwrap().unwrap();
     assert!(matches!(first, Control::VideoConfig { .. }));
+    let caps = read_control(&mut recv).await.unwrap().unwrap();
+    assert_eq!(caps, Control::HostCaps { sas: false });
     (RawViewer { conn: viewer.conn, send, recv }, dropped, rec, task)
 }
 
@@ -637,4 +659,69 @@ async fn rejected_link_tells_viewer_host_error() {
     tokio::time::timeout(Duration::from_secs(3), rejecting).await.unwrap().unwrap();
     assert!(wait_until(Duration::from_secs(1), || viewer.end_reason().is_some()).await);
     assert_eq!(viewer.end_reason(), Some(EndReason::HostError));
+}
+
+// ------------------------------------------------------------------ Ctrl+Alt+Del
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_caps_follow_sink_capability() {
+    for (sink, want) in [
+        (Box::new(SasSink(Arc::default())) as Box<dyn InputSink>, true),
+        (Box::new(RecordingSink(Recorder::default())) as Box<dyn InputSink>, false),
+    ] {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stop = CancellationToken::new();
+        let (host, viewer_link) = link::testutil::linked_pair().await;
+        let task = tokio::spawn(run_host(host, Box::new(IdleSource { dropped }), sink, stop.clone()));
+        let viewer = ViewerSession::start(viewer_link).await.unwrap();
+        assert!(
+            wait_until(Duration::from_secs(1), || viewer.host_caps().is_some()).await,
+            "no HostCaps within 1 s"
+        );
+        assert_eq!(viewer.host_caps(), Some(want));
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secure_attention_reaches_sink_rate_limited() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let stop = CancellationToken::new();
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let task = tokio::spawn(run_host(
+        host,
+        Box::new(IdleSource { dropped }),
+        Box::new(SasSink(count.clone())),
+        stop.clone(),
+    ));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    for _ in 0..3 {
+        viewer.send_secure_attention();
+    }
+    assert!(wait_until(Duration::from_secs(1), || count.load(Ordering::SeqCst) >= 1).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1, "a burst must reach the sink once");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    viewer.send_secure_attention();
+    assert!(
+        wait_until(Duration::from_secs(1), || count.load(Ordering::SeqCst) == 2).await,
+        "a request after {:?} must reach the sink",
+        session::SAS_INTERVAL
+    );
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+}
+
+/// A viewer that asks for Ctrl+Alt+Del of a host that cannot send it: ignored,
+/// the session goes on.
+#[tokio::test]
+async fn secure_attention_unsupported_is_ignored() {
+    let (mut v, _, rec, task) = raw_session().await;
+    write_control(&mut v.send, &Control::SecureAttention).await.unwrap();
+    let key = InputEvent::Key { scancode: 0x1E, extended: false, down: true };
+    write_control(&mut v.send, &Control::Input(key.clone())).await.unwrap();
+    assert!(wait_until(Duration::from_secs(1), || rec.events.lock().unwrap().contains(&key)).await);
+    assert!(!task.is_finished());
 }

@@ -39,6 +39,13 @@ pub enum Control {
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     Bye { reason: ByeReason },
+    // New variants go at the end only: postcard encodes the variant index, so
+    // older peers keep decoding everything above.
+    /// Host -> viewer, right after the first `VideoConfig`: what the host can do.
+    /// `sas` = it can send Ctrl+Alt+Del (its agent runs as LocalSystem).
+    HostCaps { sas: bool },
+    /// Viewer -> host: send Ctrl+Alt+Del (ignored by hosts that cannot).
+    SecureAttention,
 }
 
 /// Messages exchanged over the rendezvous `Signal` (MQTT topics).
@@ -117,6 +124,16 @@ mod tests {
         for r in [ByeReason::User, ByeReason::NotTrusted, ByeReason::Error] {
             rt(Control::Bye { reason: r });
         }
+        rt(Control::HostCaps { sas: true });
+        rt(Control::SecureAttention);
+    }
+
+    #[test]
+    fn old_variant_numbers_unchanged() {
+        assert_eq!(encode(&Control::Hello { device_id: Uuid::nil(), name: String::new() })[0], 0);
+        assert_eq!(encode(&Control::Bye { reason: ByeReason::User })[0], 7);
+        assert_eq!(encode(&Control::HostCaps { sas: false })[0], 8);
+        assert_eq!(encode(&Control::SecureAttention)[0], 9);
     }
 
     #[test]

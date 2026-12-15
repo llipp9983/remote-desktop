@@ -101,7 +101,14 @@ async fn agent_main(dir: &std::path::Path, stop_handle: Option<isize>) -> i32 {
     let store = Arc::new(Mutex::new(store));
     let hosts = Arc::new(Mutex::new(HostRegistry::default()));
     let net = Arc::new(Mutex::new(NetState::Starting));
-    let sas = false; // Task 6: sas::is_local_system()
+    // Ctrl+Alt+Del needs LocalSystem; an unelevated dev agent is not.
+    let sas = crate::sas::is_local_system();
+    let sas_note = if sas {
+        "available"
+    } else {
+        "unavailable (not LocalSystem)"
+    };
+    log!("agent: Ctrl+Alt+Del {sas_note}");
 
     let base = HostSide {
         store: store.clone(),

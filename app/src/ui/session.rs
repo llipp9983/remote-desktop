@@ -49,6 +49,18 @@ impl Quality {
     }
 }
 
+/// Tooltip of the disabled [Ctrl+Alt+Del] button.
+const SAS_UNAVAILABLE: &str = "상대 컴퓨터에 원격이 설치되어 있어야 보낼 수 있습니다";
+
+/// [Ctrl+Alt+Del] button state from the host's `HostCaps` (`None` = not received,
+/// e.g. an older host): `(enabled, tooltip while disabled)`.
+pub fn sas_button(caps: Option<bool>) -> (bool, Option<&'static str>) {
+    match caps {
+        Some(true) => (true, None),
+        _ => (false, Some(SAS_UNAVAILABLE)),
+    }
+}
+
 pub fn end_text(r: EndReason) -> &'static str {
     match r {
         EndReason::HostClosed => "상대 컴퓨터에서 연결을 끊었습니다",
@@ -437,7 +449,7 @@ impl Inner {
         action
     }
 
-    /// The thin bar: [전체화면] [게임 모드] [화질 ▾] [끊기]. Returns its rect.
+    /// The thin bar: [전체화면] [Ctrl+Alt+Del] [게임 모드] [화질 ▾] [끊기]. Returns its rect.
     fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
         let mut disconnect = false;
         let resp = egui::Area::new(egui::Id::unique(("bar", self.id)))
@@ -456,6 +468,18 @@ impl Inner {
                             if ui.button(fs).clicked() {
                                 let on = !self.fullscreen;
                                 self.set_fullscreen(ctx, on);
+                            }
+                            let caps = self.session.as_ref().and_then(|s| s.host_caps());
+                            let (enabled, tip) = sas_button(caps);
+                            let mut sas =
+                                ui.add_enabled(enabled, egui::Button::new("Ctrl+Alt+Del"));
+                            if let Some(tip) = tip {
+                                sas = sas.on_disabled_hover_text(tip);
+                            }
+                            if sas.clicked() {
+                                if let Some(s) = &self.session {
+                                    s.send_secure_attention();
+                                }
                             }
                             if ui.button("게임 모드").clicked() {
                                 self.set_game(ctx, true);
@@ -596,6 +620,17 @@ mod tests {
         assert_eq!(Quality::Sharp.kbps(), 30_000);
         assert_eq!(Quality::Auto.kbps(), 20_000);
         assert_eq!(Quality::Fast.kbps(), 8_000);
+    }
+
+    #[test]
+    fn sas_button_states() {
+        assert_eq!(sas_button(Some(true)), (true, None));
+        assert!(!sas_button(Some(false)).0);
+        assert!(!sas_button(None).0);
+        assert_eq!(
+            sas_button(None).1,
+            Some("상대 컴퓨터에 원격이 설치되어 있어야 보낼 수 있습니다")
+        );
     }
 
     #[test]

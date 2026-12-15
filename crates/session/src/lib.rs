@@ -19,6 +19,7 @@ pub mod viewer;
 
 pub use host::{
     reject, run_host, run_host_filtered, send_budget, DatagramFilter, DesktopSource, HostStop,
+    SAS_INTERVAL,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use viewer::{EndReason, Stats, ViewerSession};
@@ -88,6 +89,13 @@ pub trait InputSink: Send {
     fn release_all(&mut self);
     /// The screen the absolute mouse coordinates refer to.
     fn set_monitor(&mut self, _rect: Rect) {}
+    /// Whether [`secure_attention`](Self::secure_attention) can send Ctrl+Alt+Del
+    /// (told to the viewer in `HostCaps`).
+    fn supports_secure_attention(&self) -> bool {
+        false
+    }
+    /// Sends Ctrl+Alt+Del. Only called when `supports_secure_attention()`.
+    fn secure_attention(&mut self) {}
 }
 
 impl InputSink for input::Injector {

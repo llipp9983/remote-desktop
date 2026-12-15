@@ -31,6 +31,8 @@ pub const SEND_BUDGET: Duration = Duration::from_millis(100);
 pub const MIN_SEND_BUDGET: usize = 64 * 1024;
 /// Bitrate assumed for the send budget when the source does not report one.
 pub const DEFAULT_KBPS: u32 = 20_000;
+/// `SecureAttention` requests closer together than this are ignored.
+pub const SAS_INTERVAL: Duration = Duration::from_secs(1);
 /// While a keyframe is wanted but has not come out, `force_key` is passed again at
 /// this interval (an async encoder may return the forced frame a call or two late).
 const FORCE_KEY_RETRY: Duration = Duration::from_millis(100);
@@ -408,6 +410,10 @@ pub async fn run_host_filtered(
     write_control(&mut send, &Control::VideoConfig { width, height })
         .await
         .map_err(|e| lost(&e))?;
+    let sas = guard.sink.supports_secure_attention();
+    write_control(&mut send, &Control::HostCaps { sas })
+        .await
+        .map_err(|e| lost(&e))?;
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Control>(64);
     let reader = tokio::spawn(async move {
@@ -437,6 +443,8 @@ pub async fn run_host_filtered(
     let mut gate = KeyGate::new();
     let mut frame_id: u32 = 0;
     let mut last_key_request: Option<Instant> = None;
+    let mut sas_limit = RateLimit::new(SAS_INTERVAL);
+    let mut sas_refused_logged = false;
     // `Some(reason)` = we end the session and tell the viewer why.
     let (result, bye): (Result<()>, Option<ByeReason>) = loop {
         tokio::select! {
@@ -481,6 +489,16 @@ pub async fn run_host_filtered(
                         shared.want_key.store(true, Ordering::Release);
                     }
                 }
+                Some(Control::SecureAttention) => {
+                    if !sas {
+                        if !sas_refused_logged {
+                            sas_refused_logged = true;
+                            eprintln!("session: Ctrl+Alt+Del requested but not supported here; ignored");
+                        }
+                    } else if sas_limit.allow(Instant::now()) {
+                        guard.sink.secure_attention();
+                    }
+                }
                 Some(Control::SetBitrate { kbps: k }) => {
                     kbps = k.max(1);
                     shared.bitrate.store(kbps, Ordering::Release);
@@ -510,6 +528,26 @@ pub async fn run_host_filtered(
     conn.close(close_code(bye, result.is_ok()).into(), b"bye");
     guard.finish().await;
     result
+}
+
+/// Lets an action through at most once per `interval` (measured from the last
+/// one let through); the rest are dropped, not queued.
+struct RateLimit {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl RateLimit {
+    fn new(interval: Duration) -> RateLimit {
+        RateLimit { interval, last: None }
+    }
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) >= self.interval) {
+            self.last = Some(now);
+            return true;
+        }
+        false
+    }
 }
 
 /// Aborts a spawned task when dropped.
@@ -759,6 +797,19 @@ impl FrameSource for DesktopSource {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn rate_limit_once_per_interval_from_last_allowed() {
+        let mut r = RateLimit::new(SAS_INTERVAL);
+        let t0 = Instant::now();
+        assert!(r.allow(t0));
+        assert!(!r.allow(t0 + Duration::from_millis(10)));
+        assert!(!r.allow(t0 + Duration::from_millis(999)));
+        assert!(r.allow(t0 + SAS_INTERVAL));
+        // Refused attempts do not push the window forward.
+        assert!(!r.allow(t0 + Duration::from_millis(1500)));
+        assert!(r.allow(t0 + Duration::from_millis(2000)));
+    }
 
     #[test]
     fn gate_requires_keyframe_first_and_after_require() {

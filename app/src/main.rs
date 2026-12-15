@@ -10,6 +10,7 @@ mod hostside;
 mod logfile;
 mod mode;
 mod render;
+mod sas;
 mod service;
 mod state;
 mod ui;
