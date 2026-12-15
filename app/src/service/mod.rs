@@ -64,8 +64,9 @@ pub fn run() -> i32 {
 /// before the agent, and a folder it merely created would carry `%ProgramData%`'s
 /// inherited ACL (Users may write) until the agent fixes it; a folder planted by
 /// a user would be moved aside only after the service had logged into it. The
-/// agent's later `secure_dir` then finds a trusted owner and only reapplies the
-/// same DACL, so nothing is moved while `service.log` is open.
+/// agent's later `secure_dir` then finds a trusted owner and trusted (SYSTEM- or
+/// installer-owned) files, and only reapplies the same owner and DACL, so
+/// nothing is moved while `service.log` is open.
 ///
 /// A folder that cannot be secured is fatal: the agent would refuse it too
 /// (`agent::run` exits 1), and nothing could be logged there. The service then
@@ -79,11 +80,11 @@ fn init_log() -> Result<(), String> {
         return Ok(()); // opened in `run`
     }
     match datadir::secure_dir(&dir) {
-        Ok(aside) => {
+        Ok(moved) => {
             crate::logfile::init(&dir, "service.log");
-            if let Some(aside) = aside {
+            for aside in moved {
                 log!(
-                    "service: data folder had an untrusted owner; moved aside to {}",
+                    "service: data folder was not trusted (owner or planted files); moved aside to {}",
                     aside.display()
                 );
             }

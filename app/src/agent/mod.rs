@@ -24,22 +24,27 @@ const RELISTEN_DELAY: Duration = Duration::from_secs(5);
 /// signaled; without one, until the process is killed. Returns the exit code.
 pub fn run(stop_handle: Option<isize>) -> i32 {
     let (dir, overridden) = datadir::machine_data_dir();
-    let secured = if overridden {
-        Ok(None)
+    let moved = if overridden {
+        Vec::new()
     } else {
-        datadir::secure_dir(&dir)
+        match datadir::secure_dir(&dir) {
+            Ok(moved) => moved,
+            Err(e) => {
+                // Never log into a folder that is not secured (a user may control
+                // it): no log file yet, so this goes to stderr only. Under the
+                // service, its own secure_dir fails first and stops it (exit
+                // code 1, event 7024).
+                log!("agent: cannot secure {}: {e}", dir.display());
+                return 1;
+            }
+        }
     };
     crate::logfile::init(&dir, "agent.log");
-    match secured {
-        Ok(Some(aside)) => log!(
-            "agent: data folder had an untrusted owner; moved aside to {}",
+    for aside in moved {
+        log!(
+            "agent: data folder was not trusted (owner or planted files); moved aside to {}",
             aside.display()
-        ),
-        Ok(None) => {}
-        Err(e) => {
-            log!("agent: cannot secure {}: {e}", dir.display());
-            return 1;
-        }
+        );
     }
     log!(
         "agent: started, data dir {}{}",
