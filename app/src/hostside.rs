@@ -238,11 +238,11 @@ struct FileSide {
 }
 
 fn file_side(files: FilesMode, clip: Option<clip::Clipboard>) -> FileSide {
-    use proto::features::{CLIP_TEXT, PUSH};
+    use proto::features::{ALL, CLIP_FILES, CLIP_TEXT, PUSH};
     match files {
         FilesMode::Local => match crate::userside::desktop_dir() {
             Ok(dir) => {
-                let features = PUSH | if clip.is_some() { CLIP_TEXT } else { 0 };
+                let features = PUSH | if clip.is_some() { CLIP_TEXT | CLIP_FILES } else { 0 };
                 let side = crate::userside::UserSide::new(dir, clip);
                 FileSide {
                     features,
@@ -261,11 +261,11 @@ fn file_side(files: FilesMode, clip: Option<clip::Clipboard>) -> FileSide {
         },
         // Offered even while nobody is signed in: pushes are then refused
         // with `NoUser`, which the viewer explains; clipboard messages are
-        // dropped. CLIP_FILES follows in Task 9.
+        // dropped and clipboard files are `Gone`.
         FilesMode::Helper => {
             let side = crate::helper::relay::HelperSide::start(tokio::runtime::Handle::current());
             FileSide {
-                features: PUSH | CLIP_TEXT,
+                features: ALL,
                 handler: Some(side.clone()),
                 helper: Some(side),
             }

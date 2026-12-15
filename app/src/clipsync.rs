@@ -6,22 +6,48 @@
 //! No ping-pong: the clipboard thread does not report changes this process
 //! made (what came from the peer), and [`TextEcho`] skips text the peer is
 //! already known to have (two processes on one PC share one clipboard).
+//!
+//! Clipboard files: copied files are announced as `ClipMsg::Files { offer }`
+//! only (no paths); the peer puts delayed virtual files on its clipboard and
+//! fetches the list and each file's bytes over `Fetch` streams when something
+//! pastes ([`RemoteFiles`]). This side answers those from its current
+//! [`ClipOffers`] only.
 use crate::log;
-use clip::{Clipboard, LocalClip};
-use proto::{features, ClipMsg, StreamKind};
-use session::Streams;
+use clip::{Clipboard, FileSource, LocalClip};
+use proto::{features, ClipMsg, EntryHeader, StreamKind};
+use session::{StreamHandler, Streams, STREAM_UNKNOWN};
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, mpsc};
-use xfer::{read_msg, write_msg, Duplex, MAX_TEXT};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::Handle;
+use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
+use xfer::{read_msg, write_msg, BoxRead, Duplex, Offer, MAX_TEXT};
 
-// Nothing opens Fetch streams before clipboard files (Task 9).
-#[allow(dead_code)]
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// The peer's `Features` bits as a clipboard sync sees them; the service
+/// mode's helper learns them from the agent after the sync started.
+pub type PeerBits = Arc<AtomicU32>;
+
+pub fn peer_bits(bits: u32) -> PeerBits {
+    Arc::new(AtomicU32::new(bits))
+}
+
+/// Fetch streams one clipboard sync has open at once (the link allows 16
+/// bidirectional streams per direction, one of them the control stream):
+/// more wait for a free one.
+pub const MAX_FETCHES: usize = 4;
+/// Getting the peer's file list (stream, request, answer) gives up after this.
+pub const MANIFEST_WAIT: Duration = Duration::from_secs(15);
+/// Starting a file (a free fetch slot, stream, request, answer) gives up after this.
+pub const FILE_OPEN_WAIT: Duration = Duration::from_secs(15);
+/// A file read that gets no bytes for this long fails (Explorer then stops).
+pub const READ_IDLE: Duration = Duration::from_secs(15);
 
 /// Viewer: how long to wait for the host's `Features` before going without
 /// clipboard sync for the session.
@@ -44,15 +70,12 @@ pub fn start_clipboard(who: &str) -> Option<Clipboard> {
     }
 }
 
-/// Opens a `Fetch` stream to the peer (clipboard files, Task 9).
+/// Opens a `Fetch` stream to the peer (clipboard files).
 pub trait FetchOpener: Send + Sync + 'static {
-    // Nothing opens Fetch streams before clipboard files (Task 9).
-    #[allow(dead_code)]
     fn open_fetch(&self) -> BoxFuture<io::Result<Duplex>>;
 }
 
 /// [`FetchOpener`] over the session's QUIC connection.
-#[allow(dead_code)]
 pub struct QuicOpener(pub Streams);
 
 impl FetchOpener for QuicOpener {
@@ -99,6 +122,11 @@ pub struct TextEcho {
 }
 
 impl TextEcho {
+    /// The peer's clipboard now holds something else (files).
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
+
     /// Local text `s` should go to the peer (it does not have it yet).
     pub fn should_send(&self, s: &str) -> bool {
         self.last.as_deref() != Some(s)
@@ -107,6 +135,179 @@ impl TextEcho {
     /// `s` went to the peer or came from it.
     pub fn shared(&mut self, s: &str) {
         self.last = Some(s.to_string());
+    }
+}
+
+/// The files this side offers the peer: at most one offer, the files last
+/// copied here. Pure state (see [`ClipOffers`] for the shared one).
+#[derive(Debug, Default)]
+pub struct OfferState {
+    last_id: u64,
+    current: Option<Arc<Offer>>,
+}
+
+impl OfferState {
+    /// Files were copied here: they become the current offer (replacing an
+    /// older one) and the announcement for the peer is returned, if the peer
+    /// takes clipboard files ([`features::CLIP_FILES`]); otherwise nothing is
+    /// offered at all.
+    pub fn local_files(&mut self, paths: Vec<PathBuf>, peer_features: u32) -> Option<ClipMsg> {
+        if peer_features & features::CLIP_FILES == 0 || paths.is_empty() {
+            self.current = None;
+            return None;
+        }
+        self.last_id += 1;
+        let count = u32::try_from(paths.len()).unwrap_or(u32::MAX);
+        self.current = Some(Arc::new(Offer::new(self.last_id, paths)));
+        Some(ClipMsg::Files { offer: self.last_id, count })
+    }
+
+    /// The local clipboard changed to something else (or the sync ended):
+    /// the old offer is no longer fetchable.
+    pub fn clear(&mut self) {
+        self.current = None;
+    }
+
+    pub fn current(&self) -> Option<Arc<Offer>> {
+        self.current.clone()
+    }
+}
+
+/// [`OfferState`] shared by the clipboard sync (which publishes offers) and
+/// the `Fetch` streams the peer opens (served from it). Exists for the whole
+/// session, so a `Fetch` arriving before the sync started is answered `Gone`.
+#[derive(Clone, Default)]
+pub struct ClipOffers(Arc<Mutex<OfferState>>);
+
+impl ClipOffers {
+    fn with<T>(&self, f: impl FnOnce(&mut OfferState) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Answers one `Fetch` stream from the peer from the current offer. Must
+    /// be called inside the runtime.
+    pub fn serve(&self, d: Duplex) {
+        let offers = self.clone();
+        tokio::spawn(xfer::serve_fetch(d, move || offers.with(|s| s.current())));
+    }
+}
+
+/// Side streams the host opens to the viewer: only `Fetch` (clipboard files
+/// pasted on the host), served from the viewer's offers.
+pub struct FetchHandler(pub ClipOffers);
+
+impl StreamHandler for FetchHandler {
+    fn on_stream(&self, kind: StreamKind, send: quinn::SendStream, mut recv: quinn::RecvStream, _streams: Streams) {
+        match kind {
+            StreamKind::Fetch => self.0.serve(xfer::quic::duplex_of(send, recv)),
+            other => {
+                log!("viewer: side stream {other:?} not handled here; stopped");
+                _ = recv.stop(STREAM_UNKNOWN.into());
+            }
+        }
+    }
+}
+
+/// Time limits of [`RemoteFiles`] (tests shorten them).
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    manifest: Duration,
+    open: Duration,
+    idle: Duration,
+}
+
+const WAITS: Waits = Waits {
+    manifest: MANIFEST_WAIT,
+    open: FILE_OPEN_WAIT,
+    idle: READ_IDLE,
+};
+
+/// The peer's copied files (offer `offer`) as virtual files on our clipboard.
+/// Called by COM on threads that are not the runtime's (blocking there is
+/// fine); never waits on the clipboard thread; every wait is bounded, and a
+/// failure is an error (Explorer stops).
+struct RemoteFiles {
+    offer: u64,
+    opener: Arc<dyn FetchOpener>,
+    rt: Handle,
+    slots: Arc<Semaphore>,
+    waits: Waits,
+}
+
+/// Runs `fut` on the runtime from a thread outside it. Refused on a runtime
+/// thread (blocking there would panic) and when the runtime is going away.
+fn block<T>(rt: &Handle, fut: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    if Handle::try_current().is_ok() {
+        return Err(io::Error::other("clipboard files read on a runtime thread"));
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(fut)))
+        .unwrap_or_else(|_| Err(io::Error::other("the network runtime is gone")))
+}
+
+fn timed_out(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("{what}: no answer in time"))
+}
+
+impl FileSource for RemoteFiles {
+    fn manifest(&self) -> io::Result<Vec<EntryHeader>> {
+        let work = async {
+            let _slot = self.slots.acquire().await.map_err(io::Error::other)?;
+            let d = self.opener.open_fetch().await?;
+            xfer::fetch_manifest(d, self.offer).await
+        };
+        block(&self.rt, async {
+            tokio::time::timeout(self.waits.manifest, work)
+                .await
+                .map_err(|_| timed_out("file list"))?
+        })
+    }
+
+    fn open(&self, index: u32) -> io::Result<Box<dyn Read + Send>> {
+        // The stream is opened on the first read: a reader Explorer holds but
+        // does not read takes no stream (nor fetch slot).
+        Ok(Box::new(RemoteReader {
+            offer: self.offer,
+            index,
+            opener: self.opener.clone(),
+            rt: self.rt.clone(),
+            slots: self.slots.clone(),
+            waits: self.waits,
+            open: None,
+        }))
+    }
+}
+
+/// One file's bytes from the peer, for a blocking reader.
+struct RemoteReader {
+    offer: u64,
+    index: u32,
+    opener: Arc<dyn FetchOpener>,
+    rt: Handle,
+    slots: Arc<Semaphore>,
+    waits: Waits,
+    /// The stream once opened, with the fetch slot it holds.
+    open: Option<(BoxRead, OwnedSemaphorePermit)>,
+}
+
+impl Read for RemoteReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rt = self.rt.clone();
+        block(&rt, async {
+            if self.open.is_none() {
+                let work = async {
+                    let slot = self.slots.clone().acquire_owned().await.map_err(io::Error::other)?;
+                    let d = self.opener.open_fetch().await?;
+                    let (_, r) = xfer::fetch_file(d, self.offer, self.index).await?;
+                    io::Result::Ok((xfer::with_idle_timeout(r, self.waits.idle), slot))
+                };
+                let opened = tokio::time::timeout(self.waits.open, work)
+                    .await
+                    .map_err(|_| timed_out("copied file"))??;
+                self.open = Some(opened);
+            }
+            let (r, _) = self.open.as_mut().expect("opened above");
+            r.read(buf).await
+        })
     }
 }
 
@@ -149,32 +350,41 @@ pub fn clip_channels(d: Duplex) -> (mpsc::Sender<ClipMsg>, mpsc::Receiver<ClipMs
 /// Syncs the local clipboard with one peer. Dropping it stops the sync.
 pub struct ClipBridge {
     task: tokio::task::JoinHandle<()>,
+    offers: ClipOffers,
 }
 
 impl ClipBridge {
     /// Local text goes to the peer as `ClipMsg::Text` (if [`outgoing_text`]
     /// allows it; too long is only logged); the peer's text goes on the local
-    /// clipboard. Ends when `from_peer` ends. `opener`: for clipboard files
-    /// (Task 9). Must be called inside the runtime.
+    /// clipboard. Locally copied files become the current offer in `offers`
+    /// and are announced if the peer takes them; the peer's announced files go
+    /// on the local clipboard as virtual files fetched with `opener`. Ends
+    /// when `from_peer` ends. Must be called inside the runtime.
     pub fn start(
         clip: Clipboard,
         to_peer: mpsc::Sender<ClipMsg>,
         from_peer: mpsc::Receiver<ClipMsg>,
         opener: Arc<dyn FetchOpener>,
-        peer_features: u32,
+        offers: ClipOffers,
+        peer: PeerBits,
     ) -> ClipBridge {
         let local = clip.subscribe();
+        offers.with(|s| s.clear());
+        let link = Link { to_peer, opener, offers: offers.clone(), peer };
         ClipBridge {
-            task: tokio::spawn(run(clip, local, to_peer, from_peer, opener, peer_features)),
+            task: tokio::spawn(run(clip, local, from_peer, link)),
+            offers,
         }
     }
 
     /// The viewer's side: once the host's `Features` are known (at most
     /// [`VIEWER_FEATURES_WAIT`]) and include [`features::CLIP_TEXT`], opens the
-    /// `Clip` stream and syncs over it until the session ends. Must be called
-    /// inside the runtime.
-    pub fn for_viewer(clip: Clipboard, streams: Streams) -> ClipBridge {
+    /// `Clip` stream and syncs over it until the session ends. `offers`: the
+    /// ones [`FetchHandler`] serves. Must be called inside the runtime.
+    pub fn for_viewer(clip: Clipboard, streams: Streams, offers: ClipOffers) -> ClipBridge {
         let local = clip.subscribe();
+        offers.with(|s| s.clear());
+        let task_offers = offers.clone();
         let task = tokio::spawn(async move {
             let bits = streams.wait_peer_features(VIEWER_FEATURES_WAIT).await;
             if bits & features::CLIP_TEXT == 0 {
@@ -186,39 +396,68 @@ impl ClipBridge {
             };
             log!("viewer: clipboard sync on");
             let (to_peer, from_peer) = clip_channels(xfer::quic::duplex_of(send, recv));
-            let opener = Arc::new(QuicOpener(streams));
-            run(clip, local, to_peer, from_peer, opener, bits).await;
+            let link = Link {
+                to_peer,
+                opener: Arc::new(QuicOpener(streams)),
+                offers: task_offers,
+                peer: peer_bits(bits),
+            };
+            run(clip, local, from_peer, link).await;
         });
-        ClipBridge { task }
+        ClipBridge { task, offers }
     }
 }
 
 impl Drop for ClipBridge {
     fn drop(&mut self) {
         self.task.abort();
+        // The session's sync is over: nothing stays fetchable.
+        self.offers.with(|s| s.clear());
     }
 }
 
-async fn run(
-    clip: Clipboard,
-    mut local: broadcast::Receiver<LocalClip>,
+/// What [`run`] talks to besides the clipboard.
+struct Link {
     to_peer: mpsc::Sender<ClipMsg>,
-    mut from_peer: mpsc::Receiver<ClipMsg>,
-    _opener: Arc<dyn FetchOpener>,
-    peer_features: u32,
-) {
+    opener: Arc<dyn FetchOpener>,
+    offers: ClipOffers,
+    peer: PeerBits,
+}
+
+async fn run(clip: Clipboard, mut local: broadcast::Receiver<LocalClip>, mut from_peer: mpsc::Receiver<ClipMsg>, link: Link) {
+    let Link { to_peer, opener, offers, peer } = link;
+    let rt = Handle::current();
+    let slots = Arc::new(Semaphore::new(MAX_FETCHES));
     let mut echo = TextEcho::default();
     loop {
+        let peer_features = peer.load(Ordering::Relaxed);
         tokio::select! {
             c = local.recv() => {
                 let (s, private) = match c {
                     Ok(LocalClip::Text(s)) => (s, false),
                     Ok(LocalClip::PrivateText(s)) => (s, true),
-                    // Clipboard files: Task 9.
-                    Ok(LocalClip::Files(_)) => continue,
+                    Ok(LocalClip::Files(paths)) => {
+                        let n = paths.len();
+                        let Some(m) = offers.with(|o| o.local_files(paths, peer_features)) else {
+                            continue;
+                        };
+                        match to_peer.try_send(m) {
+                            Ok(()) => {
+                                log!("clipboard: {n} copied item(s) offered");
+                                echo.forget();
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                log!("clipboard: peer is slow; file offer dropped");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
+                // Something else was copied: the files are no longer offered.
+                offers.with(|o| o.clear());
                 if !echo.should_send(&s) {
                     continue;
                 }
@@ -252,8 +491,17 @@ async fn run(
                     echo.shared(&s);
                     clip.set_private_text(s);
                 }
-                // Clipboard files: Task 9.
-                Some(ClipMsg::Files { .. }) => {}
+                Some(ClipMsg::Files { offer, count }) => {
+                    log!("clipboard: peer copied {count} item(s)");
+                    echo.forget();
+                    clip.set_virtual_files(Arc::new(RemoteFiles {
+                        offer,
+                        opener: opener.clone(),
+                        rt: rt.clone(),
+                        slots: slots.clone(),
+                        waits: WAITS,
+                    }));
+                }
                 None => break,
             },
         }
@@ -278,6 +526,163 @@ mod tests {
                 recv: Box::new(b_r),
             },
         )
+    }
+
+    #[test]
+    fn local_text_invalidates_file_offer() {
+        let mut o = OfferState::default();
+        let m = o.local_files(vec![PathBuf::from("C:/a")], features::ALL);
+        assert_eq!(m, Some(ClipMsg::Files { offer: 1, count: 1 }));
+        assert_eq!(o.current().map(|c| c.id), Some(1));
+        // Text was copied: the files are no longer fetchable.
+        o.clear();
+        assert!(o.current().is_none());
+        let m = o.local_files(vec![PathBuf::from("C:/b"), PathBuf::from("C:/c")], features::ALL);
+        assert_eq!(m, Some(ClipMsg::Files { offer: 2, count: 2 }));
+        assert_eq!(o.current().map(|c| c.id), Some(2));
+    }
+
+    #[test]
+    fn files_offer_needs_peer_feature() {
+        let mut o = OfferState::default();
+        assert_eq!(o.local_files(vec![PathBuf::from("C:/a")], features::PUSH | features::CLIP_TEXT), None);
+        assert!(o.current().is_none());
+        // A newer copy the peer cannot take also drops an older offer.
+        o.local_files(vec![PathBuf::from("C:/a")], features::ALL).unwrap();
+        assert_eq!(o.local_files(vec![PathBuf::from("C:/b")], features::CLIP_TEXT), None);
+        assert!(o.current().is_none());
+        assert_eq!(o.local_files(Vec::new(), features::ALL), None);
+    }
+
+    /// Opens `Fetch` streams answered by `offers` (the peer's side).
+    struct ServedBy(ClipOffers);
+    impl FetchOpener for ServedBy {
+        fn open_fetch(&self) -> BoxFuture<io::Result<Duplex>> {
+            let offers = self.0.clone();
+            Box::pin(async move {
+                let (asker, owner) = pair();
+                offers.serve(owner);
+                Ok(asker)
+            })
+        }
+    }
+
+    /// Answers every file request with `FileIs { size: 10 }` and then nothing.
+    struct Stalls;
+    impl FetchOpener for Stalls {
+        fn open_fetch(&self) -> BoxFuture<io::Result<Duplex>> {
+            Box::pin(async move {
+                let (asker, mut owner) = pair();
+                tokio::spawn(async move {
+                    _ = read_msg::<proto::FetchMsg>(&mut owner.recv, xfer::MAX_MSG).await;
+                    _ = write_msg(&mut owner.send, &proto::FetchMsg::FileIs { size: 10 }).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    drop(owner);
+                });
+                Ok(asker)
+            })
+        }
+    }
+
+    fn remote(opener: Arc<dyn FetchOpener>, offer: u64, rt: &tokio::runtime::Runtime, waits: Waits) -> RemoteFiles {
+        RemoteFiles { offer, opener, rt: rt.handle().clone(), slots: Arc::new(Semaphore::new(MAX_FETCHES)), waits }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    }
+
+    const SHORT: Waits = Waits {
+        manifest: Duration::from_millis(500),
+        open: Duration::from_millis(500),
+        idle: Duration::from_millis(300),
+    };
+
+    #[test]
+    fn remote_files_read_through_fetch_streams() {
+        let rt = runtime();
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("d")).unwrap();
+        std::fs::write(t.path().join("d").join("x.txt"), "안녕").unwrap();
+        let offers = ClipOffers::default();
+        let m = offers.with(|o| o.local_files(vec![t.path().join("d")], features::ALL));
+        assert_eq!(m, Some(ClipMsg::Files { offer: 1, count: 1 }));
+        let src = remote(Arc::new(ServedBy(offers.clone())), 1, &rt, WAITS);
+        // Called on a thread outside the runtime, as COM does.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let list = src.manifest().unwrap();
+                let paths: Vec<&str> = list.iter().map(|e| e.path.as_str()).collect();
+                assert_eq!(paths, ["d", "d/x.txt"]);
+                let mut got = String::new();
+                src.open(1).unwrap().read_to_string(&mut got).unwrap();
+                assert_eq!(got, "안녕");
+                // The offer was replaced by text: gone.
+                offers.with(|o| o.clear());
+                let e = src.manifest().unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+                let e = src.open(1).unwrap().read(&mut [0u8; 8]).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            });
+        });
+    }
+
+    #[test]
+    fn stalled_peer_is_an_error_not_a_hang() {
+        let rt = runtime();
+        let src = remote(Arc::new(Stalls), 1, &rt, SHORT);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let started = std::time::Instant::now();
+                let e = src.open(0).unwrap().read(&mut [0u8; 8]).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                // The manifest answer never comes either (FileIs is not one).
+                assert!(src.manifest().is_err());
+                assert!(started.elapsed() < Duration::from_secs(5));
+            });
+        });
+    }
+
+    #[test]
+    fn fetch_slots_are_limited_and_waits_bounded() {
+        let rt = runtime();
+        let src = remote(Arc::new(Stalls), 1, &rt, Waits { idle: Duration::from_secs(30), ..SHORT });
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Readers that opened their stream hold a slot each...
+                let mut held = Vec::new();
+                for i in 0..MAX_FETCHES {
+                    let mut r = src.open(i as u32).unwrap();
+                    // Forces the open; the read itself then waits: give up on
+                    // it from another thread is not possible, so read on a
+                    // helper thread and keep the reader there.
+                    let h = std::thread::spawn(move || r.read(&mut [0u8; 1]).map(|_| ()));
+                    held.push(h);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(src.slots.available_permits(), 0);
+                // ...so one more waits for a slot and gives up in bounded time.
+                let started = std::time::Instant::now();
+                let e = src.open(9).unwrap().read(&mut [0u8; 1]).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert!(started.elapsed() < Duration::from_secs(5));
+                drop(held);
+            });
+        });
+        // Dropping the runtime ends the stalled reads (with an error).
+        drop(rt);
+    }
+
+    #[tokio::test]
+    async fn remote_files_refuse_a_runtime_thread() {
+        let src = RemoteFiles {
+            offer: 1,
+            opener: Arc::new(Stalls),
+            rt: Handle::current(),
+            slots: Arc::new(Semaphore::new(1)),
+            waits: SHORT,
+        };
+        assert!(src.manifest().is_err());
     }
 
     #[test]

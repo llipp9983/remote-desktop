@@ -3,6 +3,7 @@
 //! push is planned from, and the push protocol itself. Transfer code only sees
 //! [`BoxRead`] / [`BoxWrite`]; [`quic::duplex_of`] adapts a QUIC stream.
 
+mod fetch;
 mod progress;
 mod push;
 pub mod quic;
@@ -12,6 +13,7 @@ mod unique;
 mod walk;
 pub mod wire;
 
+pub use fetch::{fetch_file, fetch_manifest, serve_fetch, with_idle_timeout, Offer};
 pub use progress::{fmt_bytes, Progress, SpeedMeter};
 pub use push::{plan_push, receive_push, refuse_push, send_push, PushError, PushPlan};
 pub use safe::{safe_rel_path, NameError};

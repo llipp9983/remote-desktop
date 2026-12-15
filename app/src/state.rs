@@ -2,7 +2,7 @@
 //! it spawns work on the tokio runtime and receives results as [`AppEvent`]s
 //! (drained once per UI pass in [`AppState::poll`]).
 use crate::approve::UiApprover;
-use crate::clipsync::ClipBridge;
+use crate::clipsync::{ClipBridge, ClipOffers, FetchHandler};
 use crate::hosts::HostRegistry;
 use crate::hostside::{self, HostSide};
 use crate::log;
@@ -495,19 +495,23 @@ impl AppState {
                         .find(|p| p.device_id == peer_id)
                         .map(|p| p.display_name().to_string())
                         .unwrap_or_else(|| link.peer_name.clone());
-                    // Task 9 adds CLIP_FILES and a handler for host-opened streams.
-                    let features = proto::features::PUSH
-                        | if clip.is_some() {
-                            proto::features::CLIP_TEXT
-                        } else {
-                            0
-                        };
-                    match ViewerSession::start_with(link, features, None).await {
+                    // With a clipboard: text and files both ways. The host
+                    // opens `Fetch` streams to paste files copied here,
+                    // served from this session's offers.
+                    let offers = ClipOffers::default();
+                    let (features, handler) = match clip.is_some() {
+                        true => (
+                            proto::features::ALL,
+                            Some(Arc::new(FetchHandler(offers.clone())) as Arc<dyn session::StreamHandler>),
+                        ),
+                        false => (proto::features::PUSH, None),
+                    };
+                    match ViewerSession::start_with(link, features, handler).await {
                         Ok(session) => AppEvent::Connected {
                             attempt,
                             new: NewSession {
                                 attempt,
-                                clip: clip.map(|c| ClipBridge::for_viewer(c, session.streams())),
+                                clip: clip.map(|c| ClipBridge::for_viewer(c, session.streams(), offers)),
                                 session,
                                 peer_id,
                                 name,

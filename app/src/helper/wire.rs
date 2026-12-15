@@ -32,6 +32,9 @@ pub enum ToHelper {
     /// The viewer opened a side stream of `kind`: open a new connection and say
     /// `HelperHello::Stream { token }`.
     Connect { token: u64, kind: u8 },
+    /// The viewer's `Features` bits (sent once known, again if they change):
+    /// clipboard files are offered to the viewer only with `CLIP_FILES`.
+    PeerFeatures(u32),
 }
 
 /// Helper -> agent, on the `Main` connection.
@@ -62,6 +65,7 @@ mod tests {
             proto::encode(&FromHelper::Clip(ClipMsg::Files { offer: 2, count: 3 })),
             [0, 1, 2, 3]
         );
+        assert_eq!(proto::encode(&ToHelper::PeerFeatures(7)), [2, 7]);
         let back: ToHelper = proto::decode(&[1, 9, 2]).unwrap();
         assert_eq!(back, ToHelper::Connect { token: 9, kind: 2 });
     }

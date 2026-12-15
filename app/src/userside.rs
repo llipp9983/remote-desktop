@@ -2,11 +2,11 @@
 //! pushed files to the Desktop and syncing the clipboard. Portable mode runs it
 //! in the UI process itself ([`LocalHandler`]); service mode runs it in the
 //! user helper (`crate::helper`).
-use crate::clipsync::{clip_channels, ClipBridge, FetchOpener, QuicOpener};
+use crate::clipsync::{clip_channels, peer_bits, ClipBridge, ClipOffers, FetchOpener, PeerBits, QuicOpener};
 use crate::log;
 use clip::Clipboard;
 use proto::{ClipMsg, Refusal, StreamKind};
-use session::{StreamHandler, Streams, STREAM_UNKNOWN};
+use session::{StreamHandler, Streams};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -51,6 +51,8 @@ pub struct UserSide {
     clip: Option<Clipboard>,
     /// The session's clipboard sync (a newer clip stream replaces it).
     bridge: Mutex<Option<ClipBridge>>,
+    /// Clipboard files offered to the viewer (served to its `Fetch` streams).
+    offers: ClipOffers,
 }
 
 impl UserSide {
@@ -62,6 +64,7 @@ impl UserSide {
             stop: CancellationToken::new(),
             clip,
             bridge: Mutex::new(None),
+            offers: ClipOffers::default(),
         })
     }
 
@@ -74,12 +77,12 @@ impl UserSide {
         to_peer: mpsc::Sender<ClipMsg>,
         from_peer: mpsc::Receiver<ClipMsg>,
         opener: Arc<dyn FetchOpener>,
-        peer_features: u32,
+        peer: PeerBits,
     ) {
         let Some(clip) = &self.clip else {
             return log!("host: no clipboard here; clipboard sync off");
         };
-        let bridge = ClipBridge::start(clip.clone(), to_peer, from_peer, opener, peer_features);
+        let bridge = ClipBridge::start(clip.clone(), to_peer, from_peer, opener, self.offers.clone(), peer);
         *self.bridge.lock().unwrap() = Some(bridge);
     }
 
@@ -94,8 +97,15 @@ impl UserSide {
                 .await;
             let Some(side) = side.upgrade() else { return };
             let (to_peer, from_peer) = clip_channels(d);
-            side.attach_clip(to_peer, from_peer, Arc::new(QuicOpener(streams)), bits);
+            side.attach_clip(to_peer, from_peer, Arc::new(QuicOpener(streams)), peer_bits(bits));
         });
+    }
+
+    /// A `Fetch` stream from the viewer (it pastes files copied here):
+    /// answered from this session's current clipboard offer only. Must be
+    /// called inside the tokio runtime.
+    pub fn on_fetch(&self, d: Duplex) {
+        self.offers.serve(d);
     }
 
     /// A `Push` stream from the viewer: received into the destination folder if
@@ -150,16 +160,13 @@ impl StreamHandler for LocalHandler {
         &self,
         kind: StreamKind,
         send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+        recv: quinn::RecvStream,
         streams: Streams,
     ) {
         match kind {
             StreamKind::Push => self.0.on_push(xfer::quic::duplex_of(send, recv)),
             StreamKind::Clip => self.0.on_clip_stream(xfer::quic::duplex_of(send, recv), streams),
-            other => {
-                log!("host: side stream {other:?} not handled here; stopped");
-                _ = recv.stop(STREAM_UNKNOWN.into());
-            }
+            StreamKind::Fetch => self.0.on_fetch(xfer::quic::duplex_of(send, recv)),
         }
     }
 }
@@ -357,7 +364,7 @@ mod tests {
         let side = UserSide::new(dest.path().to_path_buf(), None);
         let (to_peer, mut out) = mpsc::channel(4);
         let (into, from_peer) = mpsc::channel(4);
-        side.attach_clip(to_peer, from_peer, Arc::new(NoOpener), proto::features::ALL);
+        side.attach_clip(to_peer, from_peer, Arc::new(NoOpener), peer_bits(proto::features::ALL));
         // Both channels are dropped: nothing will ever come out, nothing goes in.
         assert_eq!(out.recv().await, None);
         assert!(into.send(ClipMsg::Text("a".into())).await.is_err());

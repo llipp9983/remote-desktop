@@ -141,7 +141,7 @@ fn is_link(abs: &Path, meta: &fs::Metadata) -> bool {
 }
 
 /// `IsReparseTagNameSurrogate`.
-fn is_name_surrogate(tag: u32) -> bool {
+pub(crate) fn is_name_surrogate(tag: u32) -> bool {
     tag & 0x2000_0000 != 0
 }
 

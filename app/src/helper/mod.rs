@@ -7,12 +7,13 @@
 pub mod relay;
 pub mod wire;
 
-use crate::clipsync::{BoxFuture, FetchOpener};
+use crate::clipsync::{peer_bits, BoxFuture, FetchOpener};
 use crate::log;
 use crate::userside::{desktop_dir, UserSide};
 use proto::{ClipMsg, StreamKind};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -91,9 +92,11 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
     } = main;
     // Clipboard: `ToHelper::Clip` -> clip_in; clip_out -> `FromHelper::Clip`.
     // The agent drops our messages while the viewer has no clip stream, so the
-    // viewer's `CLIP_TEXT` is taken as given here.
+    // viewer's `CLIP_TEXT` is taken as given here. Its other bits (files)
+    // count only once the agent told us (`ToHelper::PeerFeatures`).
     let (clip_in, clip_in_rx) = mpsc::channel::<ClipMsg>(CLIP_QUEUE);
     let (clip_out, mut clip_out_rx) = mpsc::channel::<ClipMsg>(CLIP_QUEUE);
+    let peer = peer_bits(proto::features::CLIP_TEXT);
     side.attach_clip(
         clip_out,
         clip_in_rx,
@@ -101,7 +104,7 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
             pipe: pipe.to_string(),
             agent,
         }),
-        proto::features::CLIP_TEXT,
+        peer.clone(),
     );
     let writer = tokio::spawn(async move {
         while let Some(m) = clip_out_rx.recv().await {
@@ -121,13 +124,18 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
                     };
                     match StreamKind::from_tag(kind) {
                         Some(StreamKind::Push) => side.on_push(d),
-                        // Fetch: Task 9. Dropping the connection ends the stream.
+                        Some(StreamKind::Fetch) => side.on_fetch(d),
+                        // Dropping the connection ends the stream.
                         other => log!("helper: stream kind {other:?} not handled; closed"),
                     }
                 });
             }
             // A full queue drops the message (newer clipboard content follows).
             Ok(Some(ToHelper::Clip(m))) => _ = clip_in.try_send(m),
+            Ok(Some(ToHelper::PeerFeatures(bits))) => {
+                log!("helper: viewer features {bits:#x}");
+                peer.store(bits | proto::features::CLIP_TEXT, Ordering::Relaxed);
+            }
             Ok(None) => {
                 log!("helper: the agent closed the pipe");
                 break;
@@ -149,8 +157,7 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
 }
 
 /// Side streams towards the viewer through the agent: a pipe connection that
-/// starts with `HelperHello::Open { kind }` (clipboard files, Task 9).
-#[allow(dead_code)] // read by `open_fetch` (Task 9)
+/// starts with `HelperHello::Open { kind }` (clipboard files).
 struct PipeOpener {
     pipe: String,
     agent: u32,

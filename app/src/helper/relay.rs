@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, WAIT_OBJECT_0};
@@ -54,6 +54,9 @@ const HELPER_CONNECT_WAIT: Duration = Duration::from_secs(3);
 /// delete their staging folders and exit after its pipe closed, before its job
 /// is closed (killing it).
 const HELPER_EXIT_WAIT: Duration = Duration::from_secs(3);
+/// How much longer the viewer's `Features` are waited for when they were not
+/// settled within `PEER_FEATURES_WAIT`.
+const LATE_FEATURES_WAIT: Duration = Duration::from_secs(30);
 /// Messages queued towards the helper / the viewer's clip stream; beyond that,
 /// clipboard messages are dropped (a stream's `Connect` waits).
 const QUEUE: usize = 16;
@@ -139,6 +142,9 @@ struct Relay {
     dropped_clips: AtomicU64,
     /// [`NO_USER`], [`RUNNING`] or [`EXPECTED`].
     state: AtomicU8,
+    /// The viewer's `Features` bits once settled (passed on to the helper:
+    /// a `Clip` stream alone does not mean the viewer takes clipboard files).
+    peer_bits: watch::Sender<Option<u32>>,
 }
 
 impl Relay {
@@ -297,8 +303,21 @@ impl Relay {
         };
         log!("host: user helper connected");
         let Duplex { mut send, mut recv } = conn;
+        let mut bits = self.peer_bits.subscribe();
+        bits.mark_changed();
         let writer = async {
-            while let Some(m) = rx.recv().await {
+            loop {
+                let m = tokio::select! {
+                    m = rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    },
+                    // The sender lives in `self`: never closed here.
+                    _ = bits.changed() => match *bits.borrow_and_update() {
+                        Some(b) => ToHelper::PeerFeatures(b),
+                        None => continue,
+                    },
+                };
                 if write_msg(&mut send, &m).await.is_err() {
                     break;
                 }
@@ -703,7 +722,17 @@ impl Drop for HelperSide {
 
 impl StreamHandler for HelperSide {
     fn on_session(&self, streams: Streams) {
-        *self.relay.streams.lock().unwrap() = Some(streams);
+        *self.relay.streams.lock().unwrap() = Some(streams.clone());
+        let relay = self.relay.clone();
+        tokio::spawn(async move {
+            let bits = streams.wait_peer_features(session::streams::PEER_FEATURES_WAIT).await;
+            relay.peer_bits.send_replace(Some(bits));
+            if streams.peer_features_pending() {
+                // Not settled in time: tell the helper again once it is.
+                let bits = streams.wait_peer_features(LATE_FEATURES_WAIT).await;
+                relay.peer_bits.send_replace(Some(bits));
+            }
+        });
     }
 
     fn on_stream(
@@ -990,6 +1019,76 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(main);
+    }
+
+    #[tokio::test]
+    async fn viewer_features_reach_the_helper() {
+        let relay = Arc::new(Relay::default());
+        // Known before the helper connects: told right after it does.
+        relay.peer_bits.send_replace(Some(proto::features::CLIP_TEXT));
+        let mut main = main_conn(&relay).await;
+        assert_eq!(
+            next_to_helper(&mut main).await,
+            ToHelper::PeerFeatures(proto::features::CLIP_TEXT)
+        );
+        // Settled later (or changed): told again.
+        relay.peer_bits.send_replace(Some(proto::features::ALL));
+        assert_eq!(
+            next_to_helper(&mut main).await,
+            ToHelper::PeerFeatures(proto::features::ALL)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn helper_opens_fetch_only_to_a_viewer_with_clip_files() {
+        // A viewer announcing PUSH | CLIP_TEXT (no CLIP_FILES): the agent
+        // tells the helper so, and a helper's `Open { Fetch }` is refused by
+        // `Streams::open` (closed, nothing reaches the viewer).
+        let (host, viewer_link) = link::testutil::linked_pair().await;
+        let side = HelperSide::without_helper();
+        let opts = HostOptions {
+            features: proto::features::ALL,
+            handler: Some(side.clone()),
+            ..Default::default()
+        };
+        let task = tokio::spawn(session::run_host_with(
+            host,
+            Box::new(IdleSource),
+            Box::new(NullSink),
+            CancellationToken::new(),
+            opts,
+        ));
+        let _viewer = ViewerSession::start_with(
+            viewer_link,
+            proto::features::PUSH | proto::features::CLIP_TEXT,
+            None,
+        )
+        .await
+        .unwrap();
+        let t = Instant::now();
+        while side.relay.peer_bits.borrow().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "viewer features never settled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *side.relay.peer_bits.borrow(),
+            Some(proto::features::PUSH | proto::features::CLIP_TEXT)
+        );
+        let mut main = main_conn(&side.relay).await;
+        assert_eq!(
+            next_to_helper(&mut main).await,
+            ToHelper::PeerFeatures(proto::features::PUSH | proto::features::CLIP_TEXT)
+        );
+        let mut conn = helper_conn(
+            &side.relay,
+            HelperHello::Open {
+                kind: StreamKind::Fetch.tag(),
+            },
+        )
+        .await;
+        assert!(ends(&mut conn).await);
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     #[tokio::test]
