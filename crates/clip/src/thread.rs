@@ -1,18 +1,20 @@
 //! The clipboard thread: OLE, a message-only window that listens for
 //! clipboard changes, and requests from other threads (left in a shared slot
-//! that keeps only the newest text, then a posted `WM_APP` wakes the window).
+//! that keeps only the newest put, then a posted `WM_APP` wakes the window).
+use crate::vfile::{FileSource, VirtualFiles};
 use crate::{hdrop, log, ClipError, LocalClip, MAX_TEXT_UNITS};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardOwner, OpenClipboard,
     RemoveClipboardFormatListener,
 };
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -29,12 +31,17 @@ const OPEN_PAUSE: Duration = Duration::from_millis(50);
 const EVENTS: usize = 16;
 const CLASS: PCWSTR = w!("RemoteClipboardWatcher");
 
-/// Work waiting for the thread. Bounded by construction: a newer text
+/// What to put on the clipboard.
+pub(crate) enum Put {
+    Text { text: String, private: bool },
+    Files(Arc<dyn FileSource>),
+}
+
+/// Work waiting for the thread. Bounded by construction: a newer put
 /// replaces one not applied yet.
 #[derive(Default)]
 struct Pending {
-    /// (text, private)
-    text: Option<(String, bool)>,
+    put: Option<Put>,
     quit: bool,
 }
 
@@ -68,7 +75,11 @@ impl Shared {
     }
 
     pub(crate) fn set_text(&self, text: String, private: bool) {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).text = Some((text, private));
+        self.put(Put::Text { text, private });
+    }
+
+    pub(crate) fn put(&self, put: Put) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).put = Some(put);
         self.wake();
     }
 
@@ -92,6 +103,8 @@ struct State {
     pid: u32,
     events: broadcast::Sender<LocalClip>,
     pending: Arc<Mutex<Pending>>,
+    /// Our virtual files, while we put them on the clipboard last.
+    files: Option<IDataObject>,
 }
 
 thread_local! {
@@ -134,6 +147,7 @@ fn run(
             pid: unsafe { GetCurrentProcessId() },
             events,
             pending,
+            files: None,
         })
     });
     _ = ready.send(Ok(hwnd.0 as isize));
@@ -235,8 +249,15 @@ fn on_update() {
     else {
         return;
     };
-    // Nobody listens (no session) or we made the change: nothing to read.
-    if events.receiver_count() == 0 || owner_pid() == pid {
+    if owner_pid() == pid {
+        // We made the change: nothing to report.
+        return;
+    }
+    // Another program took the clipboard: our virtual files (and their
+    // source) are no longer on it.
+    set_files(None);
+    if events.receiver_count() == 0 {
+        // Nobody listens (no session): nothing to read.
         return;
     }
     let read = with_open(hwnd, || {
@@ -263,22 +284,73 @@ fn on_update() {
     }
 }
 
-/// Applies the pending work: the newest text only, then a quit.
+/// `OleSetClipboard`, retrying while another program holds the clipboard.
+/// Never flushed: virtual files stay delayed until pasted.
+fn ole_set(obj: Option<&IDataObject>) -> windows::core::Result<()> {
+    let mut tries = 0;
+    loop {
+        // SAFETY: on the OLE (STA) thread, which keeps the object alive in
+        // `State::files` while it is on the clipboard.
+        match unsafe { OleSetClipboard(obj) } {
+            Err(e) if e.code() == CLIPBRD_E_CANT_OPEN && tries < OPEN_RETRIES => {
+                tries += 1;
+                std::thread::sleep(OPEN_PAUSE);
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Replaces our virtual files on record (released once off the clipboard).
+fn set_files(files: Option<IDataObject>) {
+    STATE.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.files = files;
+        }
+    });
+}
+
+/// Applies the pending work: the newest put only, then a quit.
 fn on_commands() {
-    let Some((hwnd, pending)) = STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.pending.clone())))
+    let Some((hwnd, pid, pending)) =
+        STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.pid, s.pending.clone())))
     else {
         return;
     };
-    let (text, quit) = {
+    let (put, quit) = {
         let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-        (p.text.take(), p.quit)
+        (p.put.take(), p.quit)
     };
-    if let Some((text, private)) = text {
-        if let Err(e) = with_open(hwnd, || hdrop::write_text(&text, private)) {
-            log(&format!("clip: cannot put text on the clipboard: {e}"));
+    match put {
+        Some(Put::Text { text, private }) => {
+            // Emptying the clipboard releases virtual files put before.
+            set_files(None);
+            if let Err(e) = with_open(hwnd, || hdrop::write_text(&text, private)) {
+                log(&format!("clip: cannot put text on the clipboard: {e}"));
+            }
         }
+        Some(Put::Files(src)) => {
+            let obj = VirtualFiles::object(src);
+            match ole_set(Some(&obj)) {
+                Ok(()) => set_files(Some(obj)),
+                Err(e) => {
+                    set_files(None);
+                    log(&format!("clip: cannot put files on the clipboard: {e}"));
+                }
+            }
+        }
+        None => {}
     }
     if quit {
+        // Our virtual files cannot outlive this thread (flushing would fetch
+        // them all): take them off the clipboard if they are still on it.
+        let ours = STATE.with(|s| s.borrow_mut().as_mut().and_then(|s| s.files.take()));
+        if ours.is_some() && owner_pid() == pid {
+            if let Err(e) = ole_set(None) {
+                log(&format!("clip: cannot take files off the clipboard: {e}"));
+            }
+        }
+        drop(ours);
         // SAFETY: our own window, on its thread; the loop then ends.
         unsafe {
             _ = RemoveClipboardFormatListener(hwnd);

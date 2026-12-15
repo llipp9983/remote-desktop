@@ -410,10 +410,13 @@ dependencies = [
 name = "clip"
 version = "0.1.0"
 dependencies = [
+ "proto",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "windows 0.101.0",
+ "windows-core 0.101.0",
+ "xfer",
 ]
 
 [[package]]

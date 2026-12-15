@@ -7,6 +7,9 @@
 //! is for threads without windows); it stays on the desktop it started on.
 mod hdrop;
 mod thread;
+mod vfile;
+
+pub use vfile::FileSource;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -70,6 +73,18 @@ impl Clipboard {
     /// history and the cloud clipboard.
     pub fn set_private_text(&self, s: String) {
         self.shared.set_text(s, true);
+    }
+
+    /// Puts the files of `src` on the clipboard as delayed virtual files
+    /// (`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`): nothing is asked of
+    /// `src` until a program pastes (Explorer then asks for the list, and for
+    /// each file's bytes as it copies). Done on the clipboard thread with
+    /// `OleSetClipboard`; returns at once. Like [`set_text`](Self::set_text),
+    /// only the newest pending put is applied, and the change is not
+    /// reported back. The files leave the clipboard when the clipboard
+    /// thread ends (the last [`Clipboard`] is dropped).
+    pub fn set_virtual_files(&self, src: Arc<dyn FileSource>) {
+        self.shared.put(thread::Put::Files(src));
     }
 }
 

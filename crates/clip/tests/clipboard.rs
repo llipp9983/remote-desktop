@@ -35,8 +35,20 @@ fn try_powershell(script: &str, input: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
+/// Runs `script` (idempotent), trying again while another program holds
+/// the clipboard (PowerShell gives up at once then).
 fn powershell(script: &str) -> String {
-    try_powershell(script, "").unwrap_or_else(|e| panic!("powershell failed: {e}"))
+    let mut tries = 0;
+    loop {
+        match try_powershell(script, "") {
+            Ok(out) => return out,
+            Err(e) if e.contains("Requested Clipboard operation did not succeed") && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => panic!("powershell failed: {e}"),
+        }
+    }
 }
 
 /// The clipboard text, exactly (no newline added).
@@ -242,4 +254,327 @@ fn only_the_newest_pending_text_is_applied() {
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(clipboard_text(), "text 199");
+}
+
+// ---- Virtual files (Task 8): read back in this process with OleGetClipboard.
+// Another process (Explorer) is the Task 10 manual check: PowerShell's
+// Get-Clipboard cannot read virtual files.
+
+use clip::FileSource;
+use proto::EntryHeader;
+use std::io::{self, Cursor, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use windows::core::{HRESULT, PCWSTR};
+use windows::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX, HGLOBAL};
+use windows::Win32::System::Com::{
+    IDataObject, IStream, DVASPECT_CONTENT, FORMATETC, STATFLAG_NONAME, STATSTG, STGMEDIUM, TYMED_HGLOBAL,
+    TYMED_ISTREAM,
+};
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
+use windows::Win32::UI::Shell::{
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, FD_PROGRESSUI, FILEDESCRIPTORW,
+};
+
+/// A `FileSource` in memory; counts `manifest` calls.
+struct Mem {
+    entries: Vec<(EntryHeader, Vec<u8>)>,
+    manifests: AtomicUsize,
+}
+
+impl Mem {
+    fn new(entries: Vec<(EntryHeader, Vec<u8>)>) -> Arc<Mem> {
+        Arc::new(Mem {
+            entries,
+            manifests: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl FileSource for Mem {
+    fn manifest(&self) -> io::Result<Vec<EntryHeader>> {
+        self.manifests.fetch_add(1, Ordering::SeqCst);
+        Ok(self.entries.iter().map(|(h, _)| h.clone()).collect())
+    }
+    fn open(&self, index: u32) -> io::Result<Box<dyn Read + Send>> {
+        let (_, data) = self.entries.get(index as usize).ok_or(io::ErrorKind::NotFound)?;
+        Ok(Box::new(Cursor::new(data.clone())))
+    }
+}
+
+fn file(path: &str, data: Vec<u8>) -> (EntryHeader, Vec<u8>) {
+    let h = EntryHeader {
+        path: path.into(),
+        dir: false,
+        size: data.len() as u64,
+        mtime_ms: 1_700_000_000_000,
+    };
+    (h, data)
+}
+
+fn dir(path: &str) -> (EntryHeader, Vec<u8>) {
+    let h = EntryHeader {
+        path: path.into(),
+        dir: true,
+        size: 0,
+        mtime_ms: 1_700_000_000_000,
+    };
+    (h, Vec::new())
+}
+
+/// OLE on the test thread for as long as it lives (drop interfaces first).
+struct Ole;
+
+fn ole() -> Ole {
+    // SAFETY: undone in Drop on the same thread.
+    unsafe { OleInitialize(None) }.unwrap();
+    Ole
+}
+
+impl Drop for Ole {
+    fn drop(&mut self) {
+        // SAFETY: matches OleInitialize in `ole`.
+        unsafe { OleUninitialize() };
+    }
+}
+
+fn cf(name: PCWSTR) -> u16 {
+    // SAFETY: static NUL-terminated name.
+    unsafe { RegisterClipboardFormatW(name) as u16 }
+}
+
+fn fmt(name: PCWSTR, lindex: i32, tymed: u32) -> FORMATETC {
+    FORMATETC {
+        cfFormat: cf(name),
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex,
+        tymed,
+    }
+}
+
+/// The clipboard's data object once it offers the file descriptor (the put is
+/// done on the clipboard thread, so wait for it).
+fn clipboard_files() -> IDataObject {
+    let end = Instant::now() + Duration::from_secs(3);
+    let want = fmt(CFSTR_FILEDESCRIPTORW, -1, TYMED_HGLOBAL.0 as u32);
+    loop {
+        // SAFETY: OLE is initialized on this thread.
+        if let Ok(obj) = unsafe { OleGetClipboard() } {
+            // SAFETY: a valid FORMATETC.
+            if unsafe { obj.QueryGetData(&want) }.is_ok() {
+                return obj;
+            }
+        }
+        assert!(Instant::now() < end, "the virtual files never reached the clipboard");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// (cItems, descriptors) of FILEGROUPDESCRIPTORW.
+fn descriptors(obj: &IDataObject) -> (u32, Vec<FILEDESCRIPTORW>) {
+    let f = fmt(CFSTR_FILEDESCRIPTORW, -1, TYMED_HGLOBAL.0 as u32);
+    // SAFETY: a valid FORMATETC; the HGLOBAL is read within its size while
+    // locked, then released with ReleaseStgMedium.
+    unsafe {
+        let mut m: STGMEDIUM = obj.GetData(&f).unwrap();
+        let mem: HGLOBAL = m.u.hGlobal;
+        let size = GlobalSize(mem);
+        let p = GlobalLock(mem) as *const u8;
+        assert!(!p.is_null() && size >= 4);
+        let count = std::ptr::read_unaligned(p as *const u32);
+        let one = std::mem::size_of::<FILEDESCRIPTORW>();
+        assert!(size >= 4 + count as usize * one);
+        let list = (0..count as usize)
+            .map(|i| std::ptr::read_unaligned(p.add(4 + i * one) as *const FILEDESCRIPTORW))
+            .collect();
+        _ = GlobalUnlock(mem);
+        ReleaseStgMedium(&mut m);
+        (count, list)
+    }
+}
+
+fn name(d: &FILEDESCRIPTORW) -> String {
+    let n = d.cFileName;
+    let end = n.iter().position(|&u| u == 0).unwrap_or(n.len());
+    String::from_utf16_lossy(&n[..end])
+}
+
+fn contents(obj: &IDataObject, lindex: i32) -> windows::core::Result<IStream> {
+    let f = fmt(CFSTR_FILECONTENTS, lindex, TYMED_ISTREAM.0 as u32);
+    // SAFETY: a valid FORMATETC; the medium's stream reference is taken over.
+    unsafe {
+        let m = obj.GetData(&f)?;
+        assert_eq!(m.tymed, TYMED_ISTREAM.0 as u32);
+        Ok(std::mem::ManuallyDrop::into_inner(m.u.pstm).expect("no stream"))
+    }
+}
+
+/// Reads `s` to its end in 64 KiB calls.
+fn read_all(s: &IStream) -> windows::core::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut got = 0u32;
+        // SAFETY: the buffer is valid for its length.
+        let hr: HRESULT = unsafe { s.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got)) };
+        hr.ok()?;
+        out.extend_from_slice(&buf[..got as usize]);
+        if got == 0 {
+            return Ok(out);
+        }
+    }
+}
+
+#[test]
+fn descriptor_lists_safe_entries_only() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let _ole = ole();
+    let src = Mem::new(vec![
+        dir("사진"),
+        file("사진/a.jpg", b"12345".to_vec()),
+        file("../evil.txt", b"x".to_vec()),
+        file("CON", b"x".to_vec()),
+    ]);
+    clip.set_virtual_files(src);
+    let obj = clipboard_files();
+    let (count, list) = descriptors(&obj);
+    assert_eq!(count, 2);
+    assert_eq!(name(&list[0]), "사진");
+    assert_eq!(name(&list[1]), "사진\\a.jpg");
+    assert_ne!(list[0].dwFileAttributes & 0x10, 0, "folder attribute");
+    assert_eq!(list[1].dwFileAttributes & 0x10, 0);
+    for d in &list {
+        let flags = d.dwFlags;
+        assert_ne!(flags & FD_PROGRESSUI.0 as u32, 0);
+    }
+    let (high, low) = (list[1].nFileSizeHigh, list[1].nFileSizeLow);
+    assert_eq!(((high as u64) << 32) | low as u64, 5);
+    // Copy is the preferred effect.
+    let f = fmt(CFSTR_PREFERREDDROPEFFECT, -1, TYMED_HGLOBAL.0 as u32);
+    // SAFETY: as in `descriptors`.
+    unsafe {
+        let mut m = obj.GetData(&f).unwrap();
+        let p = GlobalLock(m.u.hGlobal) as *const u32;
+        assert_eq!(std::ptr::read_unaligned(p), 1);
+        _ = GlobalUnlock(m.u.hGlobal);
+        ReleaseStgMedium(&mut m);
+    }
+}
+
+#[test]
+fn contents_stream_reads_bytes_and_size() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let _ole = ole();
+    let data: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    clip.set_virtual_files(Mem::new(vec![file("big.bin", data.clone())]));
+    let obj = clipboard_files();
+    let s = contents(&obj, 0).unwrap();
+    let mut st = STATSTG::default();
+    // SAFETY: a valid STATSTG to fill; no name asked for.
+    unsafe { s.Stat(&mut st, STATFLAG_NONAME) }.unwrap();
+    assert_eq!(st.cbSize, 3 * 1024 * 1024);
+    assert!(read_all(&s).unwrap() == data, "bytes differ");
+}
+
+#[test]
+fn manifest_called_once() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let _ole = ole();
+    let src = Mem::new(vec![file("a.txt", b"a".to_vec())]);
+    clip.set_virtual_files(src.clone());
+    let obj = clipboard_files();
+    assert_eq!(src.manifests.load(Ordering::SeqCst), 0, "fetched before asked");
+    descriptors(&obj);
+    descriptors(&obj);
+    assert_eq!(src.manifests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn folder_has_no_contents() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let _ole = ole();
+    clip.set_virtual_files(Mem::new(vec![dir("폴더"), file("폴더/b.txt", b"b".to_vec())]));
+    let obj = clipboard_files();
+    descriptors(&obj);
+    // Our object answers DV_E_LINDEX (unit test in vfile.rs); the OLE
+    // clipboard's wrapper hands it on as DV_E_FORMATETC.
+    let e = contents(&obj, 0).expect_err("a folder has no contents");
+    assert!([DV_E_LINDEX, DV_E_FORMATETC].contains(&e.code()), "{e}");
+    assert_eq!(read_all(&contents(&obj, 1).unwrap()).unwrap(), b"b");
+    assert!(contents(&obj, 2).is_err(), "no entry 2");
+}
+
+/// A reader that fails on its first read.
+struct Broken;
+
+impl Read for Broken {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::ConnectionReset, "peer gone"))
+    }
+}
+
+struct Failing;
+
+impl FileSource for Failing {
+    fn manifest(&self) -> io::Result<Vec<EntryHeader>> {
+        Ok(vec![file("a.txt", vec![0; 10]).0, file("short.txt", vec![0; 10]).0])
+    }
+    fn open(&self, index: u32) -> io::Result<Box<dyn Read + Send>> {
+        Ok(match index {
+            0 => Box::new(Broken),
+            // Ends before its declared size: the peer cancelled.
+            _ => Box::new(Cursor::new(vec![7u8; 4])),
+        })
+    }
+}
+
+#[test]
+fn reader_error_becomes_e_fail() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let _ole = ole();
+    clip.set_virtual_files(Arc::new(Failing));
+    let obj = clipboard_files();
+    descriptors(&obj);
+    let e = read_all(&contents(&obj, 0).unwrap()).expect_err("the read must fail");
+    assert_eq!(e.code(), windows::Win32::Foundation::E_FAIL);
+    let e = read_all(&contents(&obj, 1).unwrap()).expect_err("a short file must fail");
+    assert_eq!(e.code(), windows::Win32::Foundation::E_FAIL);
+}
+
+#[test]
+fn own_virtual_files_are_not_reported() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let mut rx = clip.subscribe();
+    let _ole = ole();
+    let src = Mem::new(vec![file("a.txt", b"a".to_vec())]);
+    clip.set_virtual_files(src.clone());
+    drop(clipboard_files());
+    assert_eq!(wait_for(&mut rx, Duration::from_secs(1), |_| true), None);
+    assert_eq!(src.manifests.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn files_are_released_when_another_program_copies() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let _ole = ole();
+    let src = Mem::new(vec![file("a.txt", b"a".to_vec())]);
+    clip.set_virtual_files(src.clone());
+    drop(clipboard_files());
+    assert!(Arc::strong_count(&src) > 1, "held while on the clipboard");
+    powershell("Set-Clipboard -Value '다른 프로그램'");
+    let end = Instant::now() + Duration::from_secs(3);
+    while Arc::strong_count(&src) > 1 {
+        assert!(Instant::now() < end, "the file source is still held");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
