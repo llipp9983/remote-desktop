@@ -1,6 +1,7 @@
 //! The installer's logic (see `main.rs` for the flow).
 pub mod migrate;
 pub mod paths;
+pub mod rollback;
 pub mod service;
 pub mod shell;
 pub mod sys;

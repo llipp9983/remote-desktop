@@ -9,6 +9,8 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+const LOCAL_SYSTEM: &str = "LocalSystem";
+
 /// `ERROR_SERVICE_DOES_NOT_EXIST`
 const NOT_FOUND: i32 = 1060;
 /// `ERROR_SERVICE_NOT_ACTIVE`
@@ -50,8 +52,10 @@ fn info(exe: &Path) -> ServiceInfo {
         executable_path: exe.to_path_buf(),
         launch_arguments: vec![OsString::from("--service")],
         dependencies: vec![],
-        account_name: None, // LocalSystem
-        account_password: None,
+        // Named explicitly (not None): ChangeServiceConfig treats None as "keep",
+        // so an existing registration under another account is switched back.
+        account_name: Some(OsString::from(LOCAL_SYSTEM)),
+        account_password: Some(OsString::new()),
     }
 }
 
@@ -86,10 +90,12 @@ pub fn install_or_update(exe: &Path) -> Result<(), String> {
         .map_err(|e| format!("서비스 복구 동작을 설정할 수 없습니다: {e}"))?;
     // The SCM stores the command line exactly as given; check it is the one the
     // app expects (`"<exe>" --service`; quotes only matter with spaces).
-    let stored = service
-        .query_config()
-        .map_err(|e| format!("서비스 설정을 읽을 수 없습니다: {e}"))?
-        .executable_path;
+    let config = service.query_config().map_err(|e| format!("서비스 설정을 읽을 수 없습니다: {e}"))?;
+    let account = config.account_name.unwrap_or_default();
+    if !account.to_string_lossy().eq_ignore_ascii_case(LOCAL_SYSTEM) {
+        return Err(format!("서비스 계정이 LocalSystem이 아닙니다: {}", account.to_string_lossy()));
+    }
+    let stored = config.executable_path;
     let unquote = |s: &str| s.replace('"', "");
     if unquote(&stored.to_string_lossy()) != unquote(&service_command(exe)) {
         return Err(format!("서비스 실행 명령이 예상과 다릅니다: {}", stored.display()));
@@ -151,7 +157,7 @@ mod tests {
         assert_eq!(i.name, "RemoteDesktopHost");
         assert_eq!(i.display_name, "원격 호스트");
         assert_eq!(i.launch_arguments, vec![OsString::from("--service")]);
-        assert_eq!(i.account_name, None);
+        assert_eq!(i.account_name, Some(OsString::from("LocalSystem")));
         assert_eq!(i.start_type, ServiceStartType::AutoStart);
         assert_eq!(i.service_type, ServiceType::OWN_PROCESS);
     }

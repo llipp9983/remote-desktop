@@ -21,7 +21,7 @@
 #![windows_subsystem = "windows"]
 
 use remote_pkg::paths::{self, MachineLayout, UserLayout};
-use remote_pkg::{migrate, service, shell, sys};
+use remote_pkg::{migrate, rollback, service, shell, sys};
 use std::path::Path;
 use std::time::Duration;
 
@@ -71,19 +71,32 @@ fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String
     if updating {
         service::stop(STOP_TIMEOUT).map_err(|e| format!("원격 서비스를 멈출 수 없습니다.\n\n{e}"))?;
     }
-    let mut was_running = sys::close_running(&m.app_exe()) > 0;
+    let machine_ui_was_running = sys::close_running(&m.app_exe()) > 0;
     // The phase-1 app (and the host it runs) ends now; its registration and files
     // go only after the machine install worked, so a failure leaves it usable.
-    if old_user {
-        was_running |= sys::close_running(&u.app_exe()) > 0;
-    }
+    let old_ui_was_running = old_user && sys::close_running(&u.app_exe()) > 0;
+    let was_running = machine_ui_was_running || old_ui_was_running;
 
-    let result = install_machine(m, u);
-    if let Err(e) = result {
+    if let Err(e) = install_machine(m, u) {
         if updating {
-            let _ = service::start(); // bring the previous version back
+            // Bring the previous version back (or whichever exe is in place now).
+            let _ = service::start();
+            if machine_ui_was_running {
+                let _ = shell::launch_unelevated(&m.app_exe(), "--autostart", &m.dir);
+            }
+            return Err(e);
         }
-        return Err(e);
+        let problems = rollback::roll_back(&mut RealUndo(m));
+        if old_ui_was_running {
+            let _ = shell::launch_unelevated(&u.app_exe(), "--autostart", &u.dir);
+        }
+        if problems.is_empty() {
+            return Err(format!("{e}\n\n설치를 취소하고 원래대로 되돌렸습니다."));
+        }
+        return Err(format!(
+            "{e}\n\n설치를 다 되돌리지 못했습니다. 설정 → 앱에서 원격을 제거하세요.\n\n{}",
+            problems.join("\n")
+        ));
     }
     if old_user {
         migrate::remove_per_user_install(u);
@@ -104,7 +117,8 @@ fn install(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String
     Ok(())
 }
 
-/// Files, data folder, policy, service, sign-in entry, shortcuts, apps entry.
+/// Files, apps entry (right away, so whatever happens next can be uninstalled),
+/// data folder, policy, service, sign-in entry, shortcuts.
 fn install_machine(m: &MachineLayout, u: &UserLayout) -> Result<(), String> {
     std::fs::create_dir_all(&m.dir).map_err(|e| fail("폴더를 만들 수 없습니다", &m.dir, e))?;
     write_exe(&m.app_exe(), REMOTE_EXE)?;
@@ -113,11 +127,13 @@ fn install_machine(m: &MachineLayout, u: &UserLayout) -> Result<(), String> {
         std::fs::copy(&me, m.uninstaller())
             .map_err(|e| fail("제거 프로그램을 복사할 수 없습니다", &m.uninstaller(), e))?;
     }
+    sys::register_uninstall(&paths::uninstall_entry(m, VERSION, REMOTE_EXE.len() as u64))
+        .map_err(|e| format!("제거 정보를 등록할 수 없습니다.\n\n{e}"))?;
 
     let moved = sys::secure_dir(&m.data_dir)?;
     let migrated = migrate::copy_host_data(&u.data_dir, &m.data_dir)
         .map_err(|e| fail("코드와 등록된 기기를 옮길 수 없습니다", &u.data_dir, e))?;
-    setup_log(&m.data_dir, moved.as_deref(), &migrated, u);
+    setup_log(&m.data_dir, &moved, &migrated, u);
 
     sys::set_sas_policy().map_err(|e| format!("Ctrl+Alt+Del 허용 정책을 설정할 수 없습니다.\n\n{e}"))?;
     service::install_or_update(&m.app_exe()).map_err(|e| format!("원격 서비스를 등록할 수 없습니다.\n\n{e}"))?;
@@ -128,20 +144,55 @@ fn install_machine(m: &MachineLayout, u: &UserLayout) -> Result<(), String> {
     for lnk in [&m.start_menu_lnk, &m.desktop_lnk] {
         sys::shortcut(lnk, &m.app_exe(), &m.dir).map_err(|e| fail("바로 가기를 만들 수 없습니다", lnk, e))?;
     }
-    sys::register_uninstall(&paths::uninstall_entry(m, VERSION, REMOTE_EXE.len() as u64))
-        .map_err(|e| format!("제거 정보를 등록할 수 없습니다.\n\n{e}"))?;
     Ok(())
 }
 
+/// The real undo steps for a failed fresh install.
+struct RealUndo<'a>(&'a MachineLayout);
+
+impl rollback::Undo for RealUndo<'_> {
+    fn stop_service(&mut self) -> Result<(), String> {
+        service::stop(STOP_TIMEOUT)
+    }
+    fn delete_service(&mut self) -> Result<(), String> {
+        service::delete()
+    }
+    fn remove_sas_policy(&mut self) {
+        sys::remove_sas_policy();
+    }
+    fn remove_autostart(&mut self) {
+        sys::remove_autostart();
+    }
+    fn remove_shortcuts(&mut self) {
+        let _ = std::fs::remove_file(&self.0.start_menu_lnk);
+        let _ = std::fs::remove_file(&self.0.desktop_lnk);
+    }
+    fn unregister_uninstall(&mut self) {
+        sys::unregister_uninstall();
+    }
+    /// Only what this installer wrote; the folder goes only if that left it empty.
+    /// The machine data folder stays (a copy of the user's data, or untouched).
+    fn remove_files(&mut self) {
+        let m = self.0;
+        let _ = std::fs::remove_file(m.app_exe());
+        let _ = std::fs::remove_file(m.app_exe().with_extension("exe.new"));
+        let me = std::env::current_exe().ok();
+        if !me.as_deref().is_some_and(|me| same_file(me, &m.uninstaller())) {
+            let _ = std::fs::remove_file(m.uninstaller());
+        }
+        let _ = std::fs::remove_dir(&m.dir);
+    }
+}
+
 /// Appends what happened to the machine data to `setup.log` there (best effort).
-fn setup_log(data_dir: &Path, moved: Option<&Path>, migrated: &migrate::Migrated, u: &UserLayout) {
+fn setup_log(data_dir: &Path, moved: &[std::path::PathBuf], migrated: &migrate::Migrated, u: &UserLayout) {
     use std::io::Write;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut lines = format!("[{secs}] setup {VERSION}\n");
-    if let Some(to) = moved {
+    for to in moved {
         lines.push_str(&format!("  untrusted data folder moved aside to {}\n", to.display()));
     }
     match migrated {

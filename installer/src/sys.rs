@@ -5,13 +5,14 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL, MAX_PATH};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, MAX_PATH};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
     SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    CreateWellKnownSid, EqualSid, GetSecurityDescriptorDacl, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+    CreateWellKnownSid, EqualSid, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser,
+    TOKEN_QUERY, TOKEN_USER, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, WELL_KNOWN_SID_TYPE,
 };
@@ -25,7 +26,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
@@ -79,15 +80,35 @@ pub fn known_folder(id: &GUID) -> Result<PathBuf, String> {
     }
 }
 
+/// The user SID of a process's token (`None` if it cannot be read, e.g. SYSTEM
+/// processes opened with limited rights).
+unsafe fn process_user(process: HANDLE) -> Option<Vec<u8>> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut buf = vec![0u8; 256];
+        let mut len = 0u32;
+        let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), buf.len() as u32, &mut len);
+        let _ = CloseHandle(token);
+        r.ok()?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = user.User.Sid;
+        let n = GetLengthSid(sid) as usize;
+        Some(std::slice::from_raw_parts(sid.0 as *const u8, n).to_vec())
+    }
+}
+
 /// Ends every process running `exe` in every session (compared by full path, so a
-/// copy elsewhere, e.g. a development build, is left alone). Returns how many of
-/// them ran in this installer's session (this user's UI, to start again).
+/// copy elsewhere, e.g. a development build, is left alone), the agent included.
+/// Returns how many of them were this user's, in this session (the UI, to start
+/// again): processes of other users or of SYSTEM do not count.
 pub fn close_running(exe: &Path) -> usize {
     let want = exe.to_string_lossy().to_lowercase();
     let mut mine = u32::MAX;
-    unsafe {
+    let me = unsafe {
         let _ = ProcessIdToSessionId(std::process::id(), &mut mine);
-    }
+        process_user(GetCurrentProcess())
+    };
     let mut ended = 0;
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -110,12 +131,13 @@ pub fn close_running(exe: &Path) -> usize {
                     let mut len = buf.len() as u32;
                     let mut session = u32::MAX - 1;
                     let _ = ProcessIdToSessionId(entry.th32ProcessID, &mut session);
+                    let ours = session == mine && me.is_some() && process_user(h) == me;
                     if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok()
                         && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() == want
                         && TerminateProcess(h, 0).is_ok()
                     {
                         WaitForSingleObject(h, 5000);
-                        if session == mine {
+                        if ours {
                             ended += 1;
                         }
                     }
@@ -214,31 +236,112 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// Large enough for any SID (SECURITY_MAX_SID_SIZE = 68).
 const MAX_SID: usize = 68;
 
-/// Makes the machine data folder safe before anything is copied into it (mirrors
-/// the agent's `datadir::secure_dir`): a folder that a standard user made there
-/// beforehand (owner not SYSTEM/Administrators, a junction, or a file) is moved
-/// aside, so its planted files never count as an existing machine store; then the
-/// folder is created already protected and given owner = Administrators plus the
-/// protected [`DATA_SDDL`] DACL. Returns where an untrusted folder went.
-pub fn secure_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
-    let fail = |what: &str, e: io::Error| format!("{what}.\n\n{}\n{e}", dir.display());
-    let moved = quarantine_untrusted(dir).map_err(|e| fail("믿을 수 없는 데이터 폴더를 치울 수 없습니다", e))?;
-    create_protected(dir).map_err(|e| fail("데이터 폴더를 만들 수 없습니다", e))?;
-    set_owner_and_dacl(dir).map_err(|e| fail("데이터 폴더 권한을 설정할 수 없습니다", e))?;
-    Ok(moved)
+/// What is at the machine data folder's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirState {
+    Missing,
+    /// A real folder (not a reparse point) owned by SYSTEM or Administrators.
+    Trusted,
+    /// Anything else: a user-owned folder, a junction or link, a file.
+    Untrusted,
 }
 
-/// Renames `dir` aside if it exists but is not a folder owned by SYSTEM or
-/// Administrators (or is a reparse point).
-fn quarantine_untrusted(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return Ok(None);
-    };
-    let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    if reparse || !meta.is_dir() || !dir_owner_trusted(dir)? {
-        return move_aside(dir).map(Some);
+/// The steps [`secure_with`] takes (real ones in [`RealDir`]; tests fake them).
+pub trait DirOps {
+    fn inspect(&mut self, dir: &Path) -> io::Result<DirState>;
+    fn move_aside(&mut self, dir: &Path) -> io::Result<PathBuf>;
+    /// Creates the folder already protected; `AlreadyExists` if anything is there.
+    fn create(&mut self, dir: &Path) -> io::Result<()>;
+    /// Owner = Administrators and the protected DACL.
+    fn lock(&mut self, dir: &Path) -> io::Result<()>;
+    /// Whether every entry in the folder is owned by SYSTEM/Administrators and is
+    /// not a reparse point.
+    fn children_trusted(&mut self, dir: &Path) -> io::Result<bool>;
+}
+
+pub const SECURE_ATTEMPTS: usize = 3;
+
+/// Makes `dir` a folder that only SYSTEM and Administrators could have written:
+///
+/// - anything untrusted at the path is moved aside;
+/// - a missing (or just moved) folder must be created by us: if someone else
+///   creates it first (`AlreadyExists`), the check starts over;
+/// - a trusted existing folder is locked first (no more writes by users), then
+///   its entries are checked: any not owned by SYSTEM/Administrators (planted
+///   while the folder was still writable) and the whole folder is moved aside.
+///
+/// Gives up after [`SECURE_ATTEMPTS`]. Returns where untrusted folders went.
+pub fn secure_with(ops: &mut impl DirOps, dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut moved = Vec::new();
+    for _ in 0..SECURE_ATTEMPTS {
+        let state = ops.inspect(dir)?;
+        if state == DirState::Untrusted {
+            moved.push(ops.move_aside(dir)?);
+        }
+        if state != DirState::Trusted {
+            match ops.create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        ops.lock(dir)?;
+        if ops.children_trusted(dir)? {
+            return Ok(moved);
+        }
+        moved.push(ops.move_aside(dir)?);
     }
-    Ok(None)
+    Err(io::Error::other(format!(
+        "폴더가 {SECURE_ATTEMPTS}번 연속으로 다른 사용자에 의해 바뀌었습니다"
+    )))
+}
+
+/// Makes the machine data folder safe before anything is copied into it (see
+/// [`secure_with`]; mirrors the agent's `datadir::secure_dir`, stricter): a
+/// folder that a standard user made there beforehand never counts as an existing
+/// machine store. Returns where untrusted folders went.
+pub fn secure_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    secure_with(&mut RealDir, dir)
+        .map_err(|e| format!("데이터 폴더를 안전하게 만들 수 없습니다.\n\n{}\n{e}", dir.display()))
+}
+
+pub struct RealDir;
+
+impl DirOps for RealDir {
+    fn inspect(&mut self, dir: &Path) -> io::Result<DirState> {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return Ok(DirState::Missing);
+        };
+        let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        Ok(if !reparse && meta.is_dir() && owner_trusted(dir)? {
+            DirState::Trusted
+        } else {
+            DirState::Untrusted
+        })
+    }
+
+    fn move_aside(&mut self, dir: &Path) -> io::Result<PathBuf> {
+        move_aside(dir)
+    }
+
+    fn create(&mut self, dir: &Path) -> io::Result<()> {
+        create_protected(dir)
+    }
+
+    fn lock(&mut self, dir: &Path) -> io::Result<()> {
+        set_owner_and_dacl(dir)
+    }
+
+    fn children_trusted(&mut self, dir: &Path) -> io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !owner_trusted(&path)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Renames `dir` to `<name>.untrusted-<unix seconds>` next to it.
@@ -249,7 +352,13 @@ fn move_aside(dir: &Path) -> io::Result<PathBuf> {
         .unwrap_or(0);
     let mut name = dir.file_name().unwrap_or_default().to_owned();
     name.push(format!(".untrusted-{secs}"));
-    let to = dir.with_file_name(name);
+    let mut to = dir.with_file_name(&name);
+    // Several moves in the same second (retries): add a counter.
+    let mut n = 1;
+    while std::fs::symlink_metadata(&to).is_ok() {
+        to = dir.with_file_name(format!("{}-{n}", name.to_string_lossy()));
+        n += 1;
+    }
     std::fs::rename(dir, &to)?;
     Ok(to)
 }
@@ -263,9 +372,9 @@ fn well_known(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u8; MAX_SID]> {
     Ok(buf)
 }
 
-/// Whether `dir` is owned by LocalSystem or BUILTIN\Administrators.
-fn dir_owner_trusted(dir: &Path) -> io::Result<bool> {
-    let path = HSTRING::from(dir.as_os_str());
+/// Whether `path` (folder or file) is owned by LocalSystem or BUILTIN\Administrators.
+fn owner_trusted(path: &Path) -> io::Result<bool> {
+    let path = HSTRING::from(path.as_os_str());
     let mut owner = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -317,19 +426,27 @@ impl Drop for Sd {
     }
 }
 
-/// Creates `dir` (if missing) with owner Administrators and the protected DACL
-/// from the start, so there is no moment where users may write into it.
+/// Creates `dir` with owner Administrators and the protected DACL from the start,
+/// so there is no moment where users may write into it. Fails with
+/// `AlreadyExists` if anything is already at the path.
 fn create_protected(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
     let sd = Sd::parse(&format!("O:BA{DATA_SDDL}"))?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0 .0,
         bInheritHandle: false.into(),
     };
-    unsafe { CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa)) }.map_err(io::Error::other)
+    unsafe { CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa)) }.map_err(win32_io)
+}
+
+/// A Win32 error as an `io::Error` with the right kind (e.g. `AlreadyExists`).
+fn win32_io(e: windows::core::Error) -> io::Error {
+    let hr = e.code().0 as u32;
+    if hr & 0xFFFF_0000 == 0x8007_0000 {
+        io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
+    } else {
+        io::Error::other(e)
+    }
 }
 
 /// Owner = Administrators and the protected DACL, in one call (children inherit).
@@ -385,13 +502,19 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("identity.json"), b"planted").unwrap();
         std::fs::write(dir.join("trusted.json"), b"[]").unwrap();
-        assert!(!dir_owner_trusted(&dir).unwrap());
-        let to = quarantine_untrusted(&dir).unwrap().expect("moved aside");
+        assert_eq!(RealDir.inspect(&dir).unwrap(), DirState::Untrusted);
+        assert!(!RealDir.children_trusted(&dir).unwrap(), "user-owned files are not trusted");
+        let to = RealDir.move_aside(&dir).unwrap();
         assert!(!dir.exists());
         assert!(to.join("trusted.json").exists());
         let name = to.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("Remote.untrusted-"), "{name}");
         assert!(name["Remote.untrusted-".len()..].parse::<u64>().is_ok(), "{name}");
+        // A second move in the same second gets its own name.
+        std::fs::create_dir(&dir).unwrap();
+        let again = RealDir.move_aside(&dir).unwrap();
+        assert_ne!(again, to);
+        assert!(again.exists() && to.exists());
 
         // Then the migration sees no machine store and copies the user's data.
         let user = parent.path().join("user");
@@ -406,12 +529,11 @@ mod tests {
     }
 
     #[test]
-    fn a_file_or_junction_in_place_of_the_folder_moves_aside() {
+    fn a_file_or_junction_in_place_of_the_folder_is_untrusted() {
         let parent = tempfile::tempdir().unwrap();
         let file = parent.path().join("RemoteFile");
         std::fs::write(&file, b"x").unwrap();
-        assert!(quarantine_untrusted(&file).unwrap().is_some());
-        assert!(!file.exists());
+        assert_eq!(RealDir.inspect(&file).unwrap(), DirState::Untrusted);
 
         let target = parent.path().join("elsewhere");
         std::fs::create_dir(&target).unwrap();
@@ -424,19 +546,151 @@ mod tests {
             .map(|o| o.status.success())
             .unwrap_or(false);
         assert!(ok, "mklink /J failed");
-        assert!(quarantine_untrusted(&junction).unwrap().is_some());
+        assert_eq!(RealDir.inspect(&junction).unwrap(), DirState::Untrusted);
+        RealDir.move_aside(&junction).unwrap();
         assert!(!junction.exists());
         assert!(target.exists(), "the junction's target is left alone");
     }
 
     #[test]
-    fn missing_folder_is_not_moved() {
+    fn missing_folder_is_missing() {
         let parent = tempfile::tempdir().unwrap();
-        assert_eq!(quarantine_untrusted(&parent.path().join("Remote")).unwrap(), None);
+        assert_eq!(RealDir.inspect(&parent.path().join("Remote")).unwrap(), DirState::Missing);
+    }
+
+    #[test]
+    fn already_exists_keeps_its_kind() {
+        let e = windows::core::Error::from(windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult());
+        assert_eq!(win32_io(e).kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn own_process_user_is_readable() {
+        let me = unsafe { process_user(GetCurrentProcess()) }.expect("own token user");
+        assert!(me.len() >= 12 && me[0] == 1, "a SID (revision 1)");
+        let mut system = well_known(WinLocalSystemSid).unwrap();
+        let n = unsafe { GetLengthSid(PSID(system.as_mut_ptr().cast())) } as usize;
+        assert_ne!(me, system[..n].to_vec(), "tests do not run as SYSTEM");
     }
 
     #[test]
     fn data_sddl_parses_with_owner() {
         Sd::parse(&format!("O:BA{DATA_SDDL}")).unwrap();
+    }
+
+    /// What is at the path in the fake world.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Node {
+        None,
+        User,
+        Admin { children_ok: bool },
+    }
+
+    /// A fake file system with an attacker who creates a user folder right after
+    /// each of the installer's moves or checks, `races` times.
+    struct Fake {
+        node: Node,
+        races: usize,
+        log: Vec<&'static str>,
+    }
+
+    impl Fake {
+        fn race(&mut self) {
+            if self.races > 0 && self.node == Node::None {
+                self.races -= 1;
+                self.node = Node::User;
+            }
+        }
+    }
+
+    impl DirOps for Fake {
+        fn inspect(&mut self, _: &Path) -> io::Result<DirState> {
+            self.log.push("inspect");
+            let state = match self.node {
+                Node::None => DirState::Missing,
+                Node::User => DirState::Untrusted,
+                Node::Admin { .. } => DirState::Trusted,
+            };
+            self.race(); // the gap after "nothing there"
+            Ok(state)
+        }
+        fn move_aside(&mut self, _: &Path) -> io::Result<PathBuf> {
+            self.log.push("move");
+            self.node = Node::None;
+            self.race(); // the gap after the move
+            Ok(PathBuf::from(format!("aside{}", self.log.len())))
+        }
+        fn create(&mut self, _: &Path) -> io::Result<()> {
+            self.log.push("create");
+            if self.node != Node::None {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            self.node = Node::Admin { children_ok: true };
+            Ok(())
+        }
+        fn lock(&mut self, _: &Path) -> io::Result<()> {
+            self.log.push("lock");
+            assert!(matches!(self.node, Node::Admin { .. }), "never locks (re-owns) a user's folder");
+            Ok(())
+        }
+        fn children_trusted(&mut self, _: &Path) -> io::Result<bool> {
+            self.log.push("children");
+            Ok(matches!(self.node, Node::Admin { children_ok: true }))
+        }
+    }
+
+    fn run(node: Node, races: usize) -> (io::Result<Vec<PathBuf>>, Fake) {
+        let mut f = Fake { node, races, log: vec![] };
+        let r = secure_with(&mut f, Path::new(r"C:\ProgramData\Remote"));
+        (r, f)
+    }
+
+    #[test]
+    fn missing_folder_is_created_protected() {
+        let (r, f) = run(Node::None, 0);
+        assert!(r.unwrap().is_empty());
+        assert_eq!(f.log, ["inspect", "create", "lock", "children"]);
+    }
+
+    #[test]
+    fn trusted_folder_is_locked_then_checked() {
+        let (r, f) = run(Node::Admin { children_ok: true }, 0);
+        assert!(r.unwrap().is_empty());
+        assert_eq!(f.log, ["inspect", "lock", "children"]);
+    }
+
+    #[test]
+    fn trusted_folder_with_planted_files_is_replaced() {
+        let (r, f) = run(Node::Admin { children_ok: false }, 0);
+        assert_eq!(r.unwrap().len(), 1);
+        assert_eq!(f.log, ["inspect", "lock", "children", "move", "inspect", "create", "lock", "children"]);
+        assert_eq!(f.node, Node::Admin { children_ok: true });
+    }
+
+    #[test]
+    fn user_folder_is_moved_and_replaced() {
+        let (r, f) = run(Node::User, 0);
+        assert_eq!(r.unwrap().len(), 1);
+        assert_eq!(f.log, ["inspect", "move", "create", "lock", "children"]);
+    }
+
+    #[test]
+    fn attacker_winning_the_gap_is_retried() {
+        // Folder missing, attacker creates one before our CreateDirectory.
+        let (r, f) = run(Node::None, 1);
+        assert_eq!(r.unwrap().len(), 1);
+        assert_eq!(f.node, Node::Admin { children_ok: true });
+        // Squatted folder, attacker recreates it right after the move, twice.
+        let (r, f) = run(Node::User, 2);
+        assert!(r.unwrap().len() >= 2);
+        assert_eq!(f.node, Node::Admin { children_ok: true });
+    }
+
+    #[test]
+    fn gives_up_when_the_attacker_keeps_winning() {
+        let (r, f) = run(Node::User, 100);
+        assert!(r.is_err());
+        assert_eq!(f.log.iter().filter(|s| **s == "inspect").count(), SECURE_ATTEMPTS);
+        assert!(!f.log.contains(&"lock"));
     }
 }
