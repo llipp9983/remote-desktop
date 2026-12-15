@@ -1,4 +1,4 @@
-// Embeds the manifest (asInvoker, DPI aware, modern dialogs) and checks that the
+// Embeds the manifest (requireAdministrator, DPI aware, modern dialogs) and checks that the
 // release remote.exe this installer carries has been built.
 fn main() {
     println!("cargo:rerun-if-changed=setup.rc");
@@ -11,7 +11,8 @@ fn main() {
             exe.display()
         );
     }
-    embed_resource::compile("setup.rc", embed_resource::NONE)
+    // Only the RemoteSetup binary: its unit tests must run unelevated.
+    embed_resource::compile_for("setup.rc", ["RemoteSetup"], embed_resource::NONE)
         .manifest_required()
         .unwrap();
 }

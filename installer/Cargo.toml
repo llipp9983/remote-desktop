@@ -6,20 +6,37 @@ edition = "2021"
 # Built on its own (it embeds the release remote.exe): see build-installer.ps1.
 [workspace]
 
+# The logic lives in the library so its tests run unelevated (the RemoteSetup
+# binary carries the requireAdministrator manifest, and so would its test exe).
+[lib]
+name = "remote_pkg"
+path = "src/lib.rs"
+
 [[bin]]
 name = "RemoteSetup"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 windows-registry = "0.5"
+windows-service = "0.8"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_RemoteDesktop",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 embed-resource = "3"
