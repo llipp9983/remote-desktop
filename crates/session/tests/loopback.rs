@@ -12,8 +12,8 @@ use media::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, 
 use media::{EncodedFrame, Encoder, Gpu, Nv12Converter};
 use proto::{Control, InputEvent};
 use session::{
-    read_control, run_host, run_host_filtered, write_control, DesktopSource, FrameSource,
-    InputSink, SessionError, SourceEvent, ViewerSession,
+    read_control, run_host, run_host_filtered, write_control, CancellationToken, DesktopSource,
+    EndReason, FrameSource, InputSink, SessionError, SourceEvent, ViewerSession,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,8 @@ struct FakeSource {
     last: Option<Instant>,
     frames: u32,
     resize_after: Option<(u32, (u32, u32))>,
+    /// Fail with an error after this many frames.
+    fail_after: Option<u32>,
     /// Number of `next(force_key = true)` calls.
     forced: Arc<AtomicUsize>,
 }
@@ -99,6 +101,7 @@ impl FakeSource {
             last: None,
             frames: 0,
             resize_after: None,
+            fail_after: None,
             forced: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -130,6 +133,9 @@ impl FrameSource for FakeSource {
                 self.size = (w, h);
                 return Ok(SourceEvent::Resized { width: w, height: h });
             }
+        }
+        if self.fail_after == Some(self.frames) {
+            return Err(SessionError::Protocol("fake source failure".into()));
         }
         self.frames += 1;
         let nv12 = self.conv.convert(&self.tex)?;
@@ -170,7 +176,7 @@ async fn frames_flow_and_input_arrives() {
     let source = FakeSource::new(320, 240);
     let rec = Recorder::default();
     let (host, viewer_link) = link::testutil::linked_pair().await;
-    let host_task = tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone()))));
+    let host_task = tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone())), CancellationToken::new()));
     let viewer = ViewerSession::start(viewer_link).await.unwrap();
     let repaints = Arc::new(AtomicUsize::new(0));
     let r = repaints.clone();
@@ -201,7 +207,7 @@ async fn resize_reaches_viewer() {
     source.resize_after = Some((20, (640, 480)));
     let (host, viewer_link) = link::testutil::linked_pair().await;
     let host_task =
-        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(Recorder::default()))));
+        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(Recorder::default())), CancellationToken::new()));
     let viewer = ViewerSession::start(viewer_link).await.unwrap();
     assert!(
         wait_until(Duration::from_secs(1), || frame_size(&viewer) == Some((320, 240))).await,
@@ -247,6 +253,7 @@ async fn dropped_datagrams_recover_via_keyframe() {
         host,
         Box::new(source),
         Box::new(RecordingSink(Recorder::default())),
+        CancellationToken::new(),
         Some(filter),
     ));
     let viewer = ViewerSession::start(viewer_link).await.unwrap();
@@ -283,7 +290,7 @@ async fn disconnect_releases_keys() {
     let source = FakeSource::new(320, 240);
     let rec = Recorder::default();
     let (host, viewer_link) = link::testutil::linked_pair().await;
-    let host_task = tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone()))));
+    let host_task = tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone())), CancellationToken::new()));
     let viewer = ViewerSession::start(viewer_link).await.unwrap();
     let key = InputEvent::Key { scancode: 0x2A, extended: false, down: true };
     viewer.send_input(key.clone());
@@ -303,7 +310,7 @@ async fn stats_report_rtt() {
     let source = FakeSource::new(320, 240);
     let (host, viewer_link) = link::testutil::linked_pair().await;
     let host_task =
-        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(Recorder::default()))));
+        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(Recorder::default())), CancellationToken::new()));
     let viewer = ViewerSession::start(viewer_link).await.unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     let s = viewer.stats();
@@ -373,6 +380,7 @@ async fn raw_session() -> (RawViewer, Arc<AtomicUsize>, Recorder, tokio::task::J
         host,
         Box::new(ScriptSource { calls: 0, keyframes: keyframes.clone() }),
         Box::new(RecordingSink(rec.clone())),
+        CancellationToken::new(),
     ));
     let (mut send, mut recv) = viewer.conn.open_bi().await.unwrap();
     write_control(&mut send, &Control::Hello { device_id: uuid::Uuid::nil(), name: String::new() })
@@ -453,4 +461,123 @@ async fn connection_loss_releases_keys() {
     v.conn.close(0u32.into(), b"gone");
     tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
     assert_eq!(rec.releases.load(Ordering::SeqCst), 1);
+}
+
+// ------------------------------------------------------------------ ending tests
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_stop_tells_viewer_host_closed() {
+    let _gpu = GPU.lock().await;
+    let source = FakeSource::new(320, 240);
+    let rec = Recorder::default();
+    let stop = CancellationToken::new();
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task =
+        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone())), stop.clone()));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    assert!(wait_until(Duration::from_secs(1), || viewer.latest_frame().is_some()).await);
+    assert_eq!(viewer.end_reason(), None);
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), host_task).await.unwrap().unwrap().unwrap();
+    assert_eq!(rec.releases.load(Ordering::SeqCst), 1);
+    assert!(
+        wait_until(Duration::from_secs(1), || viewer.end_reason().is_some()).await,
+        "viewer did not notice the end"
+    );
+    assert_eq!(viewer.end_reason(), Some(EndReason::HostClosed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_failure_tells_viewer_host_error() {
+    let _gpu = GPU.lock().await;
+    let mut source = FakeSource::new(320, 240);
+    source.fail_after = Some(10);
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task = tokio::spawn(run_host(
+        host,
+        Box::new(source),
+        Box::new(RecordingSink(Recorder::default())),
+        CancellationToken::new(),
+    ));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(3), host_task).await.unwrap().unwrap();
+    assert!(r.is_err());
+    assert!(wait_until(Duration::from_secs(1), || viewer.end_reason().is_some()).await);
+    assert_eq!(viewer.end_reason(), Some(EndReason::HostError));
+}
+
+/// Always idle (a static screen); reports when the encode thread dropped it.
+struct IdleSource {
+    dropped: Arc<AtomicBool>,
+}
+
+impl FrameSource for IdleSource {
+    fn size(&self) -> (u32, u32) {
+        (64, 48)
+    }
+    fn next(&mut self, _force_key: bool) -> Result<SourceEvent, SessionError> {
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(SourceEvent::Idle)
+    }
+    fn set_bitrate(&mut self, _kbps: u32) {}
+}
+
+impl Drop for IdleSource {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn idle_session(
+    stop: CancellationToken,
+) -> (RawViewer, Arc<AtomicBool>, Recorder, tokio::task::JoinHandle<Result<(), SessionError>>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let rec = Recorder::default();
+    let (host, viewer) = link::testutil::linked_pair().await;
+    let task = tokio::spawn(run_host(
+        host,
+        Box::new(IdleSource { dropped: dropped.clone() }),
+        Box::new(RecordingSink(rec.clone())),
+        stop,
+    ));
+    let (mut send, mut recv) = viewer.conn.open_bi().await.unwrap();
+    write_control(&mut send, &Control::Hello { device_id: uuid::Uuid::nil(), name: String::new() })
+        .await
+        .unwrap();
+    let first = read_control(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(first, Control::VideoConfig { .. }));
+    (RawViewer { conn: viewer.conn, send, recv }, dropped, rec, task)
+}
+
+#[tokio::test]
+async fn cancel_says_bye_releases_keys_and_stops_thread() {
+    let stop = CancellationToken::new();
+    let (mut v, dropped, rec, task) = idle_session(stop.clone()).await;
+    stop.cancel();
+    let t0 = Instant::now();
+    let bye = tokio::time::timeout(Duration::from_secs(1), read_control(&mut v.recv))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bye, Some(Control::Bye { reason: proto::ByeReason::User }));
+    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(rec.releases.load(Ordering::SeqCst), 1);
+    assert!(
+        wait_until(Duration::from_millis(500).saturating_sub(t0.elapsed()), || dropped.load(Ordering::SeqCst)).await,
+        "encode thread still running 500 ms after cancel"
+    );
+}
+
+#[tokio::test]
+async fn aborted_host_still_releases_keys_and_stops_thread() {
+    let (v, dropped, rec, task) = idle_session(CancellationToken::new()).await;
+    task.abort();
+    let t0 = Instant::now();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(rec.releases.load(Ordering::SeqCst), 1);
+    assert!(
+        wait_until(Duration::from_millis(500).saturating_sub(t0.elapsed()), || dropped.load(Ordering::SeqCst)).await,
+        "encode thread still running 500 ms after abort"
+    );
+    drop(v);
 }

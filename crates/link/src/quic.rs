@@ -27,7 +27,8 @@ pub const CHOSEN: &[u8] = b"RMT-CHOSEN";
 const SERVER_NAME: &str = "rmt.local";
 const KEEP_ALIVE: Duration = Duration::from_secs(2);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const DATAGRAM_BUFFER: usize = 4 * 1024 * 1024;
+/// Datagram send and receive buffer size of every link connection (bytes).
+pub const DATAGRAM_BUFFER: usize = 4 * 1024 * 1024;
 
 type TlsResult<T> = Result<T, rustls::Error>;
 

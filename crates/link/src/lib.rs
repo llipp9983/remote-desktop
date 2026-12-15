@@ -5,6 +5,7 @@ pub mod quic;
 pub mod stun;
 
 pub use punch::{local_candidates, punch};
+pub use quic::DATAGRAM_BUFFER;
 pub use stun::stun_public_addr;
 
 use async_trait::async_trait;

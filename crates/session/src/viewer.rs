@@ -1,6 +1,6 @@
 //! Viewer side: receives datagrams, reassembles and decodes frames (decoding on a
 //! dedicated thread), and sends input, keyframe requests and pings upstream.
-use crate::{read_control, write_control, Result, SessionError};
+use crate::{read_control, write_control, Result, SessionError, CLOSE_NORMAL};
 use link::Link;
 use media::{Decoder, Nv12Frame};
 use proto::{ByeReason, Control, InputEvent, Reassembler};
@@ -21,7 +21,33 @@ const STATS_WINDOW: Duration = Duration::from_secs(1);
 /// are dropped until a keyframe (requested at once) instead of queueing.
 const DECODE_QUEUE: usize = 4;
 /// How long `close` waits for the `Bye` to be delivered before closing.
-const BYE_LINGER: Duration = Duration::from_millis(300);
+const BYE_LINGER: Duration = Duration::from_millis(200);
+
+/// Why the session ended (for the message the UI shows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    /// The host ended the session normally.
+    HostClosed,
+    /// The host ended the session because of an error.
+    HostError,
+    /// The connection was lost without a `Bye` (network, host crash, timeout).
+    NetworkLost,
+}
+
+/// `bye`: the host's `Bye`, if one arrived; `close`: how the connection closed.
+/// The host's close code backs up a `Bye` that was not read before the close.
+fn classify(bye: Option<ByeReason>, close: Option<&quinn::ConnectionError>) -> EndReason {
+    use quinn::ConnectionError as E;
+    match (bye, close) {
+        (Some(ByeReason::Error), _) => EndReason::HostError,
+        (Some(_), _) => EndReason::HostClosed,
+        (None, Some(E::ApplicationClosed(c))) if c.error_code == CLOSE_NORMAL.into() => {
+            EndReason::HostClosed
+        }
+        (None, Some(E::ApplicationClosed(_))) => EndReason::HostError,
+        (None, _) => EndReason::NetworkLost,
+    }
+}
 
 /// Session figures. `fps`/`kbps` cover the last second (decoded frames / received
 /// datagram bytes); `rtt_ms` is a smoothed ping round trip (0 until the first pong).
@@ -79,6 +105,9 @@ struct Shared {
     latest: Mutex<Option<Arc<Nv12Frame>>>,
     on_frame: Mutex<Option<FrameCallback>>,
     stats: Mutex<StatsState>,
+    /// The host's `Bye`, recorded by the control reader as soon as it is read.
+    bye: Mutex<Option<ByeReason>>,
+    end: Mutex<Option<EndReason>>,
 }
 
 enum Out {
@@ -115,6 +144,8 @@ impl ViewerSession {
                 bytes: VecDeque::new(),
                 bytes_sum: 0,
             }),
+            bye: Mutex::new(None),
+            end: Mutex::new(None),
         });
         let (out_tx, out_rx) = mpsc::unbounded_channel();
 
@@ -140,8 +171,12 @@ impl ViewerSession {
 
         tokio::spawn(write_loop(send, out_rx, conn.clone()));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>(64);
+        let reader_shared = shared.clone();
         tokio::spawn(async move {
             while let Ok(Some(m)) = read_control(&mut recv).await {
+                if let Control::Bye { reason } = m {
+                    *reader_shared.bye.lock().unwrap() = Some(reason);
+                }
                 if ctrl_tx.send(m).await.is_err() {
                     break;
                 }
@@ -187,6 +222,11 @@ impl ViewerSession {
         self.conn.close_reason().is_some()
     }
 
+    /// Why the session ended; `None` while it is running.
+    pub fn end_reason(&self) -> Option<EndReason> {
+        *self.shared.end.lock().unwrap()
+    }
+
     /// Says `Bye` and closes the connection.
     pub fn close(self) {
         drop(self);
@@ -215,7 +255,7 @@ async fn write_loop(mut send: quinn::SendStream, mut rx: mpsc::UnboundedReceiver
             }
         }
     }
-    conn.close(0u32.into(), b"bye");
+    conn.close(CLOSE_NORMAL.into(), b"bye");
 }
 
 async fn recv_loop(
@@ -257,6 +297,9 @@ async fn recv_loop(
                 Some(_) => {}
             },
             _ = tick.tick() => {
+                if conn.close_reason().is_some() {
+                    break;
+                }
                 if last_ping.is_none_or(|t| t.elapsed() >= PING_INTERVAL) {
                     last_ping = Some(Instant::now());
                     let t_us = shared.stats.lock().unwrap().now_us();
@@ -271,7 +314,10 @@ async fn recv_loop(
             _ = out.send(Out::Msg(Control::RequestKeyframe));
         }
     }
-    conn.close(0u32.into(), b"bye");
+    let bye = *shared.bye.lock().unwrap();
+    let reason = classify(bye, conn.close_reason().as_ref());
+    shared.end.lock().unwrap().get_or_insert(reason);
+    conn.close(CLOSE_NORMAL.into(), b"bye");
 }
 
 fn decode_loop(mut dec: Decoder, rx: Receiver<Vec<u8>>, shared: Arc<Shared>, out: mpsc::UnboundedSender<Out>) {
@@ -310,6 +356,23 @@ mod tests {
             bytes: VecDeque::new(),
             bytes_sum: 0,
         }
+    }
+
+    #[test]
+    fn end_reason_from_bye_or_close_code() {
+        use quinn::{ApplicationClose, ConnectionError};
+        let app = |code: u32| {
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: code.into(),
+                reason: bytes::Bytes::new(),
+            })
+        };
+        assert_eq!(classify(Some(ByeReason::User), None), EndReason::HostClosed);
+        assert_eq!(classify(Some(ByeReason::Error), Some(&app(0))), EndReason::HostError);
+        assert_eq!(classify(None, Some(&app(crate::CLOSE_NORMAL))), EndReason::HostClosed);
+        assert_eq!(classify(None, Some(&app(crate::CLOSE_ERROR))), EndReason::HostError);
+        assert_eq!(classify(None, Some(&ConnectionError::TimedOut)), EndReason::NetworkLost);
+        assert_eq!(classify(None, None), EndReason::NetworkLost);
     }
 
     #[test]

@@ -10,16 +10,25 @@
 //! * **Video** = QUIC datagrams, each one fragment from [`proto::fragment`]. Frame
 //!   ids count up from 0 per session. After every [`Control::VideoConfig`] the
 //!   first frame sent is a keyframe (the viewer's `Reassembler` relies on it).
+//! * **End**: whoever ends the session says `Bye`, finishes its send stream, waits
+//!   briefly for it to be acknowledged, then closes the connection with
+//!   [`CLOSE_NORMAL`] (or [`CLOSE_ERROR`] when the host failed).
 pub mod host;
 pub mod viewer;
 
-pub use host::{run_host, run_host_filtered, DatagramFilter, DesktopSource};
-pub use viewer::{Stats, ViewerSession};
+pub use host::{run_host, run_host_filtered, send_budget, DatagramFilter, DesktopSource};
+pub use tokio_util::sync::CancellationToken;
+pub use viewer::{EndReason, Stats, ViewerSession};
 
 use input::Rect;
 use media::{EncodedFrame, MediaError};
 use proto::{Control, InputEvent};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// QUIC application close code: normal end.
+pub const CLOSE_NORMAL: u32 = 0;
+/// QUIC application close code: the host ended because of an error.
+pub const CLOSE_ERROR: u32 = 1;
 
 /// Largest control message accepted on the stream.
 pub const MAX_CONTROL_LEN: usize = 64 * 1024;
@@ -51,13 +60,18 @@ pub trait FrameSource: Send {
     fn size(&self) -> (u32, u32);
     /// Returns the next event. When nothing is ready it should block briefly
     /// (about 10 ms) and return `Idle`, not spin. `force_key` asks that the next
-    /// frame encoded be a keyframe; the host keeps passing `true` until a keyframe
-    /// comes out, so a source with nothing to encode may simply remember it.
+    /// frame encoded be a keyframe. The host passes it once per need (and again
+    /// every 100 ms while no keyframe has come out), so a source with nothing to
+    /// encode right now must remember it until it encodes a frame.
     fn next(&mut self, force_key: bool) -> Result<SourceEvent>;
     fn set_bitrate(&mut self, kbps: u32);
     /// Position of the captured screen on the host's virtual desktop, if known; the
     /// host hands it to the [`InputSink`] at start and after every `Resized`.
     fn desktop_rect(&self) -> Option<Rect> {
+        None
+    }
+    /// Current target bitrate, for the host's send budget (default assumed if `None`).
+    fn bitrate_kbps(&self) -> Option<u32> {
         None
     }
 }

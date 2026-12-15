@@ -1,5 +1,8 @@
 //! Host side: the session loop and the desktop frame source.
-use crate::{read_control, write_control, FrameSource, InputSink, Result, SessionError, SourceEvent};
+use crate::{
+    read_control, write_control, FrameSource, InputSink, Result, SessionError, SourceEvent,
+    CLOSE_ERROR, CLOSE_NORMAL,
+};
 use bytes::Bytes;
 use input::Rect;
 use link::Link;
@@ -9,13 +12,31 @@ use proto::{fragment, ByeReason, Control};
 use quinn::SendDatagramError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// The viewer must open the control stream and send `Hello` within this time.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Keyframe requests closer together than this are ignored (one is enough).
-pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
+/// Keyframe requests closer together than this are ignored (one is enough). The
+/// viewer requests at most every 200 ms; the host window is shorter so a repeated
+/// request is never swallowed by jitter.
+pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(150);
+/// Latency budget of the datagram send queue: once more than this much video
+/// (at the current bitrate) is still queued from earlier frames, frames are dropped
+/// and a keyframe forced instead of queueing more.
+pub const SEND_BUDGET: Duration = Duration::from_millis(100);
+/// Floor of the send budget in bytes.
+pub const MIN_SEND_BUDGET: usize = 64 * 1024;
+/// Bitrate assumed for the send budget when the source does not report one.
+pub const DEFAULT_KBPS: u32 = 20_000;
+/// While a keyframe is wanted but has not come out, `force_key` is passed again at
+/// this interval (an async encoder may return the forced frame a call or two late).
+const FORCE_KEY_RETRY: Duration = Duration::from_millis(100);
+/// How long the host waits for its last control message (`Bye`) to be acknowledged
+/// before closing the connection.
+const BYE_LINGER: Duration = Duration::from_millis(200);
 /// Encoded frames waiting for the network side. Small on purpose: when the network
 /// side falls behind, frames are dropped (and a keyframe forced), never queued.
 const FRAME_QUEUE: usize = 2;
@@ -24,6 +45,13 @@ const FRAME_QUEUE: usize = 2;
 /// the network lost it).
 #[doc(hidden)]
 pub type DatagramFilter = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
+/// Send budget in bytes for `kbps`: [`SEND_BUDGET`] of video, at least
+/// [`MIN_SEND_BUDGET`].
+pub fn send_budget(kbps: u32) -> usize {
+    let per_sec = kbps as u64 * 1000 / 8;
+    ((per_sec * SEND_BUDGET.as_millis() as u64 / 1000) as usize).max(MIN_SEND_BUDGET)
+}
 
 /// "The next frame that goes out must be a keyframe" tracking. Once required, every
 /// non-keyframe is refused until a keyframe is admitted.
@@ -51,12 +79,17 @@ impl KeyGate {
 trait DatagramOut {
     /// Bytes that can be queued without quinn discarding older queued datagrams.
     fn space(&self) -> usize;
+    /// Bytes queued and not yet sent.
+    fn queued(&self) -> usize;
     fn send(&self, d: Bytes) -> Result<(), SendDatagramError>;
 }
 
 impl DatagramOut for quinn::Connection {
     fn space(&self) -> usize {
         self.datagram_send_buffer_space()
+    }
+    fn queued(&self) -> usize {
+        link::DATAGRAM_BUFFER.saturating_sub(self.datagram_send_buffer_space())
     }
     fn send(&self, d: Bytes) -> Result<(), SendDatagramError> {
         self.send_datagram(d)
@@ -65,20 +98,28 @@ impl DatagramOut for quinn::Connection {
 
 enum Sent {
     All,
-    /// The send buffer was full (or a fragment was refused): the rest of the frame
-    /// was dropped.
+    /// Over the latency budget or out of buffer (or a fragment was refused): the
+    /// rest of the frame was dropped.
     Partial,
     Disconnected,
 }
 
+/// Sends one frame's fragments. The rest of the frame is dropped when the bytes
+/// still queued from *earlier* frames exceed `budget` (so the queue never holds more
+/// than about [`SEND_BUDGET`] of video) or when quinn's buffer has no room. The
+/// frame's own already-queued fragments are not counted against the budget, so a
+/// keyframe larger than the budget still gets through on an idle queue (otherwise
+/// recovery could never succeed at low bitrates).
 fn send_frame(
     out: &impl DatagramOut,
     frame_id: u32,
     frame: &EncodedFrame,
+    budget: usize,
     filter: &mut Option<DatagramFilter>,
 ) -> Result<Sent> {
+    let mut own = 0usize;
     for d in fragment(frame_id, frame.keyframe, &frame.data) {
-        if out.space() < d.len() {
+        if out.queued().saturating_sub(own) > budget || out.space() < d.len() {
             return Ok(Sent::Partial);
         }
         if let Some(f) = filter.as_mut() {
@@ -86,8 +127,9 @@ fn send_frame(
                 continue;
             }
         }
+        let len = d.len();
         match out.send(Bytes::from(d)) {
-            Ok(()) => {}
+            Ok(()) => own += len,
             Err(SendDatagramError::ConnectionLost(_)) => return Ok(Sent::Disconnected),
             Err(SendDatagramError::TooLarge) => {
                 eprintln!("session: datagram too large for the path; frame dropped");
@@ -101,9 +143,8 @@ fn send_frame(
 
 /// State shared between the async loop and the encoding thread.
 struct Shared {
-    /// Ask the source for a keyframe. Set by the network side (keyframe request,
-    /// dropped frame) and the encoding thread; cleared by the encoding thread when a
-    /// keyframe comes out.
+    /// A keyframe is wanted. Set by the network side (keyframe request, dropped
+    /// frame); taken by the encoding thread, which then forces until one comes out.
     want_key: AtomicBool,
     stop: AtomicBool,
     /// Pending bitrate change in kbps (0 = none).
@@ -116,27 +157,63 @@ enum HostEvent {
     Failed(SessionError),
 }
 
+/// When to pass `force_key`: once when a keyframe becomes needed, again every
+/// [`FORCE_KEY_RETRY`] while none has come out, never once one has (so an async
+/// encoder's late keyframe does not cause a second, back-to-back one).
+struct ForceKey {
+    needed: bool,
+    last_forced: Option<Instant>,
+}
+
+impl ForceKey {
+    fn need(&mut self) {
+        if !self.needed {
+            self.needed = true;
+            self.last_forced = None;
+        }
+    }
+    fn force_now(&mut self, now: Instant) -> bool {
+        if self.needed && self.last_forced.is_none_or(|t| now - t >= FORCE_KEY_RETRY) {
+            self.last_forced = Some(now);
+            return true;
+        }
+        false
+    }
+    fn got_keyframe(&mut self) {
+        self.needed = false;
+        self.last_forced = None;
+    }
+}
+
 fn encode_loop(mut source: Box<dyn FrameSource>, shared: Arc<Shared>, tx: mpsc::Sender<HostEvent>) {
+    // Join the COM MTA explicitly (media's threading rule) before touching the source.
+    unsafe {
+        use media::windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
     let mut gate = KeyGate::new();
+    let mut force = ForceKey { needed: true, last_forced: None };
     while !shared.stop.load(Ordering::Acquire) {
         let kbps = shared.bitrate.swap(0, Ordering::AcqRel);
         if kbps > 0 {
             source.set_bitrate(kbps);
         }
-        let force = shared.want_key.load(Ordering::Acquire);
-        match source.next(force) {
+        if shared.want_key.swap(false, Ordering::AcqRel) {
+            force.need();
+        }
+        match source.next(force.force_now(Instant::now())) {
             Ok(SourceEvent::Encoded(f)) => {
                 if !gate.admit(f.keyframe) {
                     continue;
                 }
                 if f.keyframe {
-                    shared.want_key.store(false, Ordering::Release);
+                    force.got_keyframe();
                 }
                 match tx.try_send(HostEvent::Frame(f)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         gate.require();
-                        shared.want_key.store(true, Ordering::Release);
+                        force.need();
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => return,
                 }
@@ -144,7 +221,7 @@ fn encode_loop(mut source: Box<dyn FrameSource>, shared: Arc<Shared>, tx: mpsc::
             Ok(SourceEvent::Idle) => {}
             Ok(SourceEvent::Resized { width, height }) => {
                 gate.require();
-                shared.want_key.store(true, Ordering::Release);
+                force.need();
                 let rect = source.desktop_rect();
                 if tx.blocking_send(HostEvent::Resized { width, height, rect }).is_err() {
                     return;
@@ -158,13 +235,61 @@ fn encode_loop(mut source: Box<dyn FrameSource>, shared: Arc<Shared>, tx: mpsc::
     }
 }
 
-/// Runs a host session until the viewer says `Bye`, the connection drops, or the
-/// source fails. Accepts the viewer's control stream and `Hello`, sends
-/// `VideoConfig`, then streams frames from `source` (on a dedicated OS thread) as
-/// datagrams and feeds `Input` to `sink`. `sink.release_all()` is always called on
-/// the way out. A disconnect or `Bye` is `Ok(())`.
-pub async fn run_host(link: Link, source: Box<dyn FrameSource>, sink: Box<dyn InputSink>) -> Result<()> {
-    run_host_filtered(link, source, sink, None).await
+/// Owns what must be cleaned up however the host session ends, including when the
+/// `run_host` future is dropped or aborted: releases held keys and stops the
+/// encoding thread (which then drops the source, i.e. the duplication and encoder).
+struct HostGuard {
+    sink: Box<dyn InputSink>,
+    shared: Option<Arc<Shared>>,
+    encoder: Option<JoinHandle<()>>,
+    done: bool,
+}
+
+impl HostGuard {
+    /// Normal shutdown (keys already released by the caller): stop and join the
+    /// encoding thread.
+    async fn finish(mut self) {
+        if let Some(s) = self.shared.take() {
+            s.stop.store(true, Ordering::Release);
+        }
+        if let Some(h) = self.encoder.take() {
+            _ = tokio::task::spawn_blocking(move || h.join()).await;
+        }
+        self.done = true;
+    }
+}
+
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Cancelled (or an early error return) mid-session: do the same without waiting (the thread notices
+        // `stop` within one `next` call and exits on its own).
+        self.sink.release_all();
+        if let Some(s) = &self.shared {
+            s.stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Runs a host session until the viewer says `Bye`, the connection drops, `stop` is
+/// cancelled, or the source fails. Accepts the viewer's control stream and `Hello`,
+/// sends `VideoConfig`, then streams frames from `source` (on a dedicated OS thread)
+/// as datagrams and feeds `Input` to `sink`.
+///
+/// Cancelling `stop` sends `Bye{User}` and ends the session with `Ok(())`. A
+/// disconnect or the viewer's `Bye` is `Ok(())` too; a source failure sends
+/// `Bye{Error}` and returns the error. However it ends (also if this future is
+/// dropped or aborted), `sink.release_all()` is called and the encoding thread
+/// stops. The connection is closed with [`CLOSE_NORMAL`] or [`CLOSE_ERROR`].
+pub async fn run_host(
+    link: Link,
+    source: Box<dyn FrameSource>,
+    sink: Box<dyn InputSink>,
+    stop: CancellationToken,
+) -> Result<()> {
+    run_host_filtered(link, source, sink, stop, None).await
 }
 
 /// [`run_host`] with a datagram filter (tests simulate loss with it).
@@ -172,24 +297,34 @@ pub async fn run_host(link: Link, source: Box<dyn FrameSource>, sink: Box<dyn In
 pub async fn run_host_filtered(
     link: Link,
     source: Box<dyn FrameSource>,
-    mut sink: Box<dyn InputSink>,
+    sink: Box<dyn InputSink>,
+    stop: CancellationToken,
     mut filter: Option<DatagramFilter>,
 ) -> Result<()> {
     let conn = link.conn;
+    let mut guard = HostGuard { sink, shared: None, encoder: None, done: false };
     let lost = |e: &dyn std::fmt::Display| SessionError::Connection(e.to_string());
-    let (mut send, mut recv) = tokio::time::timeout(HELLO_TIMEOUT, async {
+    let hello = tokio::time::timeout(HELLO_TIMEOUT, async {
         let (send, mut recv) = conn.accept_bi().await.map_err(|e| lost(&e))?;
         match read_control(&mut recv).await.map_err(|e| lost(&e))? {
             Some(Control::Hello { .. }) => Ok((send, recv)),
             other => Err(SessionError::Protocol(format!("expected Hello, got {other:?}"))),
         }
-    })
-    .await
-    .map_err(|_| SessionError::Connection("viewer sent no Hello".into()))??;
+    });
+    let (mut send, mut recv) = tokio::select! {
+        r = hello => r.map_err(|_| SessionError::Connection("viewer sent no Hello".into()))??,
+        _ = stop.cancelled() => {
+            conn.close(CLOSE_NORMAL.into(), b"bye");
+            guard.sink.release_all();
+            guard.finish().await;
+            return Ok(());
+        }
+    };
 
     let (width, height) = source.size();
+    let mut kbps = source.bitrate_kbps().unwrap_or(DEFAULT_KBPS);
     if let Some(r) = source.desktop_rect() {
-        sink.set_monitor(r);
+        guard.sink.set_monitor(r);
     }
     write_control(&mut send, &Control::VideoConfig { width, height })
         .await
@@ -203,30 +338,36 @@ pub async fn run_host_filtered(
             }
         }
     });
+    let _reader_abort = AbortOnDrop(reader);
 
     let shared = Arc::new(Shared {
-        want_key: AtomicBool::new(true),
+        want_key: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         bitrate: AtomicU32::new(0),
     });
+    guard.shared = Some(shared.clone());
     let (ev_tx, mut ev_rx) = mpsc::channel::<HostEvent>(FRAME_QUEUE);
     let thread_shared = shared.clone();
-    let encoder = std::thread::Builder::new()
-        .name("session-encode".into())
-        .spawn(move || encode_loop(source, thread_shared, ev_tx))
-        .map_err(|e| SessionError::Protocol(format!("spawn encode thread: {e}")))?;
+    guard.encoder = Some(
+        std::thread::Builder::new()
+            .name("session-encode".into())
+            .spawn(move || encode_loop(source, thread_shared, ev_tx))
+            .map_err(|e| SessionError::Protocol(format!("spawn encode thread: {e}")))?,
+    );
 
     let mut gate = KeyGate::new();
     let mut frame_id: u32 = 0;
     let mut last_key_request: Option<Instant> = None;
-    let result = loop {
+    // `Some(reason)` = we end the session and tell the viewer why.
+    let (result, bye): (Result<()>, Option<ByeReason>) = loop {
         tokio::select! {
+            _ = stop.cancelled() => break (Ok(()), Some(ByeReason::User)),
             ev = ev_rx.recv() => match ev {
                 Some(HostEvent::Frame(f)) => {
                     if !gate.admit(f.keyframe) {
                         continue;
                     }
-                    let sent = send_frame(&conn, frame_id, &f, &mut filter);
+                    let sent = send_frame(&conn, frame_id, &f, send_budget(kbps), &mut filter);
                     frame_id = frame_id.wrapping_add(1);
                     match sent {
                         Ok(Sent::All) => {}
@@ -234,53 +375,72 @@ pub async fn run_host_filtered(
                             gate.require();
                             shared.want_key.store(true, Ordering::Release);
                         }
-                        Ok(Sent::Disconnected) => break Ok(()),
-                        Err(e) => break Err(e),
+                        Ok(Sent::Disconnected) => break (Ok(()), None),
+                        Err(e) => break (Err(e), Some(ByeReason::Error)),
                     }
                 }
                 Some(HostEvent::Resized { width, height, rect }) => {
                     if let Some(r) = rect {
-                        sink.set_monitor(r);
+                        guard.sink.set_monitor(r);
                     }
                     gate.require();
                     if write_control(&mut send, &Control::VideoConfig { width, height }).await.is_err() {
-                        break Ok(());
+                        break (Ok(()), None);
                     }
                 }
-                Some(HostEvent::Failed(e)) => {
-                    _ = write_control(&mut send, &Control::Bye { reason: ByeReason::Error }).await;
-                    break Err(e);
-                }
-                None => break Err(SessionError::Protocol("encode thread stopped".into())),
+                Some(HostEvent::Failed(e)) => break (Err(e), Some(ByeReason::Error)),
+                None => break (
+                    Err(SessionError::Protocol("encode thread stopped".into())),
+                    Some(ByeReason::Error),
+                ),
             },
             msg = ctrl_rx.recv() => match msg {
-                Some(Control::Input(ev)) => sink.inject(&ev),
+                Some(Control::Input(ev)) => guard.sink.inject(&ev),
                 Some(Control::RequestKeyframe) => {
                     if last_key_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
                         last_key_request = Some(Instant::now());
                         shared.want_key.store(true, Ordering::Release);
                     }
                 }
-                Some(Control::SetBitrate { kbps }) => shared.bitrate.store(kbps.max(1), Ordering::Release),
+                Some(Control::SetBitrate { kbps: k }) => {
+                    kbps = k.max(1);
+                    shared.bitrate.store(kbps, Ordering::Release);
+                }
                 Some(Control::Ping { t_us }) => {
                     if write_control(&mut send, &Control::Pong { t_us }).await.is_err() {
-                        break Ok(());
+                        break (Ok(()), None);
                     }
                 }
-                Some(Control::Bye { .. }) | None => break Ok(()),
+                Some(Control::Bye { .. }) | None => break (Ok(()), None),
                 Some(_) => {}
             },
         }
     };
 
-    sink.release_all();
-    shared.stop.store(true, Ordering::Release);
+    // Keys first: the viewer is gone or going.
+    guard.sink.release_all();
     drop(ev_rx);
-    reader.abort();
-    _ = send.finish();
-    conn.close(0u32.into(), b"bye");
-    _ = tokio::task::spawn_blocking(move || encoder.join()).await;
+    if let Some(reason) = bye {
+        if write_control(&mut send, &Control::Bye { reason }).await.is_ok() {
+            _ = send.finish();
+            _ = tokio::time::timeout(BYE_LINGER, send.stopped()).await;
+        }
+    } else {
+        _ = send.finish();
+    }
+    let code = if result.is_ok() { CLOSE_NORMAL } else { CLOSE_ERROR };
+    conn.close(code.into(), b"bye");
+    guard.finish().await;
     result
+}
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 // ---------------------------------------------------------------- DesktopSource
@@ -485,6 +645,10 @@ impl FrameSource for DesktopSource {
     fn desktop_rect(&self) -> Option<Rect> {
         self.rect
     }
+
+    fn bitrate_kbps(&self) -> Option<u32> {
+        Some(self.kbps)
+    }
 }
 
 #[cfg(test)]
@@ -503,21 +667,35 @@ mod tests {
         assert!(g.admit(true));
     }
 
+    /// A send queue that never drains (worst case: the network is stalled).
     struct FakeOut {
         space: Cell<usize>,
+        queued: Cell<usize>,
         sent: RefCell<Vec<Bytes>>,
+    }
+
+    impl FakeOut {
+        fn new(space: usize) -> FakeOut {
+            FakeOut { space: Cell::new(space), queued: Cell::new(0), sent: RefCell::new(vec![]) }
+        }
     }
 
     impl DatagramOut for FakeOut {
         fn space(&self) -> usize {
             self.space.get()
         }
+        fn queued(&self) -> usize {
+            self.queued.get()
+        }
         fn send(&self, d: Bytes) -> Result<(), SendDatagramError> {
             self.space.set(self.space.get().saturating_sub(d.len()));
+            self.queued.set(self.queued.get() + d.len());
             self.sent.borrow_mut().push(d);
             Ok(())
         }
     }
+
+    const BIG: usize = 1 << 30;
 
     fn frame(len: usize) -> EncodedFrame {
         EncodedFrame { data: vec![7; len], keyframe: false }
@@ -526,23 +704,66 @@ mod tests {
     #[test]
     fn full_send_buffer_drops_rest_of_frame() {
         let one = proto::MAX_FRAG_PAYLOAD + 9;
-        let out = FakeOut { space: Cell::new(one * 2), sent: RefCell::new(vec![]) };
-        let r = send_frame(&out, 3, &frame(proto::MAX_FRAG_PAYLOAD * 5), &mut None).unwrap();
+        let out = FakeOut::new(one * 2);
+        let r = send_frame(&out, 3, &frame(proto::MAX_FRAG_PAYLOAD * 5), BIG, &mut None).unwrap();
         assert!(matches!(r, Sent::Partial));
         assert_eq!(out.sent.borrow().len(), 2);
 
-        let out = FakeOut { space: Cell::new(1 << 20), sent: RefCell::new(vec![]) };
-        let r = send_frame(&out, 4, &frame(proto::MAX_FRAG_PAYLOAD * 5), &mut None).unwrap();
+        let out = FakeOut::new(1 << 20);
+        let r = send_frame(&out, 4, &frame(proto::MAX_FRAG_PAYLOAD * 5), BIG, &mut None).unwrap();
         assert!(matches!(r, Sent::All));
         assert_eq!(out.sent.borrow().len(), 5);
     }
 
     #[test]
     fn filter_drops_individual_fragments() {
-        let out = FakeOut { space: Cell::new(1 << 20), sent: RefCell::new(vec![]) };
+        let out = FakeOut::new(1 << 20);
         let mut filter: Option<DatagramFilter> = Some(Box::new(|d: &[u8]| d[4] != 1));
-        let r = send_frame(&out, 0, &frame(proto::MAX_FRAG_PAYLOAD * 3), &mut filter).unwrap();
+        let r = send_frame(&out, 0, &frame(proto::MAX_FRAG_PAYLOAD * 3), BIG, &mut filter).unwrap();
         assert!(matches!(r, Sent::All));
         assert_eq!(out.sent.borrow().len(), 2);
+    }
+
+    #[test]
+    fn frames_over_the_latency_budget_are_dropped_not_queued() {
+        let budget = 10_000;
+        let out = FakeOut::new(1 << 20);
+        // A frame bigger than the budget still goes out whole on an empty queue.
+        let r = send_frame(&out, 0, &frame(25_000), budget, &mut None).unwrap();
+        assert!(matches!(r, Sent::All));
+        let after_first = out.sent.borrow().len();
+        // The queue is not draining: the next frames are dropped, nothing is queued.
+        for id in 1..5 {
+            let r = send_frame(&out, id, &frame(3_000), budget, &mut None).unwrap();
+            assert!(matches!(r, Sent::Partial));
+        }
+        assert_eq!(out.sent.borrow().len(), after_first);
+        assert_eq!(out.queued.get(), out.sent.borrow().iter().map(|d| d.len()).sum::<usize>());
+        // Once the queue drains below the budget, frames flow again.
+        out.queued.set(budget / 2);
+        let r = send_frame(&out, 5, &frame(3_000), budget, &mut None).unwrap();
+        assert!(matches!(r, Sent::All));
+    }
+
+    #[test]
+    fn budget_is_100ms_of_video_with_a_floor() {
+        assert_eq!(send_budget(20_000), 250_000);
+        assert_eq!(send_budget(8_000), 100_000);
+        assert_eq!(send_budget(1_000), MIN_SEND_BUDGET);
+    }
+
+    #[test]
+    fn force_key_once_then_retry_only_after_interval() {
+        let t0 = Instant::now();
+        let mut f = ForceKey { needed: false, last_forced: None };
+        assert!(!f.force_now(t0));
+        f.need();
+        assert!(f.force_now(t0));
+        assert!(!f.force_now(t0 + Duration::from_millis(50)), "no back-to-back force");
+        f.need(); // a repeated need while waiting does not restart forcing
+        assert!(!f.force_now(t0 + Duration::from_millis(60)));
+        assert!(f.force_now(t0 + FORCE_KEY_RETRY));
+        f.got_keyframe();
+        assert!(!f.force_now(t0 + Duration::from_secs(1)));
     }
 }
