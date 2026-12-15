@@ -1,8 +1,11 @@
 //! `remote.exe`: home screen, one-time approval dialog and session windows.
+//! `remote.exe --agent [--stop-handle <n>]`: the windowless host role.
 #![windows_subsystem = "windows"]
 
+mod agent;
 mod approve;
 mod hosts;
+mod hostside;
 mod logfile;
 mod render;
 mod state;
@@ -11,7 +14,7 @@ mod ui;
 use eframe::egui;
 use std::path::PathBuf;
 
-/// Timestamped line to `<data dir>\remote.log` and stderr (visible when stderr is
+/// Timestamped line to `<data dir>\remote.log` (agent: `agent.log`) and stderr (visible when stderr is
 /// redirected; the exe has no console).
 #[macro_export]
 macro_rules! log {
@@ -147,13 +150,24 @@ fn install_fonts(ctx: &egui::Context) {
     }
 }
 
+/// `--stop-handle <n>`: decimal event handle inherited from the service.
+fn stop_handle_arg(args: &[String]) -> Option<isize> {
+    let i = args.iter().position(|a| a == "--stop-handle")?;
+    args.get(i + 1)?.parse().ok()
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--agent") {
+        // No window, no UI single-instance mutex (the pipe name is the agent's guard).
+        std::process::exit(agent::run(stop_handle_arg(&args)));
+    }
     set_dpi_awareness();
     let dir = data_dir();
     if !single_instance(&dir) {
         return Ok(());
     }
-    logfile::init(&dir);
+    logfile::init(&dir, "remote.log");
     let store = match pairing::Store::open(&dir) {
         Ok(s) => s,
         Err(e) => {
@@ -207,8 +221,16 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::instance_mutex_name;
+    use super::{instance_mutex_name, stop_handle_arg};
     use std::path::Path;
+
+    #[test]
+    fn stop_handle_is_decimal() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "716"])), Some(716));
+        assert_eq!(stop_handle_arg(&args(&["remote", "--agent"])), None);
+        assert_eq!(stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "x"])), None);
+    }
 
     #[test]
     fn one_instance_per_data_folder() {

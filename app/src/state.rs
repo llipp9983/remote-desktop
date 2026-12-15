@@ -2,15 +2,16 @@
 //! it spawns work on the tokio runtime and receives results as [`AppEvent`]s
 //! (drained once per UI pass in [`AppState::poll`]).
 use crate::approve::UiApprover;
-use crate::hosts::{Admit, HostRegistry};
+use crate::hosts::HostRegistry;
+use crate::hostside::{self, HostSide};
 use crate::log;
+use control::NetState;
 use eframe::egui;
 use link::{ConnectError, Link, LinkConfig};
 use pairing::{Peer, Store};
-use proto::ByeReason;
 use proto::DeviceCode;
-use session::{DesktopSource, FrameSource, HostStop, ViewerSession};
-use signal::{default_brokers, MqttSignal, Signal};
+use session::ViewerSession;
+use signal::Signal;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -22,10 +23,6 @@ use uuid::Uuid;
 /// Online check cadence and per-probe limit.
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const SIGNAL_RETRY: Duration = Duration::from_secs(5);
-/// Host capture settings (display 0, 60 fps, 20 Mbps = "자동").
-const HOST_FPS: u32 = 60;
-const HOST_KBPS: u32 = 20_000;
 
 /// A first-registration request waiting for the user's answer.
 pub struct ApprovalRequest {
@@ -434,19 +431,16 @@ async fn net_main(
     hosts: Arc<Mutex<HostRegistry>>,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
-    mut code_rx: mpsc::UnboundedReceiver<()>,
+    code_rx: mpsc::UnboundedReceiver<()>,
     probe_now: Arc<Notify>,
 ) {
     let cfg = LinkConfig::default();
-    let signal: Arc<dyn Signal> = loop {
-        match MqttSignal::connect(&default_brokers()).await {
-            Ok(s) => break s,
-            Err(e) => {
-                send(&tx, &ctx, AppEvent::SignalError(e.to_string()));
-                tokio::time::sleep(SIGNAL_RETRY).await;
-            }
+    let signal = hostside::connect_signal(|state| {
+        if let NetState::Offline(e) = state {
+            send(&tx, &ctx, AppEvent::SignalError(e));
         }
-    };
+    })
+    .await;
     send(
         &tx,
         &ctx,
@@ -467,123 +461,16 @@ async fn net_main(
         tx: tx.clone(),
         ctx: ctx.clone(),
     });
-    let mut host = link::host_listen(store.clone(), signal, approver, cfg).await;
-    log!("host: listening");
-    loop {
-        tokio::select! {
-            l = host.incoming().recv() => match l {
-                Some(l) => admit_host_session(l, &store, &hosts, &tx, &ctx),
-                None => return,
-            },
-            c = code_rx.recv() => match c {
-                Some(()) => host.code_changed(),
-                None => return,
-            },
-        }
-    }
-}
-
-/// Decides whether an incoming connection gets a session: the device must still be
-/// trusted (it may have been removed while connecting), one session per device (a
-/// reconnect replaces the old one), at most [`crate::hosts::MAX_HOST_SESSIONS`].
-fn admit_host_session(
-    link: Link,
-    store: &Mutex<Store>,
-    hosts: &Arc<Mutex<HostRegistry>>,
-    tx: &Sender<AppEvent>,
-    ctx: &egui::Context,
-) {
-    let (peer, name) = (link.peer_id, link.peer_name.clone());
-    // Check trust while holding the registry: `remove_trusted` drops the store entry
-    // before it revokes, so either we see the removal here or the revoke sees this
-    // session. (Lock order: hosts, then store; nothing takes them the other way.)
-    let admitted = {
-        let mut reg = hosts.lock().unwrap();
-        if store.lock().unwrap().find_trusted(&peer).is_none() {
-            None
-        } else {
-            Some(reg.admit(peer, &name))
-        }
-    };
-    let Some(admitted) = admitted else {
-        log!("host: '{name}' ({peer}) is no longer trusted; refused");
-        tokio::spawn(session::reject(link, ByeReason::NotTrusted));
-        return;
-    };
-    match admitted {
-        Admit::Accepted { id, stop } => {
-            send(tx, ctx, AppEvent::HostsChanged);
-            tokio::spawn(host_session(
-                link,
-                id,
-                stop,
-                hosts.clone(),
-                tx.clone(),
-                ctx.clone(),
-            ));
-        }
-        Admit::Full => {
-            log!(
-                "host: '{name}' ({peer}) refused: already {} viewers",
-                crate::hosts::MAX_HOST_SESSIONS
-            );
-            tokio::spawn(session::reject(link, ByeReason::Error));
-        }
-        Admit::Closed => {
-            tokio::spawn(session::reject(link, ByeReason::User));
-        }
-    }
-}
-
-/// One admitted connection: capture display 0 and inject the viewer's input
-/// until either side ends it.
-async fn host_session(
-    link: Link,
-    id: u64,
-    stop: HostStop,
-    hosts: Arc<Mutex<HostRegistry>>,
-    tx: Sender<AppEvent>,
-    ctx: egui::Context,
-) {
-    log!("host: '{}' ({}) connected", link.peer_name, link.peer_id);
-    host_session_inner(link, stop).await;
-    hosts.lock().unwrap().finish(id);
-    send(&tx, &ctx, AppEvent::HostsChanged);
-}
-
-async fn host_session_inner(link: Link, stop: HostStop) {
-    let src = tokio::task::spawn_blocking(|| DesktopSource::new(0, HOST_FPS, HOST_KBPS)).await;
-    let src = match src {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            log!("host: capture failed: {e}");
-            link.conn
-                .close(session::CLOSE_ERROR.into(), b"capture failed");
-            return;
-        }
-        Err(e) => {
-            log!("host: capture task failed: {e}");
-            link.conn
-                .close(session::CLOSE_ERROR.into(), b"capture failed");
-            return;
-        }
-    };
-    let rect = src.desktop_rect().unwrap_or(input::Rect {
-        x: 0,
-        y: 0,
-        w: src.size().0 as i32,
-        h: src.size().1 as i32,
+    let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        send(&tx, &ctx, AppEvent::HostsChanged);
     });
-    let injector = input::Injector::new(rect);
-    let name = link.peer_name.clone();
-    let r = session::run_host(link, Box::new(src), Box::new(injector), stop.clone()).await;
-    match r {
-        Ok(()) if stop.reason() == Some(ByeReason::NotTrusted) => {
-            log!("host: session with '{name}' ended (device removed)")
-        }
-        Ok(()) => log!("host: session with '{name}' ended"),
-        Err(e) => log!("host: session with '{name}' failed: {e}"),
-    }
+    let side = HostSide {
+        store,
+        hosts,
+        on_change,
+        sas: false,
+    };
+    hostside::serve(side, signal, approver, cfg, code_rx).await;
 }
 
 async fn probe_loop(

@@ -1,13 +1,13 @@
-//! `<data dir>\remote.log`: every `log!` line is appended there (and written to
-//! stderr). When the file passes [`MAX_LOG_BYTES`] it becomes `remote.log.1`
-//! (replacing the previous one) and a new file is started.
+//! `<data dir>\<file>` (`remote.log` for the UI, `agent.log` for the agent): every
+//! `log!` line is appended there (and written to stderr). When the file passes
+//! [`MAX_LOG_BYTES`] it becomes `<file>.1` (replacing the previous one) and a new
+//! file is started.
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
-const FILE_NAME: &str = "remote.log";
 
 pub struct LogFile {
     path: PathBuf,
@@ -17,9 +17,9 @@ pub struct LogFile {
 }
 
 impl LogFile {
-    pub fn open(dir: &Path, max: u64) -> std::io::Result<LogFile> {
+    pub fn open(dir: &Path, file_name: &str, max: u64) -> std::io::Result<LogFile> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(FILE_NAME);
+        let path = dir.join(file_name);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let size = file.metadata()?.len();
         let mut f = LogFile {
@@ -35,7 +35,9 @@ impl LogFile {
     }
 
     fn rotate(&mut self) -> std::io::Result<()> {
-        let old = self.path.with_extension("log.1");
+        let mut old = self.path.as_os_str().to_owned();
+        old.push(".1");
+        let old = PathBuf::from(old);
         let _ = std::fs::remove_file(&old);
         std::fs::rename(&self.path, &old)?;
         self.file = OpenOptions::new()
@@ -58,9 +60,9 @@ impl LogFile {
 
 static LOG: Mutex<Option<LogFile>> = Mutex::new(None);
 
-/// Starts file logging in `dir` (best effort: on failure only stderr is used).
-pub fn init(dir: &Path) {
-    if let Ok(f) = LogFile::open(dir, MAX_LOG_BYTES) {
+/// Starts file logging to `dir\file_name` (best effort: on failure only stderr is used).
+pub fn init(dir: &Path, file_name: &str) {
+    if let Ok(f) = LogFile::open(dir, file_name, MAX_LOG_BYTES) {
         *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 }
@@ -80,7 +82,7 @@ mod tests {
     #[test]
     fn rotates_once_past_the_cap() {
         let dir = std::env::temp_dir().join(format!("remote-log-{}", uuid::Uuid::new_v4()));
-        let mut f = LogFile::open(&dir, 100).unwrap();
+        let mut f = LogFile::open(&dir, "remote.log", 100).unwrap();
         for i in 0..10 {
             f.write_line(&format!("line {i:02} ........"));
         }

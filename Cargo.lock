@@ -87,6 +87,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytemuck",
+ "control",
+ "desktop",
  "eframe",
  "egui-wgpu",
  "embed-resource",
@@ -97,6 +99,7 @@ dependencies = [
  "proto",
  "session",
  "signal",
+ "tempfile",
  "tokio",
  "uuid",
  "windows 0.101.0",
