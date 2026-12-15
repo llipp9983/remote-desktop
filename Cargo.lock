@@ -4434,9 +4434,15 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 name = "xfer"
 version = "0.1.0"
 dependencies = [
+ "link",
  "proto",
+ "quinn",
  "rand 0.8.8",
+ "serde",
+ "session",
  "tempfile",
+ "tokio",
+ "tokio-util",
  "windows 0.101.0",
 ]
 

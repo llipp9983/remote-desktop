@@ -6,7 +6,15 @@ edition = "2021"
 [dependencies]
 proto = { path = "../proto" }
 rand.workspace = true
+serde.workspace = true
+tokio = { version = "1", features = ["io-util", "fs", "sync", "time", "macros", "rt"] }
+tokio-util = "0.7"
+# Same features as `session` (ring only: aws-lc-rs cannot build under the non-ASCII path).
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+link = { path = "../link", features = ["testutil"] }
+session = { path = "../session" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

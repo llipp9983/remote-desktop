@@ -167,17 +167,35 @@ fn mtime_ms(meta: &fs::Metadata) -> i64 {
     }
 }
 
-fn too_many(max: u32) -> io::Error {
-    // "100,000": thousands separated by commas.
-    let digits = max.to_string();
-    let mut grouped = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push(',');
+/// The error inside the `io::Error` [`walk`] returns when there are more
+/// than `max_entries` entries; its text is the one the viewer shows.
+#[derive(Debug)]
+pub(crate) struct TooManyEntries(u32);
+
+impl std::fmt::Display for TooManyEntries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // "100,000": thousands separated by commas.
+        let digits = self.0.to_string();
+        let mut grouped = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                grouped.push(',');
+            }
+            grouped.push(c);
         }
-        grouped.push(c);
+        write!(f, "파일이 너무 많습니다 (최대 {grouped}개)")
     }
-    io::Error::other(format!("파일이 너무 많습니다 (최대 {grouped}개)"))
+}
+
+impl std::error::Error for TooManyEntries {}
+
+fn too_many(max: u32) -> io::Error {
+    io::Error::other(TooManyEntries(max))
+}
+
+/// Whether `e` is [`walk`]'s "too many entries" error.
+pub(crate) fn is_too_many(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<TooManyEntries>())
 }
 
 #[cfg(test)]
@@ -362,5 +380,7 @@ mod tests {
     #[test]
     fn too_many_message_matches_plan() {
         assert_eq!(super::too_many(100_000).to_string(), "파일이 너무 많습니다 (최대 100,000개)");
+        assert!(super::is_too_many(&super::too_many(1)));
+        assert!(!super::is_too_many(&io::Error::other("x")));
     }
 }
