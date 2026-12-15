@@ -12,8 +12,9 @@ use media::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, 
 use media::{EncodedFrame, Encoder, Gpu, Nv12Converter};
 use proto::{Control, InputEvent};
 use session::{
-    read_control, run_host, run_host_filtered, write_control, CancellationToken, DesktopSource,
-    EndReason, FrameSource, InputSink, SessionError, SourceEvent, ViewerSession,
+    read_control, reject, run_host, run_host_filtered, write_control, CancellationToken,
+    DesktopSource, EndReason, FrameSource, HostStop, InputSink, SessionError, SourceEvent,
+    ViewerSession,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -580,4 +581,37 @@ async fn aborted_host_still_releases_keys_and_stops_thread() {
         "encode thread still running 500 ms after abort"
     );
     drop(v);
+}
+
+/// Removing the viewer's registration ends its live session with `Bye{NotTrusted}`;
+/// the viewer reports `Revoked`.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_stop_tells_viewer_revoked() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let stop = HostStop::new();
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let task = tokio::spawn(run_host(
+        host,
+        Box::new(IdleSource { dropped }),
+        Box::new(RecordingSink(Recorder::default())),
+        stop.clone(),
+    ));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(viewer.end_reason(), None);
+    stop.cancel_with(proto::ByeReason::NotTrusted);
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+    assert!(wait_until(Duration::from_secs(1), || viewer.end_reason().is_some()).await);
+    assert_eq!(viewer.end_reason(), Some(EndReason::Revoked));
+}
+
+/// A connection the host will not serve (session limit) gets `Bye{Error}`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_link_tells_viewer_host_error() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let rejecting = tokio::spawn(reject(host, proto::ByeReason::Error));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), rejecting).await.unwrap().unwrap();
+    assert!(wait_until(Duration::from_secs(1), || viewer.end_reason().is_some()).await);
+    assert_eq!(viewer.end_reason(), Some(EndReason::HostError));
 }

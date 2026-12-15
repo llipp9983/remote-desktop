@@ -1,7 +1,7 @@
 //! Host side: the session loop and the desktop frame source.
 use crate::{
     read_control, write_control, FrameSource, InputSink, Result, SessionError, SourceEvent,
-    CLOSE_ERROR, CLOSE_NORMAL,
+    CLOSE_ERROR, CLOSE_NORMAL, CLOSE_NOT_TRUSTED,
 };
 use bytes::Bytes;
 use input::Rect;
@@ -11,7 +11,7 @@ use media::{CaptureResult, Capturer, EncodedFrame, Encoder, Gpu, MediaError, Nv1
 use proto::{fragment, ByeReason, Control};
 use quinn::SendDatagramError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -40,6 +40,78 @@ const BYE_LINGER: Duration = Duration::from_millis(200);
 /// Encoded frames waiting for the network side. Small on purpose: when the network
 /// side falls behind, frames are dropped (and a keyframe forced), never queued.
 const FRAME_QUEUE: usize = 2;
+
+/// Ends a host session from outside, with the reason the viewer is told.
+/// Cloning shares it; `From<CancellationToken>` gives one that says `User`.
+#[derive(Clone, Debug, Default)]
+pub struct HostStop {
+    token: CancellationToken,
+    reason: Arc<Mutex<Option<ByeReason>>>,
+}
+
+impl HostStop {
+    pub fn new() -> HostStop {
+        HostStop::default()
+    }
+
+    /// Ends the session with `Bye{User}`.
+    pub fn cancel(&self) {
+        self.cancel_with(ByeReason::User);
+    }
+
+    /// Ends the session with `Bye{reason}` (the first reason given wins).
+    pub fn cancel_with(&self, reason: ByeReason) {
+        self.reason.lock().unwrap().get_or_insert(reason);
+        self.token.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await
+    }
+
+    /// The reason given to `cancel_with` (`User` if cancelled through the token).
+    fn reason(&self) -> ByeReason {
+        self.reason.lock().unwrap().unwrap_or(ByeReason::User)
+    }
+}
+
+impl From<CancellationToken> for HostStop {
+    fn from(token: CancellationToken) -> HostStop {
+        HostStop { token, reason: Arc::default() }
+    }
+}
+
+fn close_code(bye: Option<ByeReason>, ok: bool) -> u32 {
+    match bye {
+        Some(ByeReason::NotTrusted) => CLOSE_NOT_TRUSTED,
+        _ if ok => CLOSE_NORMAL,
+        _ => CLOSE_ERROR,
+    }
+}
+
+/// Turns a connection away without a session: waits (briefly) for the viewer's
+/// control stream, says `Bye{reason}` and closes. Used when the host will not serve
+/// it (session limit, registration removed meanwhile).
+pub async fn reject(link: Link, reason: ByeReason) {
+    let conn = link.conn;
+    let said = tokio::time::timeout(HELLO_TIMEOUT, async {
+        let (mut send, _recv) = conn.accept_bi().await.ok()?;
+        write_control(&mut send, &Control::Bye { reason }).await.ok()?;
+        _ = send.finish();
+        _ = tokio::time::timeout(BYE_LINGER, send.stopped()).await;
+        Some(())
+    })
+    .await;
+    if said.is_err() {
+        eprintln!("session: rejected viewer opened no control stream");
+    }
+    let ok = !matches!(reason, ByeReason::Error);
+    conn.close(close_code(Some(reason), ok).into(), b"bye");
+}
 
 /// Test hook: called with every datagram before it is sent; `false` drops it (as if
 /// the network lost it).
@@ -278,7 +350,8 @@ impl Drop for HostGuard {
 /// sends `VideoConfig`, then streams frames from `source` (on a dedicated OS thread)
 /// as datagrams and feeds `Input` to `sink`.
 ///
-/// Cancelling `stop` sends `Bye{User}` and ends the session with `Ok(())`. A
+/// Cancelling `stop` sends `Bye{User}` (or the reason given to
+/// [`HostStop::cancel_with`]) and ends the session with `Ok(())`. A
 /// disconnect or the viewer's `Bye` is `Ok(())` too; a source failure sends
 /// `Bye{Error}` and returns the error. However it ends (also if this future is
 /// dropped or aborted), `sink.release_all()` is called and the encoding thread
@@ -287,9 +360,9 @@ pub async fn run_host(
     link: Link,
     source: Box<dyn FrameSource>,
     sink: Box<dyn InputSink>,
-    stop: CancellationToken,
+    stop: impl Into<HostStop>,
 ) -> Result<()> {
-    run_host_filtered(link, source, sink, stop, None).await
+    run_host_filtered(link, source, sink, stop.into(), None).await
 }
 
 /// [`run_host`] with a datagram filter (tests simulate loss with it).
@@ -298,9 +371,10 @@ pub async fn run_host_filtered(
     link: Link,
     source: Box<dyn FrameSource>,
     sink: Box<dyn InputSink>,
-    stop: CancellationToken,
+    stop: impl Into<HostStop>,
     mut filter: Option<DatagramFilter>,
 ) -> Result<()> {
+    let stop: HostStop = stop.into();
     let conn = link.conn;
     let mut guard = HostGuard { sink, shared: None, encoder: None, done: false };
     let lost = |e: &dyn std::fmt::Display| SessionError::Connection(e.to_string());
@@ -314,7 +388,7 @@ pub async fn run_host_filtered(
     let (mut send, mut recv) = tokio::select! {
         r = hello => r.map_err(|_| SessionError::Connection("viewer sent no Hello".into()))??,
         _ = stop.cancelled() => {
-            conn.close(CLOSE_NORMAL.into(), b"bye");
+            conn.close(close_code(Some(stop.reason()), true).into(), b"bye");
             guard.sink.release_all();
             guard.finish().await;
             return Ok(());
@@ -361,7 +435,7 @@ pub async fn run_host_filtered(
     // `Some(reason)` = we end the session and tell the viewer why.
     let (result, bye): (Result<()>, Option<ByeReason>) = loop {
         tokio::select! {
-            _ = stop.cancelled() => break (Ok(()), Some(ByeReason::User)),
+            _ = stop.cancelled() => break (Ok(()), Some(stop.reason())),
             ev = ev_rx.recv() => match ev {
                 Some(HostEvent::Frame(f)) => {
                     if !gate.admit(f.keyframe) {
@@ -428,8 +502,7 @@ pub async fn run_host_filtered(
     } else {
         _ = send.finish();
     }
-    let code = if result.is_ok() { CLOSE_NORMAL } else { CLOSE_ERROR };
-    conn.close(code.into(), b"bye");
+    conn.close(close_code(bye, result.is_ok()).into(), b"bye");
     guard.finish().await;
     result
 }
@@ -450,6 +523,17 @@ impl Drop for AbortOnDrop {
 const CAPTURE_WAIT_MS: u32 = 10;
 /// Retry interval for rebuilding the pipeline after a device loss.
 pub const REBUILD_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Capture wait for one `next` call: the usual [`CAPTURE_WAIT_MS`], but while an
+/// image is held only until its frame slot opens (rounded up to whole ms), so the
+/// held frame is not delayed by up to a full extra wait.
+fn capture_wait_ms(holding: bool, until_slot: Duration) -> u32 {
+    if !holding {
+        return CAPTURE_WAIT_MS;
+    }
+    let ms = until_slot.as_micros().div_ceil(1000) as u32;
+    ms.min(CAPTURE_WAIT_MS)
+}
 
 struct Pipeline {
     // Field order = drop order: encoder and converter before the device.
@@ -548,8 +632,14 @@ impl DesktopSource {
     }
 
     fn slot_open(&self) -> bool {
+        self.until_slot().is_zero()
+    }
+
+    /// Time until the next frame slot opens (zero = open now).
+    fn until_slot(&self) -> Duration {
         let interval = Duration::from_secs(1) / self.fps;
-        self.last_encode.is_none_or(|t| t.elapsed() >= interval)
+        self.last_encode
+            .map_or(Duration::ZERO, |t| interval.saturating_sub(t.elapsed()))
     }
 
     fn encode(&mut self, tex: &ID3D11Texture2D) -> Result<Option<EncodedFrame>, MediaError> {
@@ -569,12 +659,21 @@ impl DesktopSource {
     }
 
     fn step(&mut self) -> Result<SourceEvent, MediaError> {
+        // A held image goes out as soon as its slot opens, not after a full capture wait.
+        if self.held.is_some() && self.slot_open() {
+            let tex = self.held.take().expect("held");
+            return Ok(match self.encode(&tex)? {
+                Some(f) => SourceEvent::Encoded(f),
+                None => SourceEvent::Idle,
+            });
+        }
+        let wait = capture_wait_ms(self.held.is_some(), self.until_slot());
         let captured = self
             .pipe
             .as_mut()
             .expect("pipeline present")
             .cap
-            .next_frame(CAPTURE_WAIT_MS)?;
+            .next_frame(wait)?;
         let encoded = match captured {
             CaptureResult::Frame(tex) => {
                 if self.slot_open() {
@@ -750,6 +849,15 @@ mod tests {
         assert_eq!(send_budget(20_000), 250_000);
         assert_eq!(send_budget(8_000), 100_000);
         assert_eq!(send_budget(1_000), MIN_SEND_BUDGET);
+    }
+
+    #[test]
+    fn held_frame_waits_only_until_its_slot() {
+        assert_eq!(capture_wait_ms(false, Duration::from_millis(3)), CAPTURE_WAIT_MS);
+        assert_eq!(capture_wait_ms(true, Duration::from_millis(3)), 3);
+        assert_eq!(capture_wait_ms(true, Duration::from_micros(2_100)), 3);
+        assert_eq!(capture_wait_ms(true, Duration::from_millis(40)), CAPTURE_WAIT_MS);
+        assert_eq!(capture_wait_ms(true, Duration::ZERO), 0);
     }
 
     #[test]

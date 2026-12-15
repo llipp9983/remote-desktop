@@ -1,6 +1,6 @@
 //! Viewer side: receives datagrams, reassembles and decodes frames (decoding on a
 //! dedicated thread), and sends input, keyframe requests and pings upstream.
-use crate::{read_control, write_control, Result, SessionError, CLOSE_NORMAL};
+use crate::{read_control, write_control, Result, SessionError, CLOSE_NORMAL, CLOSE_NOT_TRUSTED};
 use link::Link;
 use media::{Decoder, Nv12Frame};
 use proto::{ByeReason, Control, InputEvent, Reassembler};
@@ -19,7 +19,10 @@ pub const PING_INTERVAL: Duration = Duration::from_millis(500);
 const STATS_WINDOW: Duration = Duration::from_secs(1);
 /// Complete frames waiting for the decoder. If it falls this far behind, frames
 /// are dropped until a keyframe (requested at once) instead of queueing.
-const DECODE_QUEUE: usize = 4;
+const DECODE_QUEUE: usize = 2;
+/// After this many decode errors in a row the decoder is recreated (and a keyframe
+/// requested): a wedged MF decoder does not recover on its own.
+pub const DECODER_REBUILD_AFTER: u32 = 5;
 /// How long `close` waits for the `Bye` to be delivered before closing.
 const BYE_LINGER: Duration = Duration::from_millis(200);
 
@@ -32,6 +35,8 @@ pub enum EndReason {
     HostError,
     /// The connection was lost without a `Bye` (network, host crash, timeout).
     NetworkLost,
+    /// The host removed this device's registration (reconnecting needs the code).
+    Revoked,
 }
 
 /// `bye`: the host's `Bye`, if one arrived; `close`: how the connection closed.
@@ -40,7 +45,11 @@ fn classify(bye: Option<ByeReason>, close: Option<&quinn::ConnectionError>) -> E
     use quinn::ConnectionError as E;
     match (bye, close) {
         (Some(ByeReason::Error), _) => EndReason::HostError,
-        (Some(_), _) => EndReason::HostClosed,
+        (Some(ByeReason::NotTrusted), _) => EndReason::Revoked,
+        (Some(ByeReason::User), _) => EndReason::HostClosed,
+        (None, Some(E::ApplicationClosed(c))) if c.error_code == CLOSE_NOT_TRUSTED.into() => {
+            EndReason::Revoked
+        }
         (None, Some(E::ApplicationClosed(c))) if c.error_code == CLOSE_NORMAL.into() => {
             EndReason::HostClosed
         }
@@ -320,11 +329,34 @@ async fn recv_loop(
     conn.close(CLOSE_NORMAL.into(), b"bye");
 }
 
+/// Counts decode errors in a row; says when to rebuild the decoder.
+#[derive(Debug, Default)]
+struct DecodeErrors {
+    in_a_row: u32,
+}
+
+impl DecodeErrors {
+    fn ok(&mut self) {
+        self.in_a_row = 0;
+    }
+    /// Records a failure; `true` = recreate the decoder now (the count restarts).
+    fn failed(&mut self) -> bool {
+        self.in_a_row += 1;
+        if self.in_a_row >= DECODER_REBUILD_AFTER {
+            self.in_a_row = 0;
+            return true;
+        }
+        false
+    }
+}
+
 fn decode_loop(mut dec: Decoder, rx: Receiver<Vec<u8>>, shared: Arc<Shared>, out: mpsc::UnboundedSender<Out>) {
     let mut last_request: Option<Instant> = None;
+    let mut errors = DecodeErrors::default();
     while let Ok(data) = rx.recv() {
         match dec.decode(&data) {
             Ok(Some(f)) => {
+                errors.ok();
                 *shared.latest.lock().unwrap() = Some(Arc::new(f));
                 shared.stats.lock().unwrap().add_frame();
                 let cb = shared.on_frame.lock().unwrap().clone();
@@ -332,10 +364,21 @@ fn decode_loop(mut dec: Decoder, rx: Receiver<Vec<u8>>, shared: Arc<Shared>, out
                     cb();
                 }
             }
-            Ok(None) => {}
+            Ok(None) => errors.ok(),
             Err(e) => {
                 eprintln!("session: decode failed: {e}");
-                if last_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
+                let rebuild = errors.failed();
+                if rebuild {
+                    match Decoder::new() {
+                        Ok(d) => {
+                            eprintln!("session: decoder recreated after {DECODER_REBUILD_AFTER} errors");
+                            dec = d;
+                        }
+                        Err(e) => eprintln!("session: decoder rebuild failed: {e}"),
+                    }
+                }
+                // A fresh decoder needs a keyframe at once; otherwise rate-limited.
+                if rebuild || last_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
                     last_request = Some(Instant::now());
                     _ = out.send(Out::Msg(Control::RequestKeyframe));
                 }
@@ -373,6 +416,25 @@ mod tests {
         assert_eq!(classify(None, Some(&app(crate::CLOSE_ERROR))), EndReason::HostError);
         assert_eq!(classify(None, Some(&ConnectionError::TimedOut)), EndReason::NetworkLost);
         assert_eq!(classify(None, None), EndReason::NetworkLost);
+        assert_eq!(classify(Some(ByeReason::NotTrusted), Some(&app(2))), EndReason::Revoked);
+        assert_eq!(classify(None, Some(&app(crate::CLOSE_NOT_TRUSTED))), EndReason::Revoked);
+    }
+
+    #[test]
+    fn decoder_rebuilt_after_five_errors_in_a_row() {
+        let mut e = DecodeErrors::default();
+        for _ in 0..4 {
+            assert!(!e.failed());
+        }
+        e.ok(); // a good frame resets the run
+        for _ in 0..4 {
+            assert!(!e.failed());
+        }
+        assert!(e.failed(), "fifth error in a row rebuilds");
+        for _ in 0..4 {
+            assert!(!e.failed(), "count restarts after a rebuild");
+        }
+        assert!(e.failed());
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub fn end_text(r: EndReason) -> &'static str {
         EndReason::HostClosed => "상대 컴퓨터에서 연결을 끊었습니다",
         EndReason::HostError => "상대 컴퓨터에서 오류가 발생했습니다",
         EndReason::NetworkLost => "연결이 끊어졌습니다",
+        EndReason::Revoked => "이 컴퓨터에서 등록이 해제되었습니다. 코드로 다시 연결하세요",
     }
 }
 
@@ -608,5 +609,9 @@ mod tests {
             "상대 컴퓨터에서 오류가 발생했습니다"
         );
         assert_eq!(end_text(EndReason::NetworkLost), "연결이 끊어졌습니다");
+        assert_eq!(
+            end_text(EndReason::Revoked),
+            "이 컴퓨터에서 등록이 해제되었습니다. 코드로 다시 연결하세요"
+        );
     }
 }

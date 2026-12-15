@@ -12,11 +12,14 @@
 //!   first frame sent is a keyframe (the viewer's `Reassembler` relies on it).
 //! * **End**: whoever ends the session says `Bye`, finishes its send stream, waits
 //!   briefly for it to be acknowledged, then closes the connection with
-//!   [`CLOSE_NORMAL`] (or [`CLOSE_ERROR`] when the host failed).
+//!   [`CLOSE_NORMAL`] (or [`CLOSE_ERROR`] when the host failed, or
+//!   [`CLOSE_NOT_TRUSTED`] when the host removed the viewer's registration).
 pub mod host;
 pub mod viewer;
 
-pub use host::{run_host, run_host_filtered, send_budget, DatagramFilter, DesktopSource};
+pub use host::{
+    reject, run_host, run_host_filtered, send_budget, DatagramFilter, DesktopSource, HostStop,
+};
 pub use tokio_util::sync::CancellationToken;
 pub use viewer::{EndReason, Stats, ViewerSession};
 
@@ -28,7 +31,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// QUIC application close code: normal end.
 pub const CLOSE_NORMAL: u32 = 0;
 /// QUIC application close code: the host ended because of an error.
-pub const CLOSE_ERROR: u32 = 1;
+pub const CLOSE_ERROR: u32 = link::CLOSE_ERROR;
+/// QUIC application close code: the host removed the viewer's registration.
+pub const CLOSE_NOT_TRUSTED: u32 = 2;
 
 /// Largest control message accepted on the stream.
 pub const MAX_CONTROL_LEN: usize = 64 * 1024;
