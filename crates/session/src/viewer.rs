@@ -254,6 +254,12 @@ impl ViewerSession {
         self.streams.peer_features()
     }
 
+    /// The host's `Features` may still arrive (see
+    /// [`Streams::peer_features_pending`]).
+    pub fn peer_features_pending(&self) -> bool {
+        self.streams.peer_features_pending()
+    }
+
     /// The newest decoded frame (only the newest is kept).
     pub fn latest_frame(&self) -> Option<Arc<Nv12Frame>> {
         self.shared.latest.lock().unwrap().clone()

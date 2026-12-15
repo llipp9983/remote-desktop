@@ -2,10 +2,14 @@
 //! rest wait; finished and cancelled rows fade after a few seconds, failed rows
 //! stay until dismissed. [`Row`] is what the progress panel shows.
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xfer::{fmt_bytes, CancellationToken, Progress, PushError, SpeedMeter};
+
+/// A running send that has not begun sending yet (listing the files, opening
+/// its stream). Controller-added wording.
+const PREPARING: &str = "준비 중…";
 
 /// How long a finished or cancelled row stays in the panel.
 const FADE: Duration = Duration::from_secs(5);
@@ -28,6 +32,8 @@ pub struct Job {
     pub state: JobState,
     pub progress: Arc<Progress>,
     pub cancel: CancellationToken,
+    /// Set by the send's task once it begins sending (planned, stream open).
+    pub started: Arc<AtomicBool>,
     speed: SpeedMeter,
     pub ended_at: Option<Instant>,
 }
@@ -85,6 +91,7 @@ impl Transfers {
             },
             progress: Arc::new(Progress::default()),
             cancel: CancellationToken::new(),
+            started: Arc::new(AtomicBool::new(false)),
             speed: SpeedMeter::new(),
             ended_at: None,
         };
@@ -112,6 +119,28 @@ impl Transfers {
             .iter()
             .find(|j| j.state == JobState::Running)
             .map(|j| j.id)
+    }
+
+    /// The flag a send's task sets when it begins sending (until then its
+    /// row reads [`PREPARING`]).
+    pub fn started_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        self.jobs
+            .iter()
+            .find(|j| j.id == id)
+            .map(|j| j.started.clone())
+    }
+
+    /// A send failed for a reason that is not a [`PushError`] (`text` is shown);
+    /// after a cancel was asked for it counts as cancelled.
+    pub fn fail(&mut self, id: u64, text: &str) {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        job.state = match job.cancel.is_cancelled() {
+            true => JobState::Cancelled,
+            false => JobState::Failed(text.to_string()),
+        };
+        job.ended_at = Some(Instant::now());
     }
 
     /// A send ended. An error after its cancel was asked for counts as cancelled.
@@ -176,6 +205,9 @@ impl Transfers {
             .map(|j| {
                 let (text, fraction) = match &j.state {
                     JobState::Waiting => (format!("대기 중: {}", j.label), None),
+                    JobState::Running if !j.started.load(Ordering::Relaxed) => {
+                        (format!("보내는 중: {} — {PREPARING}", j.label), Some(0.0))
+                    }
                     JobState::Running => {
                         let done = j.progress.done.load(Ordering::Relaxed);
                         let total = j.progress.total.load(Ordering::Relaxed);
@@ -249,6 +281,7 @@ mod tests {
     fn running_row_text() {
         let mut t = Transfers::default();
         let (a, progress, _) = t.add("a.txt".into());
+        t.started_flag(a).unwrap().store(true, Ordering::Relaxed);
         const MIB: u64 = 1 << 20;
         progress.total.store(200 * MIB, Ordering::Relaxed);
         // 12.3 MB (12_897_485 B) in the last second.
@@ -274,9 +307,35 @@ mod tests {
     #[test]
     fn running_row_with_nothing_to_count_is_full() {
         let mut t = Transfers::default();
-        t.add("빈 폴더".into());
+        let (a, ..) = t.add("빈 폴더".into());
+        t.started_flag(a).unwrap().store(true, Ordering::Relaxed);
         let rows = t.rows(Instant::now());
         assert_eq!(rows[0].fraction, Some(1.0));
+        assert_eq!(rows[0].text, "보내는 중: 빈 폴더 — 100% · 0 B/s");
+    }
+
+    #[test]
+    fn running_row_before_it_begins_is_preparing() {
+        let mut t = Transfers::default();
+        let (a, ..) = t.add("사진".into());
+        let rows = t.rows(Instant::now());
+        assert_eq!(rows[0].text, "보내는 중: 사진 — 준비 중…");
+        assert_eq!(rows[0].fraction, Some(0.0));
+        assert!(rows[0].can_cancel);
+        t.started_flag(a).unwrap().store(true, Ordering::Relaxed);
+        assert!(t.rows(Instant::now())[0].text.contains("100%"));
+    }
+
+    #[test]
+    fn failed_with_text() {
+        let mut t = Transfers::default();
+        let (a, ..) = t.add("a.txt".into());
+        t.fail(a, "안 됨");
+        assert_eq!(t.rows(Instant::now())[0].text, "보내지 못함: a.txt — 안 됨");
+        let (b, ..) = t.add("b.txt".into());
+        t.cancel(b);
+        t.fail(b, "안 됨");
+        assert_eq!(t.rows(Instant::now())[1].text, "취소했습니다: b.txt");
     }
 
     #[test]

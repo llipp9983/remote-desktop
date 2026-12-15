@@ -85,6 +85,12 @@ impl Streams {
         }
     }
 
+    /// It is not settled yet whether the peer announces `Features` (session
+    /// start); `false` once its bits are known or none is coming.
+    pub fn peer_features_pending(&self) -> bool {
+        *self.peer.borrow() == Peer::Pending
+    }
+
     /// Waits (at most `timeout`, less if the connection closes) until it is
     /// settled whether the peer announces `Features`; returns its bits, 0 if it
     /// announces none or nothing was settled in time.

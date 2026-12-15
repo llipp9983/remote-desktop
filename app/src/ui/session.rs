@@ -108,6 +108,30 @@ pub fn send_enabled(peer_features: Option<u32>) -> (bool, Option<&'static str>) 
     }
 }
 
+/// [`send_enabled`], but while it is not settled yet whether the host
+/// announces `Features` (session start) the button is just off, with no
+/// tooltip: nothing is known yet.
+pub fn send_button(pending: bool, peer_features: Option<u32>) -> (bool, Option<&'static str>) {
+    match pending {
+        true => (false, None),
+        false => send_enabled(peer_features),
+    }
+}
+
+/// How a send ended without a [`PushError`] of its own.
+#[derive(Debug)]
+enum SendFail {
+    Push(PushError),
+    /// The host does not take pushes (its `Features` lack them).
+    Unsupported,
+}
+
+impl From<PushError> for SendFail {
+    fn from(e: PushError) -> SendFail {
+        SendFail::Push(e)
+    }
+}
+
 pub fn end_text(r: EndReason) -> &'static str {
     match r {
         EndReason::HostClosed => "상대 컴퓨터에서 연결을 끊었습니다",
@@ -136,6 +160,8 @@ pub struct SessionWindow {
 /// A send that was added but not started yet.
 struct PendingSend {
     paths: Vec<PathBuf>,
+    /// Set when the push begins (see `Transfers::started_flag`).
+    started: Arc<AtomicBool>,
     progress: Arc<Progress>,
     cancel: CancellationToken,
 }
@@ -150,8 +176,8 @@ struct Inner {
     transfers: Transfers,
     pending: HashMap<u64, PendingSend>,
     /// Finished sends, from their tasks.
-    sent_tx: mpsc::Sender<(u64, Result<Vec<String>, PushError>)>,
-    sent_rx: mpsc::Receiver<(u64, Result<Vec<String>, PushError>)>,
+    sent_tx: mpsc::Sender<(u64, Result<Vec<String>, SendFail>)>,
+    sent_rx: mpsc::Receiver<(u64, Result<Vec<String>, SendFail>)>,
     /// Paths chosen in a picker, from its thread.
     picked_tx: mpsc::Sender<Vec<PathBuf>>,
     picked_rx: mpsc::Receiver<Vec<PathBuf>>,
@@ -381,7 +407,16 @@ impl Inner {
         let label = label_of(&paths);
         let (id, progress, cancel) = self.transfers.add(label.clone());
         log!("viewer: send '{label}' ({} item(s)) added", paths.len());
-        self.pending.insert(id, PendingSend { paths, progress, cancel });
+        let started = self.transfers.started_flag(id).expect("just added");
+        self.pending.insert(
+            id,
+            PendingSend {
+                paths,
+                started,
+                progress,
+                cancel,
+            },
+        );
         self.start_next();
     }
 
@@ -392,7 +427,11 @@ impl Inner {
                 Ok(saved) => log!("viewer: send {id} done: {saved:?}"),
                 Err(e) => log!("viewer: send {id} ended: {e:?}"),
             }
-            self.transfers.finish(id, r);
+            match r {
+                Ok(saved) => self.transfers.finish(id, Ok(saved)),
+                Err(SendFail::Push(e)) => self.transfers.finish(id, Err(e)),
+                Err(SendFail::Unsupported) => self.transfers.fail(id, UPDATE_NEEDED),
+            }
         }
         while let Ok(paths) = self.picked_rx.try_recv() {
             self.start_push(paths);
@@ -431,7 +470,7 @@ impl Inner {
             let (streams, tx, ctx, viewport) =
                 (s.streams(), self.sent_tx.clone(), self.ctx.clone(), self.viewport);
             self.rt.spawn(async move {
-                let r = push(p.paths, streams, &p.progress, &p.cancel).await;
+                let r = push(p.paths, streams, &p.started, &p.progress, &p.cancel).await;
                 _ = tx.send((id, r));
                 ctx.request_repaint_of(viewport);
             });
@@ -473,7 +512,17 @@ impl Inner {
         if !live || self.game {
             return;
         }
-        let (enabled, _) = send_enabled(self.session.as_ref().and_then(|s| s.peer_features()));
+        let Some(s) = &self.session else {
+            return;
+        };
+        if s.peer_features_pending() {
+            // Not known yet whether the host takes files: say nothing.
+            if !dropped.is_empty() {
+                log!("viewer: files dropped before the host's features are known; ignored");
+            }
+            return;
+        }
+        let (enabled, _) = send_enabled(s.peer_features());
         if hovering {
             ui.painter()
                 .rect_filled(full, 0.0, egui::Color32::from_black_alpha(150));
@@ -783,8 +832,10 @@ impl Inner {
                                     s.send_secure_attention();
                                 }
                             }
-                            let peer = self.session.as_ref().and_then(|s| s.peer_features());
-                            let (send_ok, send_tip) = send_enabled(peer);
+                            let (send_ok, send_tip) = match &self.session {
+                                Some(s) => send_button(s.peer_features_pending(), s.peer_features()),
+                                None => send_enabled(None),
+                            };
                             let send = ui.add_enabled_ui(send_ok, |ui| {
                                 ui.menu_button("파일 보내기 ▾", |ui| {
                                     if ui.button("파일…").clicked() {
@@ -936,14 +987,15 @@ impl Inner {
 async fn push(
     paths: Vec<PathBuf>,
     streams: Streams,
+    started: &AtomicBool,
     progress: &Progress,
     cancel: &CancellationToken,
-) -> Result<Vec<String>, PushError> {
+) -> Result<Vec<String>, SendFail> {
     let label = label_of(&paths);
     let planning = tokio::task::spawn_blocking(move || xfer::plan_push(&paths, &xfer::Limits::default()));
     let plan = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(PushError::Cancelled),
+        _ = cancel.cancelled() => return Err(PushError::Cancelled.into()),
         r = planning => r.map_err(|e| {
             log!("viewer: listing '{label}' failed: {e}");
             PushError::Read(label.clone())
@@ -951,19 +1003,24 @@ async fn push(
     };
     let (send, recv) = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(PushError::Cancelled),
+        _ = cancel.cancelled() => return Err(PushError::Cancelled.into()),
         r = streams.open(StreamKind::Push) => r.map_err(|e| {
             log!("viewer: push stream not opened: {e}");
-            PushError::Connection
+            match e {
+                // `open` refuses a kind the host did not announce.
+                session::SessionError::Protocol(_) => SendFail::Unsupported,
+                _ => SendFail::Push(PushError::Connection),
+            }
         })?,
     };
+    started.store(true, Ordering::Relaxed);
     log!(
         "viewer: sending '{}' ({} entries, {} bytes)",
         plan.label,
         plan.entries.len(),
         plan.total_bytes
     );
-    xfer::send_push(&plan, xfer::quic::duplex_of(send, recv), progress, cancel).await
+    Ok(xfer::send_push(&plan, xfer::quic::duplex_of(send, recv), progress, cancel).await?)
 }
 
 fn map_button(b: egui::PointerButton) -> Option<MouseBtn> {
@@ -1037,6 +1094,11 @@ mod tests {
             (false, Some(UPDATE_NEEDED))
         );
         assert_eq!(send_enabled(None), (false, Some(UPDATE_NEEDED)));
+        // Features not settled yet: off, but no "update" tooltip.
+        assert_eq!(send_button(true, None), (false, None));
+        assert_eq!(send_button(false, None), (false, Some(UPDATE_NEEDED)));
+        assert_eq!(send_button(false, Some(0)), (false, Some(UPDATE_NEEDED)));
+        assert_eq!(send_button(false, Some(features::PUSH)), (true, None));
         assert_eq!(
             UPDATE_NEEDED,
             "상대 컴퓨터의 원격을 새 버전으로 업데이트해야 파일을 보낼 수 있습니다"

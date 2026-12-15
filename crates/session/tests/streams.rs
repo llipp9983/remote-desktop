@@ -110,6 +110,7 @@ async fn features_exchanged_on_rmt2() {
         wait_until(Duration::from_secs(2), || viewer.peer_features() == Some(features::ALL)).await,
         "viewer never learned the host's features"
     );
+    assert!(!viewer.peer_features_pending());
     let (mut send, _recv) = viewer.streams().open(StreamKind::Push).await.unwrap();
     send.write_all(b"x").await.unwrap();
     send.finish().unwrap();
@@ -132,6 +133,7 @@ async fn no_features_on_rmt1() {
     assert!(wait_until(Duration::from_secs(2), || viewer.stats().rtt_ms > 0.0).await, "no pongs");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(viewer.peer_features(), None);
+    assert!(!viewer.peer_features_pending(), "rmt/1: settled as never");
     assert!(viewer.streams().open(StreamKind::Push).await.is_err());
     assert!(got.try_recv().is_err());
     assert!(!task.is_finished());
@@ -365,6 +367,7 @@ async fn open_without_peer_features_fails_promptly() {
     let t0 = Instant::now();
     assert!(viewer2.streams().open(StreamKind::Push).await.is_err());
     assert!(t0.elapsed() < session::streams::PEER_FEATURES_WAIT, "took {:?}", t0.elapsed());
+    assert!(!viewer2.peer_features_pending(), "settled as never");
 
     // rmt/1: known at once, both ways.
     let (host, viewer_link) = link::testutil::linked_pair_offering(&[link::quic::ALPN_V1]).await;
