@@ -132,6 +132,18 @@ pub struct HookProcess {
     mode: u8,
     forwarded: Arc<AtomicU32>,
     stats: Arc<Mutex<Option<(u32, u32)>>>,
+    /// Keys pressed on the remote PC and not released yet: released when this
+    /// hook process ends (else a Shift held at that moment stays down there).
+    held: Arc<Mutex<Vec<(u16, bool)>>>,
+    tx: Sender<InputEvent>,
+}
+
+/// Updates `held` for one key record.
+fn track_held(held: &mut Vec<(u16, bool)>, scancode: u16, extended: bool, down: bool) {
+    held.retain(|k| *k != (scancode, extended));
+    if down {
+        held.push((scancode, extended));
+    }
 }
 
 impl HookProcess {
@@ -148,13 +160,15 @@ impl HookProcess {
         let stdin = child.stdin.take();
         let forwarded = Arc::new(AtomicU32::new(0));
         let stats = Arc::new(Mutex::new(None));
-        let (fw, st) = (forwarded.clone(), stats.clone());
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (fw, st, hd, rtx) = (forwarded.clone(), stats.clone(), held.clone(), tx.clone());
         let reader = std::thread::Builder::new().name("kbd-hook-reader".into()).spawn(move || {
             let mut buf = [0u8; REC];
             while stdout.read_exact(&mut buf).is_ok() {
                 match decode(&buf) {
                     Some(Rec::Key { scancode, extended, down }) => {
-                        if tx.send(InputEvent::Key { scancode, extended, down }).is_err() {
+                        track_held(&mut hd.lock().unwrap(), scancode, extended, down);
+                        if rtx.send(InputEvent::Key { scancode, extended, down }).is_err() {
                             break;
                         }
                         fw.fetch_add(1, Ordering::Relaxed);
@@ -167,7 +181,7 @@ impl HookProcess {
                 }
             }
         })?;
-        Ok(HookProcess { child, stdin, reader: Some(reader), mode: 0, forwarded, stats })
+        Ok(HookProcess { child, stdin, reader: Some(reader), mode: 0, forwarded, stats, held, tx })
     }
 
     /// Tells the child the forwarding mode (0 off, 1 window, 2 full); sent
@@ -228,6 +242,9 @@ impl Drop for HookProcess {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
+        for (scancode, extended) in std::mem::take(&mut *self.held.lock().unwrap()) {
+            let _ = self.tx.send(InputEvent::Key { scancode, extended, down: false });
+        }
     }
 }
 
@@ -248,6 +265,18 @@ mod tests {
         ] {
             assert_eq!(decode(&encode(r)), Some(r));
         }
+    }
+
+    #[test]
+    fn held_keys_follow_presses_and_releases() {
+        let mut h = Vec::new();
+        track_held(&mut h, 0x2A, false, true);
+        track_held(&mut h, 0x1E, false, true);
+        track_held(&mut h, 0x2A, false, true); // auto-repeat
+        track_held(&mut h, 0x1E, false, false);
+        assert_eq!(h, vec![(0x2A, false)]);
+        track_held(&mut h, 0x2A, false, false);
+        assert!(h.is_empty());
     }
 
     #[test]

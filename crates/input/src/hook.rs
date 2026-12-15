@@ -96,6 +96,15 @@ fn is_mod(vk: u32) -> bool {
     )
 }
 
+/// The keyboard's own "fake shift" (E0 2A / E0 AA around a navigation key
+/// pressed with Shift and NumLock on): Shift's scancode with the extended
+/// flag. Not a real key: it is never sent, nor counted as Shift held. Sent, its
+/// press would arrive without a matching release and Shift would stay down
+/// on the remote PC.
+pub fn is_fake_shift(vk: u32, scancode: u16, extended: bool) -> bool {
+    extended && matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) && matches!(scancode, 0x2A | 0x36)
+}
+
 fn is_cas(vk: u32) -> bool {
     is_mod(vk) && vk != VK_LWIN && vk != VK_RWIN
 }
@@ -167,6 +176,9 @@ impl KeyState {
     pub fn on_key(&mut self, mode: u8, vk: u32, scancode: u16, extended: bool, down: bool) -> Decision {
         let key = Fwd { sc: scancode, ext: extended, vk, swallowed: false };
         let mut d = Decision { pass_local: true, ..Default::default() };
+        if is_fake_shift(vk, scancode, extended) {
+            return d;
+        }
         if mode == 0 {
             // Focus lost / forwarding off: don't leave the remote with held keys.
             d.forward = self.release_forwarded();
@@ -616,6 +628,32 @@ mod tests {
         assert!(!d.pass_local);
         let d = k.on_key(2, VK_LWIN, 0x5B, true, false);
         assert!(!d.pass_local && d.forward.len() == 1);
+    }
+
+    #[test]
+    fn fake_shift_is_never_sent_and_shift_comes_back_up() {
+        const VK_HOME: u32 = 0x24;
+        let mut k = KeyState::default();
+        // Shift down, then Home with NumLock on: the keyboard wraps Home in a
+        // fake Shift up / fake Shift down (Shift's scancode, extended).
+        assert_eq!(k.on_key(1, VK_LSHIFT, 0x2A, false, true).forward, vec![key(0x2A, true)]);
+        let fake_up = k.on_key(1, VK_LSHIFT, 0x2A, true, false);
+        assert!(fake_up.forward.is_empty() && fake_up.pass_local);
+        let d = k.on_key(1, VK_HOME, 0x47, true, true);
+        assert_eq!(d.forward, vec![InputEvent::Key { scancode: 0x47, extended: true, down: true }]);
+        k.on_key(1, VK_HOME, 0x47, true, false);
+        let fake_down = k.on_key(1, VK_LSHIFT, 0x2A, true, true);
+        assert!(fake_down.forward.is_empty() && fake_down.pass_local);
+        // The real release reaches the remote; nothing stays held there.
+        assert_eq!(k.on_key(1, VK_LSHIFT, 0x2A, false, false).forward, vec![key(0x2A, false)]);
+        assert!(k.release_forwarded().is_empty());
+    }
+
+    #[test]
+    fn right_shift_is_not_fake() {
+        assert!(!is_fake_shift(0xA1, 0x36, false));
+        assert!(is_fake_shift(0xA1, 0x36, true));
+        assert!(!is_fake_shift(0x24, 0x47, true), "Home itself is a real key");
     }
 
     #[test]

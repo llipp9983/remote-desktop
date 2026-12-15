@@ -33,8 +33,10 @@ const BAR_ZONE_HALF_WIDTH: f32 = 220.0;
 const MODE_HINT: Duration = Duration::from_secs(3);
 pub const GAME_HINT_TEXT: &str = "게임 모드 — Ctrl+Alt+Shift+G로 해제";
 pub const FULLSCREEN_HINT_TEXT: &str = "전체화면 — Ctrl+Alt+Shift+F로 해제";
-/// Shortest time between two reinstalls of a keyboard hook that missed keys.
+/// Shortest time between two restarts of a keyboard hook process that ended.
 const HOOK_REINSTALL_GAP: Duration = Duration::from_secs(2);
+/// Shortest time between two "key reached the window" log lines.
+const MISSED_LOG_GAP: Duration = Duration::from_secs(10);
 
 /// Hotkey bits set by the hook thread, taken by the window's pass.
 const HK_GAME: u8 = 1;
@@ -263,6 +265,7 @@ struct Inner {
     prev_mode: u8,
     hotkeys: Arc<AtomicU8>,
     hook_reinstalled: Option<Instant>,
+    missed_logged: Option<Instant>,
     fullscreen: bool,
     game: bool,
     /// "How to get out" notice and until when it shows.
@@ -355,6 +358,7 @@ impl SessionWindow {
             prev_mode: 0,
             hotkeys,
             hook_reinstalled: None,
+            missed_logged: None,
             fullscreen: false,
             game: false,
             hint: None,
@@ -497,8 +501,8 @@ impl Inner {
     }
 
     /// Keys that reached the window while the hook should have sent them to
-    /// the remote PC: act on the viewer's hotkeys among them, and reinstall a
-    /// hook that stopped catching keys (Windows drops a hook that was too slow).
+    /// the remote PC: act on the viewer's hotkeys among them and log the rest
+    /// (rarely); restart the hook process only if it ended.
     fn check_hook(&mut self, ui: &egui::Ui, mode: u8) {
         let presses: Vec<(egui::Key, egui::Modifiers)> = ui.input(|i| {
             i.events
@@ -514,22 +518,26 @@ impl Inner {
         if !watching {
             return;
         }
-        let mut missed = false;
         for (key, m) in presses {
             if let Some(h) = egui_hotkey(key, m) {
                 self.on_hotkey(ui.ctx(), h);
-            } else if hook_missed(key) {
-                missed = true;
+            } else if hook_missed(key)
+                && self.missed_logged.is_none_or(|t| t.elapsed() >= MISSED_LOG_GAP)
+            {
+                // A clue only: restarting a live hook would drop the keys it
+                // holds on the remote PC (a stuck Shift).
+                self.missed_logged = Some(Instant::now());
+                log!("viewer: keyboard: {key:?} (mods {m:?}) reached the window, mode {mode}");
             }
         }
         let dead = self.hook.as_mut().is_none_or(|h| !h.alive());
         let due = self.hook_reinstalled.is_none_or(|t| t.elapsed() >= HOOK_REINSTALL_GAP);
-        if !(missed || dead) || !due {
+        if !dead || !due {
             return;
         }
         self.hook_reinstalled = Some(Instant::now());
         if let Some(mut old) = self.hook.take() {
-            log_key_stats(&mut old, if dead { "hook process ended" } else { "hook missed keys" });
+            log_key_stats(&mut old, "hook process ended");
         }
         if let Some(tx) = &self.key_tx {
             self.hook = install_hook(tx, &self.hotkeys, ui.ctx(), self.viewport);
