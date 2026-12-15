@@ -748,6 +748,13 @@ pub const REBUILD_INTERVAL: Duration = Duration::from_millis(500);
 /// Capture wait for one `next` call: the usual [`CAPTURE_WAIT_MS`], but while an
 /// image is held only until its frame slot opens (rounded up to whole ms), so the
 /// held frame is not delayed by up to a full extra wait.
+/// Time until the next frame slot opens (zero = open now): one `1/fps`
+/// interval after the last encode started.
+fn until_slot(last_encode_start: Option<Instant>, now: Instant, fps: u32) -> Duration {
+    let interval = Duration::from_secs(1) / fps.max(1);
+    last_encode_start.map_or(Duration::ZERO, |t| interval.saturating_sub(now.saturating_duration_since(t)))
+}
+
 fn capture_wait_ms(holding: bool, until_slot: Duration) -> u32 {
     if !holding {
         return CAPTURE_WAIT_MS;
@@ -970,17 +977,18 @@ impl DesktopSource {
 
     /// Time until the next frame slot opens (zero = open now).
     fn until_slot(&self) -> Duration {
-        let interval = Duration::from_secs(1) / self.fps;
-        self.last_encode
-            .map_or(Duration::ZERO, |t| interval.saturating_sub(t.elapsed()))
+        until_slot(self.last_encode, Instant::now(), self.fps)
     }
 
     fn encode(&mut self, tex: &ID3D11Texture2D) -> Result<Option<EncodedFrame>, MediaError> {
         let p = self.pipe.as_mut().expect("pipeline present");
+        // Slots are counted from the start of an encode: counted from its end,
+        // the encode time (5-8 ms) was added to every frame (60 fps gave ~40).
+        let started = Instant::now();
         let nv12 = p.conv.convert(tex)?;
         let out = p.enc.encode(&nv12, self.pending_key)?;
         self.pending_key = false;
-        self.last_encode = Some(Instant::now());
+        self.last_encode = Some(started);
         match out {
             Some(f) => Ok(Some(f)),
             None => p.enc.poll(),
@@ -1104,6 +1112,18 @@ impl FrameSource for DesktopSource {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_60_fps_slot_is_counted_from_the_encode_start() {
+        let t0 = Instant::now();
+        let ms = |n: u64| Duration::from_millis(n);
+        // An encode started at t0 and took 7 ms: at 60 fps the next slot opens
+        // 16.7 ms after t0, not 16.7 ms after the encode ended.
+        let left = until_slot(Some(t0), t0 + ms(7), 60);
+        assert!(left > ms(9) && left < ms(10), "{left:?}");
+        assert_eq!(until_slot(Some(t0), t0 + ms(17), 60), Duration::ZERO);
+        assert_eq!(until_slot(None, t0, 60), Duration::ZERO);
+    }
     use super::*;
     use std::cell::{Cell, RefCell};
 
