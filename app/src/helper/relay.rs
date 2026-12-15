@@ -198,7 +198,8 @@ impl Relay {
             token,
             kind: kind.tag(),
         };
-        if main.send(connect).await.is_err() {
+        let sent = tokio::time::timeout(PAIR_TIMEOUT, main.send(connect)).await;
+        if !matches!(sent, Ok(Ok(()))) {
             self.pending.lock().unwrap().remove(&token);
             return refuse(kind, quic, self.refusal()).await;
         }
@@ -569,6 +570,8 @@ async fn run_helper_once(
     pick: &PickUser,
 ) -> Result<(), HelperSpawnError> {
     let user = pick()?;
+    // Signed in: from now on a stream waits for this helper instead of "nobody signed in".
+    relay.set_state(EXPECTED);
     let sddl = user.sddl().map_err(HelperSpawnError::Failed)?;
     let name = format!(r"\\.\pipe\remote-helper-{}", uuid::Uuid::new_v4().simple());
     let first =

@@ -113,10 +113,14 @@ pub fn is_staging_name(name: &str) -> bool {
         .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Staging folders unchanged for at least this long count as abandoned.
+pub const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Deletes staging folders left in `dest` by a receiver that could not clean
 /// up (killed, signed out, crashed). Only real directories (not junctions or
-/// other reparse points) named exactly like [`Staging::create`]'s. The caller
-/// must know no receive into `dest` is running. Returns the folders removed.
+/// other reparse points) named exactly like [`Staging::create`]'s, and last
+/// modified at least [`STALE_AGE`] ago (a folder of a receive that is running,
+/// in this or another process, is left alone). Returns the folders removed.
 pub fn sweep_stale(dest: &Path) -> Vec<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -131,6 +135,10 @@ pub fn sweep_stale(dest: &Path) -> Vec<PathBuf> {
         let path = e.path();
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        let age = meta.modified().ok().and_then(|m| m.elapsed().ok());
+        if !age.is_some_and(|a| a >= STALE_AGE) {
             continue;
         }
         // remove_dir_all does not follow junctions or symbolic links inside.
@@ -185,6 +193,19 @@ mod tests {
         assert!(is_staging_name(&s.path().file_name().unwrap().to_string_lossy()));
     }
 
+    /// Sets a folder's (or junction's own) last-write time to `age` ago.
+    fn set_dir_age(dir: &Path, age: std::time::Duration) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+
     #[test]
     fn sweep_removes_only_stale_staging_folders() {
         let t = tempfile::tempdir().unwrap();
@@ -210,12 +231,24 @@ mod tests {
             .success();
         assert!(ok, "mklink /J failed");
 
+        // Recently written (a receive may be running): kept.
+        let fresh = t.path().join("~remote-00000000000000dd.partial");
+        fs::create_dir(&fresh).unwrap();
+        set_dir_age(&stale, STALE_AGE + std::time::Duration::from_secs(60));
+        set_dir_age(&junction, STALE_AGE + std::time::Duration::from_secs(60));
+
         let removed = sweep_stale(t.path());
         assert_eq!(removed, vec![stale.clone()]);
         assert!(!stale.exists());
         assert_eq!(
             names(t.path()),
-            ["~remote-00000000000000bb.partial", "~remote-00000000000000cc.partial", "~remote-zz.partial", "사진"]
+            [
+                "~remote-00000000000000bb.partial",
+                "~remote-00000000000000cc.partial",
+                "~remote-00000000000000dd.partial",
+                "~remote-zz.partial",
+                "사진"
+            ]
         );
         assert_eq!(fs::read_to_string(target.path().join("keep.txt")).unwrap(), "keep");
         fs::remove_dir(&junction).unwrap();

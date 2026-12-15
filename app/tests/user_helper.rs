@@ -91,6 +91,17 @@ async fn helper_saves_a_push_and_exits_with_the_agent() {
     let stale = desk.path().join("~remote-00000000000000aa.partial");
     std::fs::create_dir_all(stale.join("d")).unwrap();
     std::fs::write(stale.join("d").join("half.bin"), "x").unwrap();
+    {
+        // Untouched for an hour (sweep_stale leaves folders younger than 10 minutes).
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&stale)
+            .unwrap();
+        dir.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+    }
     let name = pipe_name();
     let mut listening = ServerOptions::new()
         .first_pipe_instance(true)

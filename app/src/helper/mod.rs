@@ -25,7 +25,7 @@ const BUSY_PAUSE: Duration = Duration::from_millis(20);
 
 /// When the agent goes away: how long running receives get to cancel and
 /// delete their staging folders (the agent kills the helper after 3 s).
-const FINISH_WAIT: Duration = Duration::from_secs(2);
+const FINISH_WAIT: Duration = Duration::from_millis(1500);
 
 /// Runs the helper until the agent goes away. Returns the exit code.
 /// `sweep`: first delete stale staging folders on the Desktop (the agent asks
