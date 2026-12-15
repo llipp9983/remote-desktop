@@ -141,7 +141,13 @@ async fn host_with_code() -> (Arc<MemorySignal>, HostHandle, DeviceCode, tempfil
         stun_servers: vec![],
         connect_timeout: Duration::from_secs(5),
     };
-    let h = host_listen(Arc::new(Mutex::new(store)), signal.clone(), Arc::new(Yes), cfg).await;
+    let h = host_listen(
+        Arc::new(Mutex::new(store)),
+        signal.clone(),
+        Arc::new(Yes),
+        cfg,
+    )
+    .await;
     (signal, h, code, dir)
 }
 
@@ -187,7 +193,13 @@ async fn send_offer(signal: &MemorySignal, code: &DeviceCode, session: u64, keys
 async fn got_pending_approval(replies: &mut signal::Subscription, key: &[u8; 32]) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
     while let Some(m) = recv_until(replies, deadline).await {
-        if let SignalMsg::Sealed { session, from, reply_topic, body } = m {
+        if let SignalMsg::Sealed {
+            session,
+            from,
+            reply_topic,
+            body,
+        } = m
+        {
             if open_body(key, session, from, reply_topic.as_deref(), &body)
                 == Some(SealedBody::PendingApproval)
             {
@@ -207,7 +219,11 @@ async fn duplicate_spake_hello_does_not_replace_pending_keys() {
     let keys = spake(&signal, &code, session, &rt, &mut replies).await;
     // A second hello for the same session (e.g. an attacker replaying the session id).
     let (_, other) = Spake::start(&DeviceCode::generate());
-    let dup = SignalMsg::SpakeHello { session, reply_topic: rt.clone(), msg: other };
+    let dup = SignalMsg::SpakeHello {
+        session,
+        reply_topic: rt.clone(),
+        msg: other,
+    };
     signal.publish(&code.topic(), encode(&dup)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     send_offer(&signal, &code, session, &keys).await;
@@ -221,7 +237,12 @@ async fn garbage_sealed_does_not_drop_the_pending_session() {
     let mut replies = signal.subscribe(&rt).await.unwrap();
     let session: u64 = rand::random();
     let keys = spake(&signal, &code, session, &rt, &mut replies).await;
-    let junk = SignalMsg::Sealed { session, from: None, reply_topic: None, body: vec![0; 64] };
+    let junk = SignalMsg::Sealed {
+        session,
+        from: None,
+        reply_topic: None,
+        body: vec![0; 64],
+    };
     signal.publish(&code.topic(), encode(&junk)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     send_offer(&signal, &code, session, &keys).await;

@@ -115,10 +115,11 @@ pub async fn resolve_stun(servers: &[String], budget: Duration) -> Vec<SocketAdd
 /// A peer-chosen name made safe to show: control and bidi-override characters
 /// removed, trimmed, at most [`MAX_NAME_CHARS`] characters.
 pub fn sanitize_name(name: &str) -> String {
-    let bidi = |c: char| {
-        matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-    };
-    let clean: String = name.chars().filter(|&c| !c.is_control() && !bidi(c)).collect();
+    let bidi = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+    let clean: String = name
+        .chars()
+        .filter(|&c| !c.is_control() && !bidi(c))
+        .collect();
     let clean: String = clean.trim().chars().take(MAX_NAME_CHARS).collect();
     let clean = clean.trim_end().to_string();
     if clean.is_empty() {

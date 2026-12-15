@@ -546,5 +546,9 @@ async fn probes_and_connects_do_not_leak_subscriptions() {
     v.conn.close(0u32.into(), b"bye");
     let _v2 = w.saved_connect().await.expect("saved connect");
     let _h2 = w.next_incoming().await;
-    assert_eq!(w.signal.topic_count(), base, "connect leaked a subscription");
+    assert_eq!(
+        w.signal.topic_count(),
+        base,
+        "connect leaked a subscription"
+    );
 }

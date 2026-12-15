@@ -117,7 +117,8 @@ impl FanOut {
         // (a slow broker must not delay signaling over the others).
         let (tx, mut rx) = mpsc::channel(self.children.len().max(1));
         for c in &self.children {
-            let (c, topic, payload, tx) = (c.clone(), topic.to_string(), payload.clone(), tx.clone());
+            let (c, topic, payload, tx) =
+                (c.clone(), topic.to_string(), payload.clone(), tx.clone());
             tokio::spawn(async move {
                 let _ = tx.send(c.publish(&topic, payload).await).await;
             });
@@ -198,9 +199,15 @@ impl FanOut {
 }
 
 /// Moves one child subscription's messages to the topic's receivers, once each.
-async fn forward(topics: Weak<Mutex<HashMap<String, Topic>>>, topic: String, mut child: Subscription) {
+async fn forward(
+    topics: Weak<Mutex<HashMap<String, Topic>>>,
+    topic: String,
+    mut child: Subscription,
+) {
     while let Some(payload) = child.recv().await {
-        let Some(topics) = topics.upgrade() else { return };
+        let Some(topics) = topics.upgrade() else {
+            return;
+        };
         let mut map = topics.lock().unwrap();
         let Some(t) = map.get_mut(&topic) else { return };
         if !t.dedup.first(&payload, Instant::now()) {
@@ -221,15 +228,25 @@ mod tests {
     use tokio::time::timeout;
 
     fn fan(children: &[&Arc<MemorySignal>]) -> FanOut {
-        FanOut::new(children.iter().map(|c| (*c).clone() as Arc<dyn Signal>).collect())
+        FanOut::new(
+            children
+                .iter()
+                .map(|c| (*c).clone() as Arc<dyn Signal>)
+                .collect(),
+        )
     }
 
     async fn next(sub: &mut Subscription) -> Vec<u8> {
-        timeout(Duration::from_secs(1), sub.recv()).await.expect("timeout").expect("closed")
+        timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("timeout")
+            .expect("closed")
     }
 
     async fn quiet(sub: &mut Subscription) -> bool {
-        timeout(Duration::from_millis(150), sub.recv()).await.is_err()
+        timeout(Duration::from_millis(150), sub.recv())
+            .await
+            .is_err()
     }
 
     /// Two clients that reached different brokers first (and one that reached only
@@ -241,12 +258,18 @@ mod tests {
         let b_first = fan(&[&b, &a]);
         let mut rx = b_first.subscribe("t").await.unwrap();
         only_a.publish("t", b"hello".to_vec()).await.unwrap();
-        let got = timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        let got = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got, b"hello");
 
         let mut rx2 = only_a.subscribe("u").await.unwrap();
         b_first.publish("u", b"back".to_vec()).await.unwrap();
-        let got = timeout(Duration::from_secs(1), rx2.recv()).await.unwrap().unwrap();
+        let got = timeout(Duration::from_secs(1), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got, b"back");
     }
 
@@ -272,7 +295,10 @@ mod tests {
         let f = fan(&[&a, &b]);
         let r1 = f.subscribe("t").await.unwrap();
         let r2 = f.subscribe("t").await.unwrap();
-        assert_eq!((a.topic_count(), b.topic_count(), f.topic_count()), (1, 1, 1));
+        assert_eq!(
+            (a.topic_count(), b.topic_count(), f.topic_count()),
+            (1, 1, 1)
+        );
         drop(r1);
         assert_eq!(f.topic_count(), 1);
         drop(r2);
