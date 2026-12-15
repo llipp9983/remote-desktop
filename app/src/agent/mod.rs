@@ -122,6 +122,8 @@ async fn agent_main(dir: &std::path::Path, stop_handle: Option<isize>) -> i32 {
         on_change: Arc::new(|| {}),
         sas,
         files: FilesMode::Helper,
+        // The agent never touches the clipboard: the user helper does.
+        clip: None,
     };
     let publish: Arc<dyn Fn() + Send + Sync> = {
         let (server, base, net) = (server.clone(), base.clone(), net.clone());
@@ -299,6 +301,7 @@ mod tests {
             on_change: Arc::new(|| {}),
             sas: false,
             files: FilesMode::Helper,
+            clip: None,
         }
     }
 

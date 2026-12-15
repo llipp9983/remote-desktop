@@ -87,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytemuck",
+ "clip",
  "control",
  "desktop",
  "eframe",
@@ -403,6 +404,16 @@ dependencies = [
  "crypto-common",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "clip"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "windows 0.101.0",
 ]
 
 [[package]]

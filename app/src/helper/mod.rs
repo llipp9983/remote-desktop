@@ -1,22 +1,25 @@
 //! `remote.exe --user-helper <pipe>`: the service mode's user-side process.
 //! Started by the agent (SYSTEM) with the signed-in user's token, once per
-//! host session; saves pushed files to that user's Desktop (and, from Task 7,
-//! owns the clipboard). Talks only to a pipe whose server is its parent
+//! host session; saves pushed files to that user's Desktop and owns the
+//! clipboard sync (the agent only relays clipboard messages). Talks only to a pipe whose server is its parent
 //! process (the agent that started it), and exits when the agent's `Main`
 //! connection goes away.
 pub mod relay;
 pub mod wire;
 
+use crate::clipsync::{BoxFuture, FetchOpener};
 use crate::log;
 use crate::userside::{desktop_dir, UserSide};
-use proto::StreamKind;
+use proto::{ClipMsg, StreamKind};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use windows::Win32::Foundation::ERROR_PIPE_BUSY;
-use wire::{HelperHello, ToHelper, MAX_MAIN};
+use tokio::sync::mpsc;
+use wire::{FromHelper, HelperHello, ToHelper, MAX_MAIN};
 use xfer::{read_msg, write_msg, Duplex};
 
 /// Opening the pipe while every instance is busy: tries, and the pause between.
@@ -26,6 +29,9 @@ const BUSY_PAUSE: Duration = Duration::from_millis(20);
 /// When the agent goes away: how long running receives get to cancel and
 /// delete their staging folders (the agent kills the helper after 3 s).
 const FINISH_WAIT: Duration = Duration::from_millis(1500);
+
+/// Clipboard messages queued each way between the pipe and the clipboard sync.
+const CLIP_QUEUE: usize = 16;
 
 /// Runs the helper until the agent goes away. Returns the exit code.
 /// `sweep`: first delete stale staging folders on the Desktop (the agent asks
@@ -58,7 +64,7 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
         log!("helper: parent process unknown; exiting");
         return 1;
     };
-    let mut main = match connect(pipe, agent, &HelperHello::Main).await {
+    let main = match connect(pipe, agent, &HelperHello::Main).await {
         Ok(d) => d,
         Err(e) => {
             log!("helper: cannot use {pipe}: {e}");
@@ -78,9 +84,34 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
             log!("helper: removed stale {}", gone.display());
         }
     }
-    let side = UserSide::new(dest);
+    let side = UserSide::new(dest, crate::clipsync::start_clipboard("helper"));
+    let Duplex {
+        send: mut main_send,
+        recv: mut main_recv,
+    } = main;
+    // Clipboard: `ToHelper::Clip` -> clip_in; clip_out -> `FromHelper::Clip`.
+    // The agent drops our messages while the viewer has no clip stream, so the
+    // viewer's `CLIP_TEXT` is taken as given here.
+    let (clip_in, clip_in_rx) = mpsc::channel::<ClipMsg>(CLIP_QUEUE);
+    let (clip_out, mut clip_out_rx) = mpsc::channel::<ClipMsg>(CLIP_QUEUE);
+    side.attach_clip(
+        clip_out,
+        clip_in_rx,
+        Arc::new(PipeOpener {
+            pipe: pipe.to_string(),
+            agent,
+        }),
+        proto::features::CLIP_TEXT,
+    );
+    let writer = tokio::spawn(async move {
+        while let Some(m) = clip_out_rx.recv().await {
+            if write_msg(&mut main_send, &FromHelper::Clip(m)).await.is_err() {
+                break;
+            }
+        }
+    });
     loop {
-        match read_msg::<ToHelper>(&mut main.recv, MAX_MAIN).await {
+        match read_msg::<ToHelper>(&mut main_recv, MAX_MAIN).await {
             Ok(Some(ToHelper::Connect { token, kind })) => {
                 let (pipe, side) = (pipe.to_string(), side.clone());
                 tokio::spawn(async move {
@@ -95,8 +126,8 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
                     }
                 });
             }
-            // Task 7 brings the clipboard.
-            Ok(Some(ToHelper::Clip(_))) => {}
+            // A full queue drops the message (newer clipboard content follows).
+            Ok(Some(ToHelper::Clip(m))) => _ = clip_in.try_send(m),
             Ok(None) => {
                 log!("helper: the agent closed the pipe");
                 break;
@@ -107,12 +138,34 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
             }
         }
     }
+    drop(clip_in);
+    writer.abort();
     // Receives still running are cancelled and delete their staging folders
     // before the process ends (the runtime would otherwise drop them midway).
     if !side.finish(FINISH_WAIT).await {
         log!("helper: receives did not finish in time");
     }
     0
+}
+
+/// Side streams towards the viewer through the agent: a pipe connection that
+/// starts with `HelperHello::Open { kind }` (clipboard files, Task 9).
+#[allow(dead_code)] // read by `open_fetch` (Task 9)
+struct PipeOpener {
+    pipe: String,
+    agent: u32,
+}
+
+impl FetchOpener for PipeOpener {
+    fn open_fetch(&self) -> BoxFuture<io::Result<Duplex>> {
+        let (pipe, agent) = (self.pipe.clone(), self.agent);
+        Box::pin(async move {
+            let hello = HelperHello::Open {
+                kind: StreamKind::Fetch.tag(),
+            };
+            connect(&pipe, agent, &hello).await
+        })
+    }
 }
 
 /// Opens one connection to the agent's pipe, makes sure its server is

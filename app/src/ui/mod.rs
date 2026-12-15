@@ -86,6 +86,7 @@ impl eframe::App for RemoteApp {
                 new.session,
                 new.peer_id,
                 new.name,
+                new.clip,
                 ctx,
                 self.state.rt_handle(),
             );

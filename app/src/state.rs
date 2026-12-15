@@ -2,6 +2,7 @@
 //! it spawns work on the tokio runtime and receives results as [`AppEvent`]s
 //! (drained once per UI pass in [`AppState::poll`]).
 use crate::approve::UiApprover;
+use crate::clipsync::ClipBridge;
 use crate::hosts::HostRegistry;
 use crate::hostside::{self, HostSide};
 use crate::log;
@@ -51,6 +52,9 @@ pub struct NewSession {
     pub session: ViewerSession,
     pub peer_id: Uuid,
     pub name: String,
+    /// The session's clipboard sync (the window keeps it; `None` = no
+    /// clipboard here).
+    pub clip: Option<ClipBridge>,
 }
 
 /// Hidden command-line options for smoke tests (`--connect <CODE>`, `--connect-saved`).
@@ -180,6 +184,9 @@ pub struct AppState {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     auto_connect: Option<AutoConnect>,
     next_id: u64,
+    /// This process's clipboard thread (viewer sessions, and the portable
+    /// host's sessions); `None` = no clipboard sync.
+    clip: Option<clip::Clipboard>,
 }
 
 fn send(tx: &Sender<AppEvent>, ctx: &egui::Context, ev: AppEvent) {
@@ -203,6 +210,7 @@ impl AppState {
             .build()
             .expect("tokio runtime");
         let store = Arc::new(Mutex::new(store));
+        let clip = crate::clipsync::start_clipboard("app");
         let (tx, rx) = std::sync::mpsc::channel();
         let probe_now = Arc::new(Notify::new());
         let (host, local) = match mode {
@@ -241,6 +249,7 @@ impl AppState {
             tx.clone(),
             ctx.clone(),
             probe_now.clone(),
+            clip.clone(),
         ));
         AppState {
             rt,
@@ -260,6 +269,7 @@ impl AppState {
             new_sessions: Vec::new(),
             auto_connect,
             next_id: 1,
+            clip,
         }
     }
 
@@ -464,6 +474,7 @@ impl AppState {
         let attempt = self.next_id();
         let (tx, ctx, store) = (self.tx.clone(), self.ctx.clone(), self.store.clone());
         let store_names = store.clone();
+        let clip = self.clip.clone();
         let task = self.rt.spawn(async move {
             let (wtx, wctx) = (tx.clone(), ctx.clone());
             let waiting: Box<dyn Fn() + Send + Sync> = Box::new(move || {
@@ -484,12 +495,19 @@ impl AppState {
                         .find(|p| p.device_id == peer_id)
                         .map(|p| p.display_name().to_string())
                         .unwrap_or_else(|| link.peer_name.clone());
-                    // Task 7/9 add clipboard bits and a handler for host-opened streams.
-                    match ViewerSession::start_with(link, proto::features::PUSH, None).await {
+                    // Task 9 adds CLIP_FILES and a handler for host-opened streams.
+                    let features = proto::features::PUSH
+                        | if clip.is_some() {
+                            proto::features::CLIP_TEXT
+                        } else {
+                            0
+                        };
+                    match ViewerSession::start_with(link, features, None).await {
                         Ok(session) => AppEvent::Connected {
                             attempt,
                             new: NewSession {
                                 attempt,
+                                clip: clip.map(|c| ClipBridge::for_viewer(c, session.streams())),
                                 session,
                                 peer_id,
                                 name,
@@ -628,6 +646,7 @@ async fn net_main(
     tx: Sender<AppEvent>,
     ctx: egui::Context,
     probe_now: Arc<Notify>,
+    clip: Option<clip::Clipboard>,
 ) {
     let cfg = LinkConfig::default();
     let signal = hostside::connect_signal(|state| {
@@ -668,6 +687,7 @@ async fn net_main(
         on_change,
         sas: false,
         files: hostside::FilesMode::Local,
+        clip,
     };
     hostside::serve(side, signal, approver, cfg, &mut code_rx).await;
 }

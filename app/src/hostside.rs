@@ -30,9 +30,12 @@ pub struct HostSide {
     pub sas: bool,
     /// Who saves files the viewer sends.
     pub files: FilesMode,
+    /// [`FilesMode::Local`]: this process's clipboard (`None` = no clipboard
+    /// sync). Unused with [`FilesMode::Helper`] (the helper has its own).
+    pub clip: Option<clip::Clipboard>,
 }
 
-/// Who does the host's user-side work (saving pushed files).
+/// Who does the host's user-side work (saving pushed files, the clipboard).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilesMode {
     /// This process runs as the signed-in user (portable): it saves itself.
@@ -202,7 +205,7 @@ fn admit_host_session(link: Link, side: &HostSide) {
 /// One admitted connection, until either side ends it.
 async fn host_session(link: Link, id: u64, stop: HostStop, side: HostSide) {
     log!("host: '{}' ({}) connected", link.peer_name, link.peer_id);
-    host_session_inner(link, stop, side.sas, side.files).await;
+    host_session_inner(link, stop, side.sas, side.files, side.clip.clone()).await;
     side.hosts.lock().unwrap().finish(id);
     (side.on_change)();
 }
@@ -234,13 +237,15 @@ struct FileSide {
     helper: Option<Arc<crate::helper::relay::HelperSide>>,
 }
 
-fn file_side(files: FilesMode) -> FileSide {
+fn file_side(files: FilesMode, clip: Option<clip::Clipboard>) -> FileSide {
+    use proto::features::{CLIP_TEXT, PUSH};
     match files {
         FilesMode::Local => match crate::userside::desktop_dir() {
             Ok(dir) => {
-                let side = crate::userside::UserSide::new(dir);
+                let features = PUSH | if clip.is_some() { CLIP_TEXT } else { 0 };
+                let side = crate::userside::UserSide::new(dir, clip);
                 FileSide {
-                    features: proto::features::PUSH,
+                    features,
                     handler: Some(Arc::new(crate::userside::LocalHandler(side))),
                     helper: None,
                 }
@@ -255,11 +260,12 @@ fn file_side(files: FilesMode) -> FileSide {
             }
         },
         // Offered even while nobody is signed in: pushes are then refused
-        // with `NoUser`, which the viewer explains. CLIP_* follow in Tasks 7 and 9.
+        // with `NoUser`, which the viewer explains; clipboard messages are
+        // dropped. CLIP_FILES follows in Task 9.
         FilesMode::Helper => {
             let side = crate::helper::relay::HelperSide::start(tokio::runtime::Handle::current());
             FileSide {
-                features: proto::features::PUSH,
+                features: PUSH | CLIP_TEXT,
                 handler: Some(side.clone()),
                 helper: Some(side),
             }
@@ -267,7 +273,13 @@ fn file_side(files: FilesMode) -> FileSide {
     }
 }
 
-async fn host_session_inner(link: Link, stop: HostStop, sas: bool, files: FilesMode) {
+async fn host_session_inner(
+    link: Link,
+    stop: HostStop,
+    sas: bool,
+    files: FilesMode,
+    clip: Option<clip::Clipboard>,
+) {
     let src = match open_capture().await {
         Ok(s) => s,
         Err(e) => {
@@ -293,7 +305,7 @@ async fn host_session_inner(link: Link, stop: HostStop, sas: bool, files: FilesM
         features,
         handler,
         helper,
-    } = file_side(files);
+    } = file_side(files, clip);
     let opts = session::HostOptions {
         features,
         handler,

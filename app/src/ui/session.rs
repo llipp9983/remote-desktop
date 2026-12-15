@@ -14,6 +14,7 @@ use crate::render;
 use eframe::egui;
 use input::KeyboardHook;
 use proto::{features, InputEvent, MonitorInfo, MouseBtn, StreamKind};
+use crate::clipsync::ClipBridge;
 use session::{EndReason, Streams, ViewerSession};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -186,6 +187,8 @@ struct Inner {
     /// The progress panel's rect of the last pass (no clicks reach the remote).
     panel_rect: Option<egui::Rect>,
     session: Option<Arc<ViewerSession>>,
+    /// Clipboard sync with the host (ends with the session or the window).
+    clip: Option<ClipBridge>,
     hook: Option<KeyboardHook>,
     mode: Arc<AtomicU8>,
     hotkey: Arc<AtomicBool>,
@@ -217,13 +220,16 @@ struct Inner {
 
 impl SessionWindow {
     /// `viewport`: reuse an existing window (reconnect); `None` opens a new one.
-    /// `rt`: the network runtime (file sends run on it).
+    /// `rt`: the network runtime (file sends run on it). `clip`: the session's
+    /// clipboard sync, kept until the window shuts down.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u64,
         viewport: Option<egui::ViewportId>,
         session: ViewerSession,
         peer_id: Uuid,
         name: String,
+        clip: Option<ClipBridge>,
         ctx: &egui::Context,
         rt: tokio::runtime::Handle,
     ) -> SessionWindow {
@@ -286,6 +292,7 @@ impl SessionWindow {
             notice_until: None,
             panel_rect: None,
             session: Some(session),
+            clip,
             hook,
             mode,
             hotkey,
@@ -352,6 +359,7 @@ impl Inner {
         self.pending.clear();
         self.release_held();
         self.mode.store(0, Ordering::SeqCst);
+        drop(self.clip.take());
         drop(self.hook.take()); // joins the hook thread; the forwarder then ends
         if let Some(s) = self.session.take() {
             if let Ok(s) = Arc::try_unwrap(s) {

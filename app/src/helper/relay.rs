@@ -232,7 +232,7 @@ impl Relay {
         };
         let reader = async {
             loop {
-                match read_msg::<ClipMsg>(&mut recv, xfer::MAX_TEXT).await {
+                match read_msg::<ClipMsg>(&mut recv, crate::clipsync::MAX_CLIP_MSG).await {
                     Ok(Some(m)) => match self.main_writer() {
                         Some(main) if main.try_send(ToHelper::Clip(m)).is_ok() => {}
                         _ => {

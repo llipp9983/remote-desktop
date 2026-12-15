@@ -6,6 +6,7 @@
 
 mod agent;
 mod approve;
+mod clipsync;
 mod helper;
 mod hosts;
 mod hostside;

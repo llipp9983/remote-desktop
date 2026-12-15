@@ -1,12 +1,16 @@
 //! The host's user-side work, done by a process of the signed-in user: saving
-//! pushed files to the Desktop. Portable mode runs it in the UI process itself
-//! ([`LocalHandler`]); service mode will run it in the user helper (Task 6).
+//! pushed files to the Desktop and syncing the clipboard. Portable mode runs it
+//! in the UI process itself ([`LocalHandler`]); service mode runs it in the
+//! user helper (`crate::helper`).
+use crate::clipsync::{clip_channels, ClipBridge, FetchOpener, QuicOpener};
 use crate::log;
-use proto::{Refusal, StreamKind};
+use clip::Clipboard;
+use proto::{ClipMsg, Refusal, StreamKind};
 use session::{StreamHandler, Streams, STREAM_UNKNOWN};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 use tokio::sync::Semaphore;
 use xfer::{CancellationToken, Duplex, Limits};
 
@@ -36,23 +40,62 @@ pub fn desktop_dir() -> io::Result<PathBuf> {
     }
 }
 
-/// One host session's receiving side. Dropping it cancels the receives still
-/// running (they delete what they had staged).
+/// One host session's user side. Dropping it cancels the receives still
+/// running (they delete what they had staged) and stops the clipboard sync.
 pub struct UserSide {
     dest: PathBuf,
     slots: Arc<Semaphore>,
     limits: Limits,
     stop: CancellationToken,
+    /// This process's clipboard thread (`None`: it could not start).
+    clip: Option<Clipboard>,
+    /// The session's clipboard sync (a newer clip stream replaces it).
+    bridge: Mutex<Option<ClipBridge>>,
 }
 
 impl UserSide {
-    pub fn new(dest: PathBuf) -> Arc<UserSide> {
+    pub fn new(dest: PathBuf, clip: Option<Clipboard>) -> Arc<UserSide> {
         Arc::new(UserSide {
             dest,
             slots: Arc::new(Semaphore::new(MAX_RECEIVES)),
             limits: Limits::default(),
             stop: CancellationToken::new(),
+            clip,
+            bridge: Mutex::new(None),
         })
+    }
+
+    /// Syncs the clipboard with the viewer over these channels (see
+    /// [`ClipBridge::start`]), replacing an earlier sync of this session.
+    /// Without a clipboard thread the channels are dropped. Must be called
+    /// inside the tokio runtime.
+    pub fn attach_clip(
+        &self,
+        to_peer: mpsc::Sender<ClipMsg>,
+        from_peer: mpsc::Receiver<ClipMsg>,
+        opener: Arc<dyn FetchOpener>,
+        peer_features: u32,
+    ) {
+        let Some(clip) = &self.clip else {
+            return log!("host: no clipboard here; clipboard sync off");
+        };
+        let bridge = ClipBridge::start(clip.clone(), to_peer, from_peer, opener, peer_features);
+        *self.bridge.lock().unwrap() = Some(bridge);
+    }
+
+    /// The viewer's `Clip` stream (portable host): once the viewer's
+    /// `Features` are settled, syncs over it. Must be called inside the
+    /// tokio runtime.
+    pub fn on_clip_stream(self: &Arc<Self>, d: Duplex, streams: Streams) {
+        let side = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let bits = streams
+                .wait_peer_features(session::streams::PEER_FEATURES_WAIT)
+                .await;
+            let Some(side) = side.upgrade() else { return };
+            let (to_peer, from_peer) = clip_channels(d);
+            side.attach_clip(to_peer, from_peer, Arc::new(QuicOpener(streams)), bits);
+        });
     }
 
     /// A `Push` stream from the viewer: received into the destination folder if
@@ -98,7 +141,8 @@ impl Drop for UserSide {
     }
 }
 
-/// The portable host's stream handler: pushes are saved by this process.
+/// The portable host's stream handler: pushes are saved and the clipboard is
+/// synced by this process.
 pub struct LocalHandler(pub Arc<UserSide>);
 
 impl StreamHandler for LocalHandler {
@@ -107,10 +151,11 @@ impl StreamHandler for LocalHandler {
         kind: StreamKind,
         send: quinn::SendStream,
         mut recv: quinn::RecvStream,
-        _streams: Streams,
+        streams: Streams,
     ) {
         match kind {
             StreamKind::Push => self.0.on_push(xfer::quic::duplex_of(send, recv)),
+            StreamKind::Clip => self.0.on_clip_stream(xfer::quic::duplex_of(send, recv), streams),
             other => {
                 log!("host: side stream {other:?} not handled here; stopped");
                 _ = recv.stop(STREAM_UNKNOWN.into());
@@ -165,7 +210,7 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         let file = src.path().join("a.txt");
         std::fs::write(&file, "hello").unwrap();
-        let side = UserSide::new(dest.path().to_path_buf());
+        let side = UserSide::new(dest.path().to_path_buf(), None);
 
         // Four receives stalled after `Begin` -> `Accept`.
         let mut stalled = Vec::new();
@@ -212,7 +257,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_side_cancels_receives() {
         let dest = tempfile::tempdir().unwrap();
-        let side = UserSide::new(dest.path().to_path_buf());
+        let side = UserSide::new(dest.path().to_path_buf(), None);
         let (mut viewer, host) = pair();
         side.on_push(host);
         write_msg(
@@ -250,7 +295,7 @@ mod tests {
     #[tokio::test]
     async fn finish_cancels_receives_and_waits_for_their_cleanup() {
         let dest = tempfile::tempdir().unwrap();
-        let side = UserSide::new(dest.path().to_path_buf());
+        let side = UserSide::new(dest.path().to_path_buf(), None);
         let (mut viewer, host) = pair();
         side.on_push(host);
         write_msg(
@@ -297,6 +342,25 @@ mod tests {
             "staging left behind"
         );
         drop(viewer);
+    }
+
+    struct NoOpener;
+    impl FetchOpener for NoOpener {
+        fn open_fetch(&self) -> crate::clipsync::BoxFuture<io::Result<Duplex>> {
+            Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn clip_without_a_clipboard_lets_the_channels_go() {
+        let dest = tempfile::tempdir().unwrap();
+        let side = UserSide::new(dest.path().to_path_buf(), None);
+        let (to_peer, mut out) = mpsc::channel(4);
+        let (into, from_peer) = mpsc::channel(4);
+        side.attach_clip(to_peer, from_peer, Arc::new(NoOpener), proto::features::ALL);
+        // Both channels are dropped: nothing will ever come out, nothing goes in.
+        assert_eq!(out.recv().await, None);
+        assert!(into.send(ClipMsg::Text("a".into())).await.is_err());
     }
 
     #[test]
