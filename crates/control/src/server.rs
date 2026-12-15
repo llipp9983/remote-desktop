@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
@@ -40,6 +40,7 @@ struct Inner {
     approvals: Approvals,
     waiters: HashMap<u64, oneshot::Sender<bool>>,
     status: Option<HostStatus>,
+    closed: bool,
 }
 
 impl Inner {
@@ -107,6 +108,9 @@ impl ControlServer {
         let console = (self.console)();
         let (id, mut rx) = {
             let mut g = lock(&self.shared);
+            if g.closed {
+                return false;
+            }
             let infos: Vec<ClientInfo> =
                 g.clients.iter().map(|(&id, &(session, _))| ClientInfo { id, session }).collect();
             let mut targets = approval_targets(&infos, console);
@@ -150,9 +154,25 @@ impl std::fmt::Debug for ControlServer {
     }
 }
 
+impl ControlServer {
+    /// Stops serving: pending approvals resolve `false` now, every client is
+    /// disconnected and the pipe goes away. Also done on drop.
+    pub fn shutdown(&self) {
+        {
+            let mut g = lock(&self.shared);
+            g.closed = true;
+            for (_, w) in g.waiters.drain() {
+                let _ = w.send(false);
+            }
+        }
+        // The accept task owns every client task (JoinSet): aborting it aborts them all.
+        self.accept.abort();
+    }
+}
+
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        self.accept.abort();
+        self.shutdown();
     }
 }
 
@@ -203,24 +223,41 @@ fn create_instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     res
 }
 
+const RETRY: Duration = Duration::from_millis(200);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn accept_loop(
     name: String,
     mut listening: NamedPipeServer,
     shared: Shared,
     cmds: mpsc::UnboundedSender<HostCommand>,
 ) {
+    // Dropped (and so aborted) together with this task.
+    let mut clients = JoinSet::new();
     loop {
-        let connected = listening.connect().await.is_ok();
+        let connected = match listening.connect().await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("control: pipe connect failed: {e}");
+                false
+            }
+        };
         let next = loop {
             match create_instance(&name, false) {
                 Ok(p) => break p,
-                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                Err(e) => {
+                    eprintln!("control: creating pipe instance failed: {e}");
+                    tokio::time::sleep(RETRY).await;
+                }
             }
         };
         let conn = std::mem::replace(&mut listening, next);
-        // A failed connect (the client left before we saw it) just drops that instance.
+        while clients.try_join_next().is_some() {}
         if connected {
-            tokio::spawn(serve_client(conn, shared.clone(), cmds.clone()));
+            clients.spawn(serve_client(conn, shared.clone(), cmds.clone()));
+        } else {
+            // The client left before we saw it; that instance is dropped.
+            tokio::time::sleep(RETRY).await;
         }
     }
 }
@@ -234,12 +271,31 @@ fn client_session(pipe: &NamedPipeServer) -> u32 {
     s
 }
 
+/// Unregisters a client however its task ends (EOF, error or abort):
+/// stops its writer and denies approvals it was the last target of.
+struct ClientGuard {
+    shared: Shared,
+    id: u64,
+    writer: JoinHandle<()>,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.writer.abort();
+        let mut g = lock(&self.shared);
+        g.clients.remove(&self.id);
+        for r in g.approvals.client_gone(self.id) {
+            g.resolve(r);
+        }
+    }
+}
+
 async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::UnboundedSender<HostCommand>) {
     let session = client_session(&pipe);
     let (mut rd, mut wr) = tokio::io::split(pipe);
-    match read_msg::<_, ClientMsg>(&mut rd).await {
-        Ok(Some(ClientMsg::Hello { version })) if version == PROTOCOL_VERSION => {}
-        Ok(Some(ClientMsg::Hello { .. })) => {
+    match tokio::time::timeout(HELLO_TIMEOUT, read_msg::<_, ClientMsg>(&mut rd)).await {
+        Ok(Ok(Some(ClientMsg::Hello { version }))) if version == PROTOCOL_VERSION => {}
+        Ok(Ok(Some(ClientMsg::Hello { .. }))) => {
             let _ = write_msg(&mut wr, &ServerMsg::VersionMismatch { server: PROTOCOL_VERSION }).await;
             return;
         }
@@ -249,6 +305,9 @@ async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::Unbound
     let (tx, mut out) = mpsc::unbounded_channel::<ServerMsg>();
     let id = {
         let mut g = lock(&shared);
+        if g.closed {
+            return;
+        }
         g.next_client += 1;
         let id = g.next_client;
         if let Some(s) = &g.status {
@@ -264,6 +323,7 @@ async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::Unbound
             }
         }
     });
+    let _guard = ClientGuard { shared: shared.clone(), id, writer };
 
     while let Ok(Some(m)) = read_msg::<_, ClientMsg>(&mut rd).await {
         let cmd = match m {
@@ -281,13 +341,4 @@ async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::Unbound
         };
         let _ = cmds.send(cmd);
     }
-
-    {
-        let mut g = lock(&shared);
-        g.clients.remove(&id);
-        for r in g.approvals.client_gone(id) {
-            g.resolve(r);
-        }
-    }
-    writer.abort();
 }

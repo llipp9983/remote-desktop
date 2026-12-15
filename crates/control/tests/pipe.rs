@@ -169,3 +169,55 @@ async fn version_mismatch_is_reported() {
     let after = timeout(Duration::from_secs(5), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
     assert_eq!(after, None);
 }
+
+async fn closes_within(rx: &mut UnboundedReceiver<ServerMsg>, d: Duration) {
+    let closed = timeout(d, async {
+        while rx.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok(), "client receiver still open");
+}
+
+#[tokio::test]
+async fn dropping_server_disconnects_clients() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let s = status("GGGG-GGGG-GGGG");
+    server.set_status(s.clone());
+    let (_a, mut arx) = join(&name, &s).await;
+    let (_b, mut brx) = join(&name, &s).await;
+    drop(server);
+    closes_within(&mut arx, Duration::from_secs(1)).await;
+    closes_within(&mut brx, Duration::from_secs(1)).await;
+    assert!(matches!(probe(&name), PipeProbe::Absent));
+}
+
+#[tokio::test]
+async fn shutdown_denies_pending_approval_and_disconnects() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let server = Arc::new(server);
+    let s = status("HHHH-HHHH-HHHH");
+    server.set_status(s.clone());
+    let (_a, mut arx) = join(&name, &s).await;
+    let srv = server.clone();
+    let ask = tokio::spawn(async move { srv.ask_approval("노트북", Uuid::new_v4(), false).await });
+    assert!(matches!(next(&mut arx).await, ServerMsg::Approval(_)));
+    server.shutdown();
+    assert!(!timeout(Duration::from_secs(1), ask).await.unwrap().unwrap());
+    closes_within(&mut arx, Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn silent_client_is_dropped_after_hello_timeout() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (_server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let mut raw = ClientOptions::new().open(&name).unwrap();
+    let t = Instant::now();
+    let got = timeout(Duration::from_secs(8), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(got, None);
+    assert!(t.elapsed() >= Duration::from_secs(4));
+}
