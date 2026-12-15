@@ -1,0 +1,338 @@
+//! Viewer side: receives datagrams, reassembles and decodes frames (decoding on a
+//! dedicated thread), and sends input, keyframe requests and pings upstream.
+use crate::{read_control, write_control, Result, SessionError};
+use link::Link;
+use media::{Decoder, Nv12Frame};
+use proto::{ByeReason, Control, InputEvent, Reassembler};
+use std::collections::VecDeque;
+use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+/// Keyframe requests are sent at most this often.
+pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
+/// Ping cadence for the RTT estimate.
+pub const PING_INTERVAL: Duration = Duration::from_millis(500);
+/// Width of the fps/kbps window.
+const STATS_WINDOW: Duration = Duration::from_secs(1);
+/// Complete frames waiting for the decoder. If it falls this far behind, frames
+/// are dropped until a keyframe (requested at once) instead of queueing.
+const DECODE_QUEUE: usize = 4;
+/// How long `close` waits for the `Bye` to be delivered before closing.
+const BYE_LINGER: Duration = Duration::from_millis(300);
+
+/// Session figures. `fps`/`kbps` cover the last second (decoded frames / received
+/// datagram bytes); `rtt_ms` is a smoothed ping round trip (0 until the first pong).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stats {
+    pub rtt_ms: f32,
+    pub fps: f32,
+    pub kbps: f32,
+}
+
+struct StatsState {
+    start: Instant,
+    rtt_ms: f32,
+    frames: VecDeque<Instant>,
+    bytes: VecDeque<(Instant, usize)>,
+    bytes_sum: usize,
+}
+
+impl StatsState {
+    fn prune(&mut self, now: Instant) {
+        while self.frames.front().is_some_and(|t| now - *t > STATS_WINDOW) {
+            self.frames.pop_front();
+        }
+        while let Some(&(t, n)) = self.bytes.front() {
+            if now - t <= STATS_WINDOW {
+                break;
+            }
+            self.bytes.pop_front();
+            self.bytes_sum -= n;
+        }
+    }
+    fn add_bytes(&mut self, n: usize) {
+        let now = Instant::now();
+        self.bytes.push_back((now, n));
+        self.bytes_sum += n;
+        self.prune(now);
+    }
+    fn add_frame(&mut self) {
+        let now = Instant::now();
+        self.frames.push_back(now);
+        self.prune(now);
+    }
+    fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+    fn pong(&mut self, t_us: u64) {
+        let sample = self.now_us().saturating_sub(t_us) as f32 / 1000.0;
+        self.rtt_ms = if self.rtt_ms == 0.0 { sample } else { self.rtt_ms * 0.8 + sample * 0.2 };
+    }
+}
+
+type FrameCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct Shared {
+    latest: Mutex<Option<Arc<Nv12Frame>>>,
+    on_frame: Mutex<Option<FrameCallback>>,
+    stats: Mutex<StatsState>,
+}
+
+enum Out {
+    Msg(Control),
+    Close,
+}
+
+/// A running viewer session. Dropping it (or [`close`](Self::close)) says `Bye`
+/// and closes the connection.
+pub struct ViewerSession {
+    out: mpsc::UnboundedSender<Out>,
+    shared: Arc<Shared>,
+    conn: quinn::Connection,
+}
+
+impl ViewerSession {
+    /// Opens the control stream, says `Hello` and starts receiving. The link is
+    /// already authenticated, so `Hello` carries a nil id and an empty name.
+    pub async fn start(link: Link) -> Result<ViewerSession> {
+        let conn = link.conn;
+        let lost = |e: &dyn std::fmt::Display| SessionError::Connection(e.to_string());
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| lost(&e))?;
+        write_control(&mut send, &Control::Hello { device_id: Uuid::nil(), name: String::new() })
+            .await
+            .map_err(|e| lost(&e))?;
+
+        let shared = Arc::new(Shared {
+            latest: Mutex::new(None),
+            on_frame: Mutex::new(None),
+            stats: Mutex::new(StatsState {
+                start: Instant::now(),
+                rtt_ms: 0.0,
+                frames: VecDeque::new(),
+                bytes: VecDeque::new(),
+                bytes_sum: 0,
+            }),
+        });
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+
+        // Decoder thread (MF is initialized on it); fail `start` if it cannot decode.
+        let (frame_tx, frame_rx) = sync_channel::<Vec<u8>>(DECODE_QUEUE);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (dec_shared, dec_out) = (shared.clone(), out_tx.clone());
+        std::thread::Builder::new()
+            .name("session-decode".into())
+            .spawn(move || match Decoder::new() {
+                Ok(dec) => {
+                    _ = ready_tx.send(Ok(()));
+                    decode_loop(dec, frame_rx, dec_shared, dec_out);
+                }
+                Err(e) => _ = ready_tx.send(Err(e)),
+            })
+            .map_err(|e| SessionError::Protocol(format!("spawn decode thread: {e}")))?;
+        match ready_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(SessionError::Protocol("decode thread died".into())),
+        }
+
+        tokio::spawn(write_loop(send, out_rx, conn.clone()));
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>(64);
+        tokio::spawn(async move {
+            while let Ok(Some(m)) = read_control(&mut recv).await {
+                if ctrl_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(recv_loop(conn.clone(), ctrl_rx, frame_tx, out_tx.clone(), shared.clone()));
+
+        Ok(ViewerSession { out: out_tx, shared, conn })
+    }
+
+    /// The newest decoded frame (only the newest is kept).
+    pub fn latest_frame(&self) -> Option<Arc<Nv12Frame>> {
+        self.shared.latest.lock().unwrap().clone()
+    }
+
+    pub fn send_input(&self, ev: InputEvent) {
+        _ = self.out.send(Out::Msg(Control::Input(ev)));
+    }
+
+    pub fn set_bitrate(&self, kbps: u32) {
+        _ = self.out.send(Out::Msg(Control::SetBitrate { kbps }));
+    }
+
+    pub fn stats(&self) -> Stats {
+        let mut s = self.shared.stats.lock().unwrap();
+        s.prune(Instant::now());
+        let secs = STATS_WINDOW.as_secs_f32();
+        Stats {
+            rtt_ms: s.rtt_ms,
+            fps: s.frames.len() as f32 / secs,
+            kbps: s.bytes_sum as f32 * 8.0 / 1000.0 / secs,
+        }
+    }
+
+    /// Called (from the decode thread) after every new frame, e.g. to request a
+    /// repaint. Replaces any earlier callback.
+    pub fn on_frame(&self, cb: Box<dyn Fn() + Send + Sync>) {
+        *self.shared.on_frame.lock().unwrap() = Some(Arc::from(cb));
+    }
+
+    /// The connection is gone (host left, network lost, or closed here).
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
+    /// Says `Bye` and closes the connection.
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+impl Drop for ViewerSession {
+    fn drop(&mut self) {
+        _ = self.out.send(Out::Close);
+    }
+}
+
+async fn write_loop(mut send: quinn::SendStream, mut rx: mpsc::UnboundedReceiver<Out>, conn: quinn::Connection) {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Out::Msg(m) => {
+                if write_control(&mut send, &m).await.is_err() {
+                    break;
+                }
+            }
+            Out::Close => {
+                _ = write_control(&mut send, &Control::Bye { reason: ByeReason::User }).await;
+                _ = send.finish();
+                _ = tokio::time::timeout(BYE_LINGER, send.stopped()).await;
+                break;
+            }
+        }
+    }
+    conn.close(0u32.into(), b"bye");
+}
+
+async fn recv_loop(
+    conn: quinn::Connection,
+    mut ctrl: mpsc::Receiver<Control>,
+    frames: std::sync::mpsc::SyncSender<Vec<u8>>,
+    out: mpsc::UnboundedSender<Out>,
+    shared: Arc<Shared>,
+) {
+    let mut reasm = Reassembler::new();
+    // The decode queue overflowed: drop frames until a keyframe.
+    let mut skip_until_key = false;
+    let mut last_request: Option<Instant> = None;
+    let mut last_ping: Option<Instant> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            d = conn.read_datagram() => {
+                let Ok(d) = d else { break };
+                shared.stats.lock().unwrap().add_bytes(d.len());
+                if let Some(f) = reasm.push(&d) {
+                    if !skip_until_key || f.keyframe {
+                        match frames.try_send(f.data) {
+                            Ok(()) => skip_until_key = false,
+                            Err(TrySendError::Full(_)) => skip_until_key = true,
+                            Err(TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                }
+            }
+            c = ctrl.recv() => match c {
+                Some(Control::VideoConfig { .. }) => {
+                    reasm.reset();
+                    skip_until_key = false;
+                }
+                Some(Control::Pong { t_us }) => shared.stats.lock().unwrap().pong(t_us),
+                Some(Control::Bye { .. }) | None => break,
+                Some(_) => {}
+            },
+            _ = tick.tick() => {
+                if last_ping.is_none_or(|t| t.elapsed() >= PING_INTERVAL) {
+                    last_ping = Some(Instant::now());
+                    let t_us = shared.stats.lock().unwrap().now_us();
+                    _ = out.send(Out::Msg(Control::Ping { t_us }));
+                }
+            }
+        }
+        if (reasm.needs_keyframe() || skip_until_key)
+            && last_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL)
+        {
+            last_request = Some(Instant::now());
+            _ = out.send(Out::Msg(Control::RequestKeyframe));
+        }
+    }
+    conn.close(0u32.into(), b"bye");
+}
+
+fn decode_loop(mut dec: Decoder, rx: Receiver<Vec<u8>>, shared: Arc<Shared>, out: mpsc::UnboundedSender<Out>) {
+    let mut last_request: Option<Instant> = None;
+    while let Ok(data) = rx.recv() {
+        match dec.decode(&data) {
+            Ok(Some(f)) => {
+                *shared.latest.lock().unwrap() = Some(Arc::new(f));
+                shared.stats.lock().unwrap().add_frame();
+                let cb = shared.on_frame.lock().unwrap().clone();
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("session: decode failed: {e}");
+                if last_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
+                    last_request = Some(Instant::now());
+                    _ = out.send(Out::Msg(Control::RequestKeyframe));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> StatsState {
+        StatsState {
+            start: Instant::now(),
+            rtt_ms: 0.0,
+            frames: VecDeque::new(),
+            bytes: VecDeque::new(),
+            bytes_sum: 0,
+        }
+    }
+
+    #[test]
+    fn window_drops_old_samples() {
+        let mut s = state();
+        let old = Instant::now() - Duration::from_millis(1500);
+        s.frames.push_back(old);
+        s.bytes.push_back((old, 1000));
+        s.bytes_sum = 1000;
+        s.add_frame();
+        s.add_bytes(250);
+        assert_eq!(s.frames.len(), 1);
+        assert_eq!(s.bytes_sum, 250);
+    }
+
+    #[test]
+    fn rtt_is_smoothed() {
+        let mut s = state();
+        s.start = Instant::now() - Duration::from_millis(100);
+        let t = s.now_us() - 10_000;
+        s.pong(t);
+        assert!((s.rtt_ms - 10.0).abs() < 2.0, "{}", s.rtt_ms);
+        s.pong(s.now_us() - 20_000);
+        assert!(s.rtt_ms > 11.0 && s.rtt_ms < 14.0, "{}", s.rtt_ms);
+    }
+}

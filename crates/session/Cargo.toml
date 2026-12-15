@@ -1,0 +1,20 @@
+[package]
+name = "session"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+proto = { path = "../proto" }
+link = { path = "../link" }
+media = { path = "../media" }
+input = { path = "../input" }
+thiserror.workspace = true
+uuid.workspace = true
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+# Same features as `link` (ring only: aws-lc-rs cannot build under the non-ASCII path).
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+
+[dev-dependencies]
+link = { path = "../link", features = ["testutil"] }
+tokio = { version = "1", features = ["test-util"] }

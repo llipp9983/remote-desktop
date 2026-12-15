@@ -1,0 +1,456 @@
+//! End-to-end session tests over a real loopback QUIC `Link` pair.
+//!
+//! GPU tests encode with the real `media::Encoder` and decode with the real
+//! `media::Decoder`; they take [`GPU`] so encoder sessions do not pile up and the
+//! timing assertions are not disturbed by each other. "Raw" tests drive the host with
+//! a scripted source and talk to it with bare control messages and datagrams.
+use media::windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
+};
+use media::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use media::{EncodedFrame, Encoder, Gpu, Nv12Converter};
+use proto::{Control, InputEvent};
+use session::{
+    read_control, run_host, run_host_filtered, write_control, DesktopSource, FrameSource,
+    InputSink, SessionError, SourceEvent, ViewerSession,
+};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+static GPU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ------------------------------------------------------------------ helpers
+
+#[derive(Clone, Default)]
+struct Recorder {
+    events: Arc<Mutex<Vec<InputEvent>>>,
+    releases: Arc<AtomicUsize>,
+}
+
+struct RecordingSink(Recorder);
+
+impl InputSink for RecordingSink {
+    fn inject(&mut self, ev: &InputEvent) {
+        self.0.events.lock().unwrap().push(ev.clone());
+    }
+    fn release_all(&mut self) {
+        self.0.releases.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A `w`x`h` BGRA texture filled with one color.
+fn solid_bgra_texture(gpu: &Gpu, w: u32, h: u32, bgra: [u8; 4]) -> ID3D11Texture2D {
+    let pixels: Vec<u8> = bgra.iter().copied().cycle().take((w * h * 4) as usize).collect();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr() as *const _,
+        SysMemPitch: w * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+    tex.unwrap()
+}
+
+/// Encodes a solid-color frame with the real encoder every ~16 ms. Optionally
+/// switches to another size after `resize_after` frames (emitting `Resized`).
+struct FakeSource {
+    gpu: Gpu,
+    size: (u32, u32),
+    conv: Nv12Converter,
+    enc: Encoder,
+    tex: ID3D11Texture2D,
+    last: Option<Instant>,
+    frames: u32,
+    resize_after: Option<(u32, (u32, u32))>,
+    /// Number of `next(force_key = true)` calls.
+    forced: Arc<AtomicUsize>,
+}
+
+// SAFETY: test-only; the texture belongs to the multithread-protected device of
+// `gpu` and is used from one thread at a time (media crate threading rule).
+unsafe impl Send for FakeSource {}
+
+impl FakeSource {
+    fn new(w: u32, h: u32) -> FakeSource {
+        let gpu = Gpu::for_output(0).unwrap();
+        let conv = Nv12Converter::new(&gpu, w, h).unwrap();
+        let enc = Encoder::new(&gpu, w, h, 60, 4_000).unwrap();
+        let tex = solid_bgra_texture(&gpu, w, h, [0, 128, 255, 255]);
+        FakeSource {
+            gpu,
+            size: (w, h),
+            conv,
+            enc,
+            tex,
+            last: None,
+            frames: 0,
+            resize_after: None,
+            forced: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl FrameSource for FakeSource {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn next(&mut self, force_key: bool) -> Result<SourceEvent, SessionError> {
+        if let Some(last) = self.last {
+            let due = last + Duration::from_millis(16);
+            let now = Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        self.last = Some(Instant::now());
+        if force_key {
+            self.forced.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some((n, (w, h))) = self.resize_after {
+            if self.frames == n {
+                self.resize_after = None;
+                self.conv = Nv12Converter::new(&self.gpu, w, h).unwrap();
+                self.enc = Encoder::new(&self.gpu, w, h, 60, 4_000).unwrap();
+                self.tex = solid_bgra_texture(&self.gpu, w, h, [255, 0, 0, 255]);
+                self.size = (w, h);
+                return Ok(SourceEvent::Resized { width: w, height: h });
+            }
+        }
+        self.frames += 1;
+        let nv12 = self.conv.convert(&self.tex)?;
+        if let Some(f) = self.enc.encode(&nv12, force_key)? {
+            return Ok(SourceEvent::Encoded(f));
+        }
+        Ok(match self.enc.poll()? {
+            Some(f) => SourceEvent::Encoded(f),
+            None => SourceEvent::Idle,
+        })
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.enc.set_bitrate(kbps);
+    }
+}
+
+async fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cond()
+}
+
+fn frame_size(v: &ViewerSession) -> Option<(u32, u32)> {
+    v.latest_frame().map(|f| (f.width, f.height))
+}
+
+// ------------------------------------------------------------------ GPU tests
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_flow_and_input_arrives() {
+    let _gpu = GPU.lock().await;
+    let source = FakeSource::new(320, 240);
+    let rec = Recorder::default();
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task = tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone()))));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let r = repaints.clone();
+    viewer.on_frame(Box::new(move || {
+        r.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    assert!(
+        wait_until(Duration::from_secs(1), || frame_size(&viewer) == Some((320, 240))).await,
+        "no 320x240 frame within 1 s"
+    );
+    let key = InputEvent::Key { scancode: 0x1E, extended: false, down: true };
+    viewer.send_input(key.clone());
+    assert!(
+        wait_until(Duration::from_secs(1), || rec.events.lock().unwrap().contains(&key)).await,
+        "input did not reach the sink within 1 s"
+    );
+    assert!(wait_until(Duration::from_secs(1), || repaints.load(Ordering::SeqCst) > 0).await);
+    viewer.set_bitrate(2_000);
+    viewer.close();
+    tokio::time::timeout(Duration::from_secs(5), host_task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resize_reaches_viewer() {
+    let _gpu = GPU.lock().await;
+    let mut source = FakeSource::new(320, 240);
+    source.resize_after = Some((20, (640, 480)));
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task =
+        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(Recorder::default()))));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(1), || frame_size(&viewer) == Some((320, 240))).await,
+        "no 320x240 frame"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || frame_size(&viewer) == Some((640, 480))).await,
+        "viewer never showed the resized 640x480 frame"
+    );
+    viewer.close();
+    tokio::time::timeout(Duration::from_secs(5), host_task).await.unwrap().unwrap().unwrap();
+}
+
+fn header(d: &[u8]) -> (u32, u16, u16, bool) {
+    (
+        u32::from_le_bytes(d[0..4].try_into().unwrap()),
+        u16::from_le_bytes(d[4..6].try_into().unwrap()),
+        u16::from_le_bytes(d[6..8].try_into().unwrap()),
+        d[8] & 1 != 0,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_datagrams_recover_via_keyframe() {
+    let _gpu = GPU.lock().await;
+    let source = FakeSource::new(320, 240);
+    let forced = source.forced.clone();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let forced_at_drop = Arc::new(AtomicUsize::new(usize::MAX));
+    let (d, f, fad) = (dropped.clone(), forced.clone(), forced_at_drop.clone());
+    // Lose the first fragment of frame 15 (a P frame: frames 0.. start with one key).
+    let filter = Box::new(move |dg: &[u8]| {
+        let (id, idx, _, key) = header(dg);
+        if id == 15 && idx == 0 && !key {
+            fad.store(f.load(Ordering::SeqCst), Ordering::SeqCst);
+            d.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
+    });
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task = tokio::spawn(run_host_filtered(
+        host,
+        Box::new(source),
+        Box::new(RecordingSink(Recorder::default())),
+        Some(filter),
+    ));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    let frames = Arc::new(AtomicUsize::new(0));
+    let fr = frames.clone();
+    viewer.on_frame(Box::new(move || {
+        fr.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    assert!(wait_until(Duration::from_secs(2), || dropped.load(Ordering::SeqCst)).await, "no drop");
+    let t0 = Instant::now();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            forced.load(Ordering::SeqCst) > forced_at_drop.load(Ordering::SeqCst)
+        })
+        .await,
+        "source was never asked for a keyframe after the loss"
+    );
+    let after_key = frames.load(Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(2).saturating_sub(t0.elapsed()), || {
+            frames.load(Ordering::SeqCst) > after_key
+        })
+        .await,
+        "no new frame after the recovery keyframe"
+    );
+    viewer.close();
+    tokio::time::timeout(Duration::from_secs(5), host_task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_releases_keys() {
+    let _gpu = GPU.lock().await;
+    let source = FakeSource::new(320, 240);
+    let rec = Recorder::default();
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task = tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(rec.clone()))));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    let key = InputEvent::Key { scancode: 0x2A, extended: false, down: true };
+    viewer.send_input(key.clone());
+    assert!(wait_until(Duration::from_secs(1), || rec.events.lock().unwrap().contains(&key)).await);
+    assert_eq!(rec.releases.load(Ordering::SeqCst), 0);
+    viewer.close();
+    assert!(
+        wait_until(Duration::from_secs(2), || rec.releases.load(Ordering::SeqCst) > 0).await,
+        "release_all not called after the viewer closed"
+    );
+    tokio::time::timeout(Duration::from_secs(5), host_task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_report_rtt() {
+    let _gpu = GPU.lock().await;
+    let source = FakeSource::new(320, 240);
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let host_task =
+        tokio::spawn(run_host(host, Box::new(source), Box::new(RecordingSink(Recorder::default()))));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let s = viewer.stats();
+    assert!(s.rtt_ms > 0.0, "rtt {}", s.rtt_ms);
+    assert!(s.fps > 10.0, "fps {}", s.fps);
+    assert!(s.kbps > 0.0, "kbps {}", s.kbps);
+    viewer.close();
+    tokio::time::timeout(Duration::from_secs(5), host_task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_source_produces_keyframe() {
+    let _gpu = GPU.lock().await;
+    let mut src = DesktopSource::new(0, 60, 8_000).unwrap();
+    let (w, h) = src.size();
+    assert!(w > 0 && h > 0);
+    let rect = src.desktop_rect().expect("desktop rect");
+    assert!(rect.w > 0 && rect.h > 0);
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut got = None;
+    while Instant::now() < end && got.is_none() {
+        if let SourceEvent::Encoded(f) = src.next(true).unwrap() {
+            got = Some(f);
+        }
+    }
+    let f: EncodedFrame = got.expect("no encoded desktop frame within 3 s");
+    assert!(f.keyframe);
+}
+
+// ------------------------------------------------------------------ raw host tests
+
+/// Emits tiny fake frames every 5 ms. The first frame is never a keyframe (even
+/// when forced) so the host's "keyframe first" gate can be checked; afterwards a
+/// frame is a keyframe exactly when forced.
+struct ScriptSource {
+    calls: u32,
+    keyframes: Arc<AtomicUsize>,
+}
+
+impl FrameSource for ScriptSource {
+    fn size(&self) -> (u32, u32) {
+        (64, 48)
+    }
+    fn next(&mut self, force_key: bool) -> Result<SourceEvent, SessionError> {
+        std::thread::sleep(Duration::from_millis(5));
+        self.calls += 1;
+        let keyframe = force_key && self.calls > 1;
+        if keyframe {
+            self.keyframes.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(SourceEvent::Encoded(EncodedFrame { data: vec![self.calls as u8; 32], keyframe }))
+    }
+    fn set_bitrate(&mut self, _kbps: u32) {}
+}
+
+struct RawViewer {
+    conn: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+async fn raw_session() -> (RawViewer, Arc<AtomicUsize>, Recorder, tokio::task::JoinHandle<Result<(), SessionError>>) {
+    let keyframes = Arc::new(AtomicUsize::new(0));
+    let rec = Recorder::default();
+    let (host, viewer) = link::testutil::linked_pair().await;
+    let task = tokio::spawn(run_host(
+        host,
+        Box::new(ScriptSource { calls: 0, keyframes: keyframes.clone() }),
+        Box::new(RecordingSink(rec.clone())),
+    ));
+    let (mut send, mut recv) = viewer.conn.open_bi().await.unwrap();
+    write_control(&mut send, &Control::Hello { device_id: uuid::Uuid::nil(), name: String::new() })
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), read_control(&mut recv))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Control::VideoConfig { width: 64, height: 48 });
+    (RawViewer { conn: viewer.conn, send, recv }, keyframes, rec, task)
+}
+
+#[tokio::test]
+async fn first_frame_after_video_config_is_keyframe() {
+    let (v, _, _, _task) = raw_session().await;
+    let d = tokio::time::timeout(Duration::from_secs(2), v.conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, _, _, key) = header(&d);
+    assert!(key, "first datagram after VideoConfig is not a keyframe");
+    assert_eq!(id, 0);
+}
+
+#[tokio::test]
+async fn keyframe_requests_are_rate_limited() {
+    let (mut v, keyframes, _, _task) = raw_session().await;
+    tokio::time::timeout(Duration::from_secs(2), v.conn.read_datagram()).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let k0 = keyframes.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        write_control(&mut v.send, &Control::RequestKeyframe).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(keyframes.load(Ordering::SeqCst), k0 + 1, "a burst must give exactly one keyframe");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    write_control(&mut v.send, &Control::RequestKeyframe).await.unwrap();
+    assert!(
+        wait_until(Duration::from_millis(500), || keyframes.load(Ordering::SeqCst) == k0 + 2).await,
+        "request after 200 ms not honored"
+    );
+}
+
+#[tokio::test]
+async fn ping_gets_pong() {
+    let (mut v, _, _, _task) = raw_session().await;
+    write_control(&mut v.send, &Control::Ping { t_us: 4242 }).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_control(&mut v.recv).await.unwrap() {
+                Some(Control::Pong { t_us }) => return t_us,
+                Some(_) => continue,
+                None => panic!("stream ended"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, 4242);
+}
+
+#[tokio::test]
+async fn bye_releases_keys_and_ends_host() {
+    let (mut v, _, rec, task) = raw_session().await;
+    let key = InputEvent::Key { scancode: 0x1D, extended: false, down: true };
+    write_control(&mut v.send, &Control::Input(key.clone())).await.unwrap();
+    assert!(wait_until(Duration::from_secs(1), || rec.events.lock().unwrap().contains(&key)).await);
+    write_control(&mut v.send, &Control::Bye { reason: proto::ByeReason::User }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(rec.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn connection_loss_releases_keys() {
+    let (v, _, rec, task) = raw_session().await;
+    v.conn.close(0u32.into(), b"gone");
+    tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(rec.releases.load(Ordering::SeqCst), 1);
+}

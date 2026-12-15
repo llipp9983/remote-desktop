@@ -52,6 +52,8 @@ pub struct Capturer {
     display_index: u32,
     dup: Option<IDXGIOutputDuplication>,
     size: (u32, u32),
+    /// Output position on the virtual desktop: (x, y, width, height).
+    desktop_rect: (i32, i32, i32, i32),
     /// Last desktop image without the pointer.
     desktop: Option<ID3D11Texture2D>,
     /// `desktop` + pointer; what `Frame` hands out.
@@ -78,6 +80,7 @@ impl Capturer {
             display_index,
             dup: None,
             size: (0, 0),
+            desktop_rect: (0, 0, 0, 0),
             desktop: None,
             out: None,
             have_image: false,
@@ -92,6 +95,13 @@ impl Capturer {
     /// Current desktop size.
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Where the captured output sits on the virtual desktop, `(x, y, width,
+    /// height)` in desktop coordinates (`DXGI_OUTPUT_DESC::DesktopCoordinates`, as
+    /// of the last (re)creation; re-read it after `Recreated`).
+    pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
+        self.desktop_rect
     }
 
     /// Waits up to `timeout_ms` for a desktop or pointer update. Never fails because
@@ -371,6 +381,8 @@ impl Capturer {
             self.out = Some(create_texture(&self.device, &tex_desc)?);
             self.size = size;
         }
+        let r = entry.output_desc.DesktopCoordinates;
+        self.desktop_rect = (r.left, r.top, r.right - r.left, r.bottom - r.top);
         self.dup = Some(dup);
         self.have_image = false;
         Ok(())
