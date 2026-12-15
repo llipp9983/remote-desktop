@@ -1,0 +1,171 @@
+//! Real named-pipe round trips: one server, clients in the same process.
+
+use control::{
+    probe, read_msg, write_msg, ClientMsg, ControlClient, ControlServer, HostCommand, HostStatus,
+    NetState, PipeProbe, ServerMsg, PROTOCOL_VERSION,
+};
+use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::timeout;
+use uuid::Uuid;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+
+type Console = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+
+fn pipe() -> String {
+    format!(r"\\.\pipe\remote-test-{}", Uuid::new_v4())
+}
+
+fn my_session() -> u32 {
+    let mut s = 0;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut s).unwrap() };
+    s
+}
+
+fn console() -> (Arc<AtomicU32>, Console) {
+    let cell = Arc::new(AtomicU32::new(my_session()));
+    let c = cell.clone();
+    (cell, Arc::new(move || Some(c.load(Ordering::SeqCst))))
+}
+
+fn status(code: &str) -> HostStatus {
+    HostStatus { code: code.into(), trusted: vec![], sessions: vec![], net: NetState::Ready, sas: false }
+}
+
+async fn next(rx: &mut UnboundedReceiver<ServerMsg>) -> ServerMsg {
+    timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out").expect("channel closed")
+}
+
+/// Connects and waits for the first `Status`, so the server has registered the client.
+async fn join(name: &str, expect: &HostStatus) -> (ControlClient, UnboundedReceiver<ServerMsg>) {
+    let (c, mut rx) = ControlClient::connect(name, true).await.unwrap();
+    assert_eq!(next(&mut rx).await, ServerMsg::Status(expect.clone()));
+    (c, rx)
+}
+
+#[tokio::test]
+async fn status_reaches_every_client_and_late_joiners() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let s1 = status("AAAA-AAAA-AAAA");
+    let s2 = status("BBBB-BBBB-BBBB");
+    server.set_status(s1.clone());
+    let (_a, mut arx) = join(&name, &s1).await;
+    server.set_status(s2.clone());
+    assert_eq!(next(&mut arx).await, ServerMsg::Status(s2.clone()));
+    let (_b, _brx) = join(&name, &s2).await;
+}
+
+async fn cmd(rx: &mut UnboundedReceiver<HostCommand>) -> HostCommand {
+    timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out").expect("channel closed")
+}
+
+#[tokio::test]
+async fn commands_are_forwarded() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, mut cmds) = ControlServer::bind(&name, con).unwrap();
+    let s = status("CCCC-CCCC-CCCC");
+    server.set_status(s.clone());
+    let (a, _arx) = join(&name, &s).await;
+    let id = Uuid::new_v4();
+    a.send(ClientMsg::RemoveTrusted { device_id: id });
+    assert_eq!(cmd(&mut cmds).await, HostCommand::RemoveTrusted(id));
+    a.send(ClientMsg::Disconnect { session: 4 });
+    assert_eq!(cmd(&mut cmds).await, HostCommand::Disconnect(4));
+    a.send(ClientMsg::RegenerateCode);
+    assert_eq!(cmd(&mut cmds).await, HostCommand::RegenerateCode);
+}
+
+#[tokio::test]
+async fn approval_goes_to_console_client_first_answer_wins() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let server = Arc::new(server);
+    let s = status("DDDD-DDDD-DDDD");
+    server.set_status(s.clone());
+    let (a, mut arx) = join(&name, &s).await;
+    let (_b, mut brx) = join(&name, &s).await;
+    let peer = Uuid::new_v4();
+    let srv = server.clone();
+    let ask = tokio::spawn(async move { srv.ask_approval("노트북", peer, false).await });
+    let pa = match next(&mut arx).await {
+        ServerMsg::Approval(p) => p,
+        m => panic!("A got {m:?}"),
+    };
+    let pb = match next(&mut brx).await {
+        ServerMsg::Approval(p) => p,
+        m => panic!("B got {m:?}"),
+    };
+    assert_eq!(pa, pb);
+    assert_eq!((pa.name.as_str(), pa.peer_id, pa.replaces, pa.timeout_ms), ("노트북", peer, false, 60_000));
+    a.send(ClientMsg::Answer { approval: pa.approval, allow: true });
+    assert!(timeout(Duration::from_secs(5), ask).await.unwrap().unwrap());
+    assert_eq!(next(&mut brx).await, ServerMsg::ApprovalClosed { approval: pa.approval });
+}
+
+#[tokio::test]
+async fn approval_without_clients_is_denied_at_once() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let t = Instant::now();
+    assert!(!server.ask_approval("노트북", Uuid::new_v4(), false).await);
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn client_disconnect_denies_its_pending_approval() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let server = Arc::new(server);
+    let s = status("EEEE-EEEE-EEEE");
+    server.set_status(s.clone());
+    let (a, mut arx) = join(&name, &s).await;
+    let srv = server.clone();
+    let ask = tokio::spawn(async move { srv.ask_approval("노트북", Uuid::new_v4(), true).await });
+    assert!(matches!(next(&mut arx).await, ServerMsg::Approval(_)));
+    let t = Instant::now();
+    drop(a);
+    assert!(!timeout(Duration::from_secs(5), ask).await.unwrap().unwrap());
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn second_server_on_same_name_fails() {
+    let name = pipe();
+    let (_cell, c) = console();
+    let (_server, _cmds) = ControlServer::bind(&name, c.clone()).unwrap();
+    assert_eq!(ControlServer::bind(&name, c.clone()).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test]
+async fn probe_sees_server() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (_server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    assert!(matches!(probe(&name), PipeProbe::Present));
+    assert!(matches!(probe(r"\\.\pipe\remote-test-none"), PipeProbe::Absent));
+}
+
+#[tokio::test]
+async fn version_mismatch_is_reported() {
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    server.set_status(status("FFFF-FFFF-FFFF"));
+    let mut raw = ClientOptions::new().open(&name).unwrap();
+    write_msg(&mut raw, &ClientMsg::Hello { version: 99 }).await.unwrap();
+    let first = timeout(Duration::from_secs(5), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(first, Some(ServerMsg::VersionMismatch { server: PROTOCOL_VERSION }));
+    let after = timeout(Duration::from_secs(5), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(after, None);
+}

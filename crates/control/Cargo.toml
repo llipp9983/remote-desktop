@@ -1,0 +1,18 @@
+[package]
+name = "control"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+uuid.workspace = true
+serde.workspace = true
+postcard.workspace = true
+tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_RemoteDesktop",
+] }
