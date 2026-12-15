@@ -161,11 +161,17 @@ impl Sound {
 
     /// Reads the host's `Audio` stream until it ends. Must be called inside
     /// the tokio runtime.
-    pub fn serve(self: &std::sync::Arc<Self>, mut d: Duplex) {
+    pub fn serve(self: &std::sync::Arc<Self>, d: Duplex) {
         let me = self.clone();
+        let Duplex { mut send, mut recv } = d;
         tokio::spawn(async move {
+            // Nothing goes back: end our half cleanly. Dropped instead, it
+            // would reset it, and the service host's relay (which copies both
+            // ways) would end the whole stream.
+            use tokio::io::AsyncWriteExt;
+            _ = send.shutdown().await;
             loop {
-                match read_msg::<AudioMsg>(&mut d.recv, MAX_MSG).await {
+                match read_msg::<AudioMsg>(&mut recv, MAX_MSG).await {
                     Ok(Some(m)) => me.on_msg(m),
                     Ok(None) => break,
                     Err(e) => {

@@ -1392,6 +1392,70 @@ mod tests {
         assert!(wait_for(Duration::from_secs(2), || !side.relay.has_helper()).await);
     }
 
+    /// Service mode sound: the real helper records this PC's sound and it
+    /// reaches a viewer through the agent's relay. Ignored (needs an output
+    /// device; makes a faint beep).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn the_real_helper_sends_sound_to_the_viewer() {
+        let desk = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let roaming = tempfile::tempdir().unwrap();
+        let exe = built_helper_exe();
+        let env = vec![
+            ("REMOTE_DESKTOP_DIR", desk.path().to_path_buf()),
+            ("LOCALAPPDATA", local.path().to_path_buf()),
+            ("APPDATA", roaming.path().to_path_buf()),
+        ];
+        let pick: PickUser = Arc::new(move || {
+            Ok(HelperUser::Exe {
+                exe: exe.clone(),
+                env: env.clone(),
+            })
+        });
+        let side = HelperSide::start_as(Handle::current(), pick);
+        assert!(wait_for(Duration::from_secs(10), || side.relay.has_helper()).await);
+        let (host, viewer_link) = link::testutil::linked_pair().await;
+        let opts = HostOptions {
+            features: proto::features::ALL,
+            handler: Some(side.clone()),
+            ..Default::default()
+        };
+        tokio::spawn(session::run_host_with(
+            host,
+            Box::new(IdleSource),
+            Box::new(NullSink),
+            CancellationToken::new(),
+            opts,
+        ));
+        let sound = Arc::new(crate::sound::Sound::new());
+        sound.set_volume(0);
+        let handler = Arc::new(crate::sound::ViewerHandler { fetch: None, sound: sound.clone() });
+        let _viewer = ViewerSession::start_with(viewer_link, proto::features::AUDIO, Some(handler))
+            .await
+            .unwrap();
+        let tone = audio::Player::start().unwrap();
+        tone.set_format(48_000, 2);
+        let t0 = Instant::now();
+        let mut n = 0u64;
+        while t0.elapsed() < Duration::from_secs(5) && sound.frames() < 24_000 {
+            let mut s = Vec::new();
+            for _ in 0..480 {
+                let v = ((n as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 600.0) as i16;
+                s.extend([v, v]);
+                n += 1;
+            }
+            tone.push(&s);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(tone);
+        side.shutdown();
+        let log = std::fs::read_to_string(roaming.path().join("Remote").join("remote.log")).unwrap_or_default();
+        println!("helper log:\n{log}");
+        println!("viewer got {} frames", sound.frames());
+        assert!(sound.frames() >= 24_000, "only {} frames arrived", sound.frames());
+    }
+
     fn exit_code(p: &Process) -> u32 {
         let mut code = 0;
         unsafe { windows::Win32::System::Threading::GetExitCodeProcess(p.0, &mut code) }.unwrap();
