@@ -242,27 +242,35 @@ pub async fn fetch_manifest(mut d: Duplex, offer: u64) -> io::Result<Vec<EntryHe
 pub async fn fetch_file(mut d: Duplex, offer: u64, index: u32) -> io::Result<(u64, BoxRead)> {
     ask(&mut d, &FetchMsg::File { offer, index }).await?;
     match read_msg::<FetchMsg>(&mut d.recv, MAX_MSG).await? {
-        Some(FetchMsg::FileIs { size }) => Ok((size, Box::new(Exact { inner: d.recv, left: size, _send: d.send }))),
+        Some(FetchMsg::FileIs { size }) => {
+            let stream = (size > 0).then_some((d.recv, d.send));
+            Ok((size, Box::new(Exact { stream, left: size })))
+        }
         other => Err(not_answer(other)),
     }
 }
 
-/// Reads exactly `left` more bytes, then reports the end.
+/// Reads exactly `left` more bytes, then reports the end. The stream is let
+/// go of as soon as the last byte is read (not when the reader is dropped):
+/// the owner's side of it, and the asker's fetch slot, are free at once.
 struct Exact {
-    inner: BoxRead,
+    /// Receiving half, and the sending half kept so the stream is not
+    /// cancelled while being read; `None` once all bytes are read.
+    stream: Option<(BoxRead, BoxWrite)>,
     left: u64,
-    /// Kept so the stream is not cancelled while being read.
-    _send: BoxWrite,
 }
 
 impl AsyncRead for Exact {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.left == 0 || buf.remaining() == 0 {
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         let want = (buf.remaining() as u64).min(self.left) as usize;
+        let Some((inner, _)) = self.stream.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
         let mut part = buf.take(want);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut part) {
+        match Pin::new(inner).poll_read(cx, &mut part) {
             Poll::Ready(Ok(())) => {
                 let n = part.filled().len();
                 if n == 0 {
@@ -272,6 +280,9 @@ impl AsyncRead for Exact {
                 unsafe { buf.assume_init(n) };
                 buf.advance(n);
                 self.left -= n as u64;
+                if self.left == 0 {
+                    self.stream = None;
+                }
                 Poll::Ready(Ok(()))
             }
             other => other,

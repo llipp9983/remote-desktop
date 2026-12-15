@@ -112,6 +112,26 @@ async fn reader_stops_at_the_declared_size() {
 }
 
 #[tokio::test]
+async fn reader_lets_go_of_the_stream_at_the_end() {
+    let (asker, mut owner) = pair();
+    let peer = tokio::spawn(async move {
+        _ = read_msg::<FetchMsg>(&mut owner.recv, MAX_MSG).await;
+        write_msg(&mut owner.send, &FetchMsg::FileIs { size: 3 }).await.unwrap();
+        // Writes until the reader lets go of the stream.
+        let junk = vec![0u8; 4096];
+        while owner.send.write_all(&junk).await.is_ok() {}
+    });
+    let (_, mut r) = fetch_file(asker, 1, 0).await.unwrap();
+    let mut got = Vec::new();
+    r.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got.len(), 3);
+    // Still holding the reader: the stream is released all the same.
+    tokio::time::timeout(Duration::from_secs(5), peer).await.expect("stream still held").unwrap();
+    assert_eq!(r.read(&mut [0u8; 8]).await.unwrap(), 0);
+    drop(r);
+}
+
+#[tokio::test]
 async fn shrunken_file_cuts_the_stream() {
     let (_t, roots, _) = tree();
     let offer = Arc::new(Offer::new(2, roots.clone()));

@@ -12,16 +12,34 @@ use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
 /// Most numbered names tried before giving up.
 const MAX_ATTEMPTS: u32 = 10_000;
 
+/// Longest file name component Windows takes, in UTF-16 units.
+const MAX_NAME_UNITS: usize = 255;
+
 /// `name` for attempt 0, else the number goes before the last extension:
 /// `"a.txt"`, 1 → `"a (1).txt"`. A leading dot alone is not an extension.
+/// A numbered name is kept within 255 UTF-16 units by shortening the part
+/// before the number (whole characters only; the extension is kept unless it
+/// alone leaves no room).
 pub fn unique_name(name: &str, attempt: u32) -> String {
     if attempt == 0 {
         return name.to_owned();
     }
-    match name.rfind('.') {
-        Some(i) if i > 0 => format!("{} ({attempt}){}", &name[..i], &name[i..]),
-        _ => format!("{name} ({attempt})"),
-    }
+    let suffix = format!(" ({attempt})");
+    let units = |s: &str| s.encode_utf16().count();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && units(&name[i..]) + units(&suffix) < MAX_NAME_UNITS => name.split_at(i),
+        _ => (name, ""),
+    };
+    let room = MAX_NAME_UNITS - units(&suffix) - units(ext);
+    let mut used = 0;
+    let end = stem
+        .char_indices()
+        .find(|&(_, c)| {
+            used += c.len_utf16();
+            used > room
+        })
+        .map_or(stem.len(), |(i, _)| i);
+    format!("{}{suffix}{ext}", &stem[..end])
 }
 
 /// Moves `from` (file or folder) into `to_dir` under `name`, or the first
@@ -86,6 +104,31 @@ mod tests {
         assert_eq!(unique_name(".gitignore", 1), ".gitignore (1)");
         assert_eq!(unique_name("a (1).txt", 1), "a (1) (1).txt");
         assert_eq!(unique_name(".config.json", 3), ".config (3).json");
+    }
+
+    #[test]
+    fn numbered_names_stay_within_255_units() {
+        let units = |s: &str| s.encode_utf16().count();
+        // The stem is shortened, the extension kept.
+        let long = format!("{}.txt", "a".repeat(251));
+        let got = unique_name(&long, 12);
+        assert_eq!(units(&got), 255);
+        assert_eq!(got, format!("{} (12).txt", "a".repeat(246)));
+        // Never inside a surrogate pair: 😀 is two units.
+        let emoji = format!("{}.txt", "😀".repeat(125));
+        let got = unique_name(&emoji, 1);
+        assert!(units(&got) <= 255, "{}", units(&got));
+        assert_eq!(got, format!("{} (1).txt", "😀".repeat(123)));
+        // Korean (one unit each) without an extension.
+        let got = unique_name(&"가".repeat(255), 3);
+        assert_eq!(got, format!("{} (3)", "가".repeat(251)));
+        // An extension that alone leaves no room counts as part of the name.
+        let ext_only = format!("a.{}", "b".repeat(253));
+        let got = unique_name(&ext_only, 1);
+        assert_eq!(units(&got), 255);
+        assert!(got.ends_with(" (1)"));
+        // Short names are untouched.
+        assert_eq!(unique_name("a.txt", 9999), "a (9999).txt");
     }
 
     #[test]
