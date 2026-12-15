@@ -14,6 +14,27 @@ use crate::{move_no_replace, safe_rel_path, Limits};
 /// Most random names tried when creating the folder.
 const CREATE_TRIES: u32 = 16;
 
+/// The error inside the `io::Error` that [`Staging::finish`] returns: the
+/// top-level names already saved (final, left in place) before `source`.
+/// Get it with `err.get_ref().and_then(|e| e.downcast_ref::<FinishError>())`.
+#[derive(Debug)]
+pub struct FinishError {
+    pub saved: Vec<String>,
+    pub source: io::Error,
+}
+
+impl std::fmt::Display for FinishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (already saved: {:?})", self.source, self.saved)
+    }
+}
+
+impl std::error::Error for FinishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// A hidden staging folder in `dest`. Dropped without a successful
 /// [`Staging::finish`], it is deleted with everything in it.
 #[derive(Debug)]
@@ -61,16 +82,22 @@ impl Staging {
     /// Moves each top-level entry (in order) from the staging folder into
     /// `dest` under a free name, then removes the empty staging folder.
     /// Returns the names used. On error, entries already moved stay and the
-    /// rest is deleted with the staging folder.
+    /// rest is deleted with the staging folder; the error (same kind as the
+    /// cause) carries a [`FinishError`] listing what was already saved.
     pub fn finish(mut self, top_level: &[String]) -> io::Result<Vec<String>> {
         let limits = Limits::default();
         let mut saved = Vec::with_capacity(top_level.len());
         for name in top_level {
             let single = safe_rel_path(name, &limits).map(|p| p.components().count() == 1).unwrap_or(false);
-            if !single {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad top-level name {name:?}")));
+            let moved = if single {
+                move_no_replace(&self.path.join(name), &self.dest, name)
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad top-level name {name:?}")))
+            };
+            match moved {
+                Ok(n) => saved.push(n),
+                Err(source) => return Err(io::Error::new(source.kind(), FinishError { saved, source })),
             }
-            saved.push(move_no_replace(&self.path.join(name), &self.dest, name)?);
         }
         // Everything named is saved. If something unnamed was left behind,
         // remove_dir fails and Drop removes the folder with it.
@@ -167,7 +194,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = Staging::create(t.path()).unwrap();
         fs::write(s.path().join("a.txt"), "x").unwrap();
-        assert!(s.finish(&["../a.txt".into()]).is_err());
+        let e = s.finish(&["../a.txt".into()]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let fe = e.get_ref().and_then(|e| e.downcast_ref::<FinishError>()).expect("FinishError");
+        assert!(fe.saved.is_empty());
         assert!(names(t.path()).is_empty());
     }
 
@@ -178,7 +208,10 @@ mod tests {
         fs::write(s.path().join("a.txt"), "x").unwrap();
         fs::write(s.path().join("left.txt"), "y").unwrap();
         // "missing" is not in the staging folder: finish fails after moving a.txt.
-        assert!(s.finish(&["a.txt".into(), "missing".into()]).is_err());
+        let e = s.finish(&["a.txt".into(), "missing".into()]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let fe = e.get_ref().and_then(|e| e.downcast_ref::<FinishError>()).expect("FinishError");
+        assert_eq!(fe.saved, ["a.txt"]);
         assert_eq!(names(t.path()), ["a.txt"]);
     }
 }

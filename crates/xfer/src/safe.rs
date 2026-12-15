@@ -68,6 +68,18 @@ pub fn safe_rel_path(wire: &str, limits: &Limits) -> Result<PathBuf, NameError> 
     Ok(out)
 }
 
+/// Characters refused in names: Windows-invalid ones, C0 and C1 controls,
+/// and bidi controls (which can disguise a name, e.g. "fdp.exe" shown as "exe.pdf").
+fn bad_char(c: char) -> bool {
+    matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        || (c as u32) < 0x20
+        || ('\u{80}'..='\u{9f}').contains(&c)
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || c == '\u{200e}'
+        || c == '\u{200f}'
+}
+
 fn check_component(part: &str) -> Result<(), NameError> {
     if part.is_empty() {
         return Err(NameError::Empty);
@@ -75,7 +87,7 @@ fn check_component(part: &str) -> Result<(), NameError> {
     if part == "." || part == ".." {
         return Err(NameError::DotDot);
     }
-    if part.chars().any(|c| matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20) {
+    if part.chars().any(bad_char) {
         return Err(NameError::BadChar);
     }
     if part.ends_with('.') || part.ends_with(' ') {
@@ -118,6 +130,11 @@ mod tests {
         assert_eq!(safe_rel_path("a:b", &l), Err(NameError::BadChar));
         assert_eq!(safe_rel_path("a\u{1f}", &l), Err(NameError::BadChar));
         assert_eq!(safe_rel_path("a\0", &l), Err(NameError::BadChar));
+        for c in ['\u{80}', '\u{9f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}'] {
+            assert_eq!(safe_rel_path(&format!("a{c}b.txt"), &l), Err(NameError::BadChar), "{:X}", c as u32);
+        }
+        assert!(safe_rel_path("a\u{a0}b", &l).is_ok()); // just past C1: NBSP is fine
+        assert!(safe_rel_path("a\u{200d}b", &l).is_ok()); // ZWJ (emoji) is fine
         assert_eq!(safe_rel_path("Aux.Txt", &l), Err(NameError::Reserved));
         assert_eq!(safe_rel_path("conin$", &l), Err(NameError::Reserved));
         assert_eq!(safe_rel_path("lpt³.x", &l), Err(NameError::Reserved));

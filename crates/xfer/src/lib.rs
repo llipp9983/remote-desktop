@@ -8,7 +8,7 @@ mod unique;
 mod walk;
 
 pub use safe::{safe_rel_path, NameError};
-pub use staging::Staging;
+pub use staging::{FinishError, Staging};
 pub use unique::{move_no_replace, unique_name};
 pub use walk::{walk, LocalEntry};
 
