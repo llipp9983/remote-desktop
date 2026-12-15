@@ -226,7 +226,7 @@ impl ViewerSession {
                 }
             }
         });
-        let streams = Streams::new(conn.clone());
+        let streams = Streams::new(conn.clone(), link::protocol_version(&conn) >= 2);
         tokio::spawn(recv_loop(
             conn.clone(),
             ctrl_rx,
@@ -395,21 +395,28 @@ async fn recv_loop(
                     }
                 }
             }
-            c = ctrl.recv() => match c {
-                Some(Control::VideoConfig { width, height }) => {
-                    *shared.video_size.lock().unwrap() = Some((width, height));
-                    reasm.reset();
-                    skip_until_key = false;
+            c = ctrl.recv() => {
+                // The host sends `Features` (if at all) right after `VideoConfig`
+                // and `HostCaps`: anything else first means none is coming.
+                if !matches!(c, Some(Control::VideoConfig { .. } | Control::HostCaps { .. } | Control::Features { .. })) {
+                    streams.no_peer_features();
                 }
-                Some(Control::Pong { t_us }) => shared.stats.lock().unwrap().pong(t_us),
-                Some(Control::HostCaps { sas }) => *shared.host_caps.lock().unwrap() = Some(sas),
-                Some(Control::Monitors { list, current }) => {
-                    *shared.monitors.lock().unwrap() = Some((list, current));
+                match c {
+                    Some(Control::VideoConfig { width, height }) => {
+                        *shared.video_size.lock().unwrap() = Some((width, height));
+                        reasm.reset();
+                        skip_until_key = false;
+                    }
+                    Some(Control::Pong { t_us }) => shared.stats.lock().unwrap().pong(t_us),
+                    Some(Control::HostCaps { sas }) => *shared.host_caps.lock().unwrap() = Some(sas),
+                    Some(Control::Monitors { list, current }) => {
+                        *shared.monitors.lock().unwrap() = Some((list, current));
+                    }
+                    Some(Control::Features { bits }) => streams.set_peer_features(bits),
+                    Some(Control::Bye { .. }) | None => break,
+                    Some(_) => {}
                 }
-                Some(Control::Features { bits }) => streams.set_peer_features(bits),
-                Some(Control::Bye { .. }) | None => break,
-                Some(_) => {}
-            },
+            }
             _ = tick.tick() => {
                 if conn.close_reason().is_some() {
                     break;

@@ -486,7 +486,7 @@ pub async fn run_host_with(
     }
     // The control stream (the viewer's first) is taken: from here on every
     // stream the viewer opens is a side stream.
-    let streams = Streams::new(conn.clone());
+    let streams = Streams::new(conn.clone(), v2);
     let own = if v2 { features } else { 0 };
     if let Some(h) = &handler {
         h.on_session(streams.clone());
@@ -605,53 +605,60 @@ pub async fn run_host_with(
                     }
                 }
             }
-            msg = ctrl_rx.recv() => match msg {
-                Some(Control::Input(ev)) => guard.sink.inject(&ev),
-                Some(Control::SelectMonitor { device }) => {
-                    if !list.iter().any(|m| m.device == device) {
-                        if !unknown_monitor_logged {
-                            unknown_monitor_logged = true;
-                            eprintln!("session: viewer asked for unknown display {device:?}; ignored");
+            msg = ctrl_rx.recv() => {
+                // The viewer sends `Features` (if at all) right after `Hello`:
+                // anything else first means none is coming.
+                if !matches!(msg, Some(Control::Features { .. })) {
+                    streams.no_peer_features();
+                }
+                match msg {
+                    Some(Control::Features { bits }) => streams.set_peer_features(bits),
+                    Some(Control::Input(ev)) => guard.sink.inject(&ev),
+                    Some(Control::SelectMonitor { device }) => {
+                        if !list.iter().any(|m| m.device == device) {
+                            if !unknown_monitor_logged {
+                                unknown_monitor_logged = true;
+                                eprintln!("session: viewer asked for unknown display {device:?}; ignored");
+                            }
+                        } else if select_limit.allow(Instant::now()) {
+                            // The switch itself forces the keyframe (`Resized`).
+                            shared.request_select(&device);
+                            later_select = None;
+                        } else {
+                            // Too soon after the last one: the latest request is applied
+                            // when the interval ends (the user's last click wins).
+                            later_select = Some(device);
                         }
-                    } else if select_limit.allow(Instant::now()) {
-                        // The switch itself forces the keyframe (`Resized`).
-                        shared.request_select(&device);
-                        later_select = None;
-                    } else {
-                        // Too soon after the last one: the latest request is applied
-                        // when the interval ends (the user's last click wins).
-                        later_select = Some(device);
                     }
-                }
-                Some(Control::RequestKeyframe) => {
-                    if last_key_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
-                        last_key_request = Some(Instant::now());
-                        shared.want_key.store(true, Ordering::Release);
-                    }
-                }
-                Some(Control::SecureAttention) => {
-                    if !sas {
-                        if !sas_refused_logged {
-                            sas_refused_logged = true;
-                            eprintln!("session: Ctrl+Alt+Del requested but not supported here; ignored");
+                    Some(Control::RequestKeyframe) => {
+                        if last_key_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
+                            last_key_request = Some(Instant::now());
+                            shared.want_key.store(true, Ordering::Release);
                         }
-                    } else if sas_limit.allow(Instant::now()) {
-                        guard.sink.secure_attention();
                     }
-                }
-                Some(Control::SetBitrate { kbps: k }) => {
-                    kbps = k.max(1);
-                    shared.bitrate.store(kbps, Ordering::Release);
-                }
-                Some(Control::Ping { t_us }) => {
-                    if write_control(&mut send, &Control::Pong { t_us }).await.is_err() {
-                        break (Ok(()), None);
+                    Some(Control::SecureAttention) => {
+                        if !sas {
+                            if !sas_refused_logged {
+                                sas_refused_logged = true;
+                                eprintln!("session: Ctrl+Alt+Del requested but not supported here; ignored");
+                            }
+                        } else if sas_limit.allow(Instant::now()) {
+                            guard.sink.secure_attention();
+                        }
                     }
+                    Some(Control::SetBitrate { kbps: k }) => {
+                        kbps = k.max(1);
+                        shared.bitrate.store(kbps, Ordering::Release);
+                    }
+                    Some(Control::Ping { t_us }) => {
+                        if write_control(&mut send, &Control::Pong { t_us }).await.is_err() {
+                            break (Ok(()), None);
+                        }
+                    }
+                    Some(Control::Bye { .. }) | None => break (Ok(()), None),
+                    Some(_) => {}
                 }
-                Some(Control::Features { bits }) => streams.set_peer_features(bits),
-                Some(Control::Bye { .. }) | None => break (Ok(()), None),
-                Some(_) => {}
-            },
+            }
         }
     };
 

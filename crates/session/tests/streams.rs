@@ -294,3 +294,88 @@ async fn on_session_lets_host_open_first() {
     assert!(host_sessions.try_recv().is_err(), "on_session once");
     assert!(wait_until(Duration::from_secs(2), || viewer_streams.peer_features() == Some(features::ALL)).await);
 }
+
+type Opened = (Result<(), String>, Duration);
+
+/// Opens a `kind` stream from `on_session` at once (no waiting for features)
+/// and reports how that went and how long it took.
+struct OpensAtStart(StreamKind, mpsc::UnboundedSender<Opened>);
+
+impl StreamHandler for OpensAtStart {
+    fn on_session(&self, streams: Streams) {
+        let (kind, tx) = (self.0, self.1.clone());
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let r = match streams.open(kind).await {
+                Ok((mut send, _recv)) => {
+                    send.write_all(b"early").await.unwrap();
+                    send.finish().unwrap();
+                    // Keep the stream until the peer has read it.
+                    _ = send.stopped().await;
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            _ = tx.send((r, t0.elapsed()));
+        });
+    }
+    fn on_stream(&self, _kind: StreamKind, _send: quinn::SendStream, _recv: quinn::RecvStream, _streams: Streams) {}
+}
+
+async fn next_opened(rx: &mut mpsc::UnboundedReceiver<Opened>) -> Opened {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("open never finished")
+        .unwrap()
+}
+
+/// `open` right from `on_session` waits for the viewer's `Features` instead of
+/// being refused because they have not arrived yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_from_on_session_waits_for_peer_features() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let (tx, mut opened) = mpsc::unbounded_channel();
+    let _task = spawn_host(host, features::ALL, Some(Arc::new(OpensAtStart(StreamKind::Clip, tx))));
+    let (viewer_handler, mut viewer_got) = recording();
+    let _viewer = ViewerSession::start_with(viewer_link, features::CLIP_TEXT, Some(viewer_handler)).await.unwrap();
+    let (kind, bytes, _) = next_got(&mut viewer_got).await;
+    assert_eq!((kind, bytes.as_slice()), (StreamKind::Clip, &b"early"[..]));
+    let (r, _) = next_opened(&mut opened).await;
+    assert_eq!(r, Ok(()));
+}
+
+/// A peer that will never announce features: `open` fails, promptly on rmt/1
+/// (known at once), and on rmt/2 once the peer's setup shows none is coming
+/// (well before the wait bound).
+#[tokio::test(flavor = "multi_thread")]
+async fn open_without_peer_features_fails_promptly() {
+    // rmt/2, the viewer offers nothing: the host learns it from the next control message.
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let (tx, mut opened) = mpsc::unbounded_channel();
+    let _task = spawn_host(host, features::ALL, Some(Arc::new(OpensAtStart(StreamKind::Clip, tx))));
+    let viewer = ViewerSession::start(viewer_link).await.unwrap();
+    let (r, took) = next_opened(&mut opened).await;
+    assert!(r.is_err());
+    assert!(took < session::streams::PEER_FEATURES_WAIT, "took {took:?}");
+
+    // rmt/2, the host offers nothing: the viewer learns it after HostCaps.
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let _task2 = spawn_host(host, 0, None);
+    let viewer2 = ViewerSession::start_with(viewer_link, features::ALL, None).await.unwrap();
+    let t0 = Instant::now();
+    assert!(viewer2.streams().open(StreamKind::Push).await.is_err());
+    assert!(t0.elapsed() < session::streams::PEER_FEATURES_WAIT, "took {:?}", t0.elapsed());
+
+    // rmt/1: known at once, both ways.
+    let (host, viewer_link) = link::testutil::linked_pair_offering(&[link::quic::ALPN_V1]).await;
+    let (tx, mut opened) = mpsc::unbounded_channel();
+    let _task3 = spawn_host(host, features::ALL, Some(Arc::new(OpensAtStart(StreamKind::Clip, tx))));
+    let viewer3 = ViewerSession::start_with(viewer_link, features::ALL, None).await.unwrap();
+    let t0 = Instant::now();
+    assert!(viewer3.streams().open(StreamKind::Push).await.is_err());
+    assert!(t0.elapsed() < Duration::from_millis(200), "took {:?}", t0.elapsed());
+    let (r, took) = next_opened(&mut opened).await;
+    assert!(r.is_err());
+    assert!(took < Duration::from_millis(200), "took {took:?}");
+    drop((viewer, viewer2, viewer3));
+}
