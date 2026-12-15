@@ -53,7 +53,7 @@ async fn host_with_devices(
 
 /// Sends one valid saved-connect Offer (fresh session) whose candidates go nowhere,
 /// so the host session stays open; returns the reply subscription.
-async fn offer(signal: &MemorySignal, host_id: Uuid, d: &TrustedDevice) -> mpsc::Receiver<Vec<u8>> {
+async fn offer(signal: &MemorySignal, host_id: Uuid, d: &TrustedDevice) -> signal::Subscription {
     let rt = new_reply_topic();
     let rx = signal.subscribe(&rt).await.unwrap();
     let session: u64 = rand::random();
@@ -72,14 +72,14 @@ async fn offer(signal: &MemorySignal, host_id: Uuid, d: &TrustedDevice) -> mpsc:
     rx
 }
 
-async fn answered(mut rx: mpsc::Receiver<Vec<u8>>) -> bool {
+async fn answered(mut rx: signal::Subscription) -> bool {
     matches!(
         tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await,
         Ok(Some(b)) if matches!(decode::<SignalMsg>(&b), Ok(SignalMsg::Sealed { .. }))
     )
 }
 
-async fn count_answers(rxs: Vec<mpsc::Receiver<Vec<u8>>>) -> usize {
+async fn count_answers(rxs: Vec<signal::Subscription>) -> usize {
     let mut n = 0;
     for rx in rxs {
         n += answered(rx).await as usize;
@@ -128,4 +128,123 @@ fn sealed_envelope_fields_are_authenticated() {
     assert!(!ok(7, None, rt.clone()));
     assert!(!ok(7, from, Some("rmt/v1/r/attacker".into())));
     assert!(!ok(7, from, None));
+}
+
+// ---------------------------------------------------------------- code sessions
+
+async fn host_with_code() -> (Arc<MemorySignal>, HostHandle, DeviceCode, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let code = store.identity().code.clone();
+    let signal = MemorySignal::new();
+    let cfg = LinkConfig {
+        stun_servers: vec![],
+        connect_timeout: Duration::from_secs(5),
+    };
+    let h = host_listen(Arc::new(Mutex::new(store)), signal.clone(), Arc::new(Yes), cfg).await;
+    (signal, h, code, dir)
+}
+
+/// SpakeHello for `session` on the code topic; returns the host's derived keys.
+async fn spake(
+    signal: &MemorySignal,
+    code: &DeviceCode,
+    session: u64,
+    rt: &str,
+    replies: &mut signal::Subscription,
+) -> SessionKeys {
+    let (s, hello) = Spake::start(code);
+    let msg = SignalMsg::SpakeHello {
+        session,
+        reply_topic: rt.to_string(),
+        msg: hello,
+    };
+    signal.publish(&code.topic(), encode(&msg)).await.unwrap();
+    loop {
+        let b = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .expect("no SpakeReply")
+            .unwrap();
+        if let Ok(SignalMsg::SpakeReply { session: s2, msg }) = decode(&b) {
+            assert_eq!(s2, session);
+            return s.finish(&msg).unwrap();
+        }
+    }
+}
+
+async fn send_offer(signal: &MemorySignal, code: &DeviceCode, session: u64, keys: &SessionKeys) {
+    let offer = SealedBody::Offer {
+        device_id: Uuid::new_v4(),
+        name: "viewer".into(),
+        fingerprint: [9; 32],
+        candidates: vec!["127.0.0.1:9".parse().unwrap()],
+    };
+    let msg = sealed(&keys.seal_key, session, None, None, &offer);
+    signal.publish(&code.topic(), encode(&msg)).await.unwrap();
+}
+
+/// `true` once the host answers the offer with a sealed `PendingApproval`.
+async fn got_pending_approval(replies: &mut signal::Subscription, key: &[u8; 32]) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(m) = recv_until(replies, deadline).await {
+        if let SignalMsg::Sealed { session, from, reply_topic, body } = m {
+            if open_body(key, session, from, reply_topic.as_deref(), &body)
+                == Some(SealedBody::PendingApproval)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn duplicate_spake_hello_does_not_replace_pending_keys() {
+    let (signal, _h, code, _dir) = host_with_code().await;
+    let rt = new_reply_topic();
+    let mut replies = signal.subscribe(&rt).await.unwrap();
+    let session: u64 = rand::random();
+    let keys = spake(&signal, &code, session, &rt, &mut replies).await;
+    // A second hello for the same session (e.g. an attacker replaying the session id).
+    let (_, other) = Spake::start(&DeviceCode::generate());
+    let dup = SignalMsg::SpakeHello { session, reply_topic: rt.clone(), msg: other };
+    signal.publish(&code.topic(), encode(&dup)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send_offer(&signal, &code, session, &keys).await;
+    assert!(got_pending_approval(&mut replies, &keys.seal_key).await);
+}
+
+#[tokio::test]
+async fn garbage_sealed_does_not_drop_the_pending_session() {
+    let (signal, _h, code, _dir) = host_with_code().await;
+    let rt = new_reply_topic();
+    let mut replies = signal.subscribe(&rt).await.unwrap();
+    let session: u64 = rand::random();
+    let keys = spake(&signal, &code, session, &rt, &mut replies).await;
+    let junk = SignalMsg::Sealed { session, from: None, reply_topic: None, body: vec![0; 64] };
+    signal.publish(&code.topic(), encode(&junk)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send_offer(&signal, &code, session, &keys).await;
+    assert!(got_pending_approval(&mut replies, &keys.seal_key).await);
+}
+
+#[tokio::test]
+async fn stun_names_resolve_per_call_and_bad_ones_are_skipped() {
+    let servers = vec![
+        "no-such-host.invalid:3478".to_string(),
+        "not an address".to_string(),
+        "127.0.0.1:3478".to_string(),
+    ];
+    let got = resolve_stun(&servers, Duration::from_secs(3)).await;
+    assert_eq!(got, vec!["127.0.0.1:3478".parse::<SocketAddr>().unwrap()]);
+    assert!(resolve_stun(&[], Duration::from_secs(1)).await.is_empty());
+}
+
+#[test]
+fn peer_names_are_capped_and_sanitized() {
+    assert_eq!(sanitize_name("거실 PC"), "거실 PC");
+    assert_eq!(sanitize_name("a\nb\r\tc\u{202e}d\u{0}"), "abcd");
+    let long = "가".repeat(100);
+    assert_eq!(sanitize_name(&long).chars().count(), MAX_NAME_CHARS);
+    assert_eq!(sanitize_name("  \n "), UNNAMED_DEVICE);
 }

@@ -14,9 +14,9 @@ use pairing::{
     TrustedDevice,
 };
 use proto::{decode, device_topic, encode, DeviceCode, RejectReason, SealedBody, SignalMsg};
-use signal::Signal;
+use signal::{Signal, Subscription};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Public STUN servers resolved by `LinkConfig::default()`.
+/// Public STUN servers used by `LinkConfig::default()` (resolved per session).
 pub const DEFAULT_STUN_SERVERS: &[&str] = &["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 /// How long the host waits for the user's answer; no answer = deny.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,6 +44,13 @@ const MAX_SAVED_PER_DEVICE: usize = 2;
 const MAX_SAVED_TOTAL: usize = 8;
 const RATE_MAX_FAILURES: u32 = 5;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Peer names (chosen by the other side) are cut to this many characters.
+pub const MAX_NAME_CHARS: usize = 40;
+/// Shown for a peer whose name is empty after sanitizing.
+pub const UNNAMED_DEVICE: &str = "이름 없는 기기";
+/// QUIC application close code for a connection the host gives up on because of a
+/// local error (same value as `session::CLOSE_ERROR`).
+pub const CLOSE_ERROR: u32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct Link {
@@ -58,26 +65,66 @@ pub trait Approver: Send + Sync {
 }
 
 /// `connect_timeout` bounds the signaling phase of every connect, measured from the
-/// call (so an offline peer is reported within it); STUN uses part of it. Tests pass
-/// an empty `stun_servers` so only local candidates (incl. 127.0.0.1) are offered.
+/// call (so an offline peer is reported within it); STUN uses part of it.
+/// `stun_servers` are `host:port` strings (or literal `ip:port`), resolved for every
+/// session within its STUN budget, so DNS changes after startup are picked up and an
+/// unresolvable name is just skipped. Tests pass an empty list so only local
+/// candidates (incl. 127.0.0.1) are offered.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
-    pub stun_servers: Vec<SocketAddr>,
+    pub stun_servers: Vec<String>,
     pub connect_timeout: Duration,
 }
 
 impl Default for LinkConfig {
-    /// Resolves [`DEFAULT_STUN_SERVERS`] now (blocking DNS, IPv4 only; unresolvable
-    /// names are skipped) and uses a 10 s connect timeout.
+    /// [`DEFAULT_STUN_SERVERS`] and a 10 s connect timeout. Does no I/O.
     fn default() -> Self {
-        let stun_servers = DEFAULT_STUN_SERVERS
-            .iter()
-            .filter_map(|h| h.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4))
-            .collect();
         LinkConfig {
-            stun_servers,
+            stun_servers: DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
             connect_timeout: Duration::from_secs(10),
         }
+    }
+}
+
+/// Resolves STUN `host:port` names (IPv4 only, the session socket is IPv4) within
+/// `budget`, concurrently; names that fail or time out are skipped. Order is kept.
+pub async fn resolve_stun(servers: &[String], budget: Duration) -> Vec<SocketAddr> {
+    let deadline = Instant::now() + budget;
+    let mut set = tokio::task::JoinSet::new();
+    for (i, s) in servers.iter().enumerate() {
+        let s = s.clone();
+        set.spawn(async move {
+            let found = tokio::time::timeout_at(deadline, tokio::net::lookup_host(s)).await;
+            let v4 = match found {
+                Ok(Ok(mut addrs)) => addrs.find(SocketAddr::is_ipv4),
+                _ => None,
+            };
+            (i, v4)
+        });
+    }
+    let mut got: Vec<(usize, SocketAddr)> = Vec::new();
+    while let Some(r) = set.join_next().await {
+        if let Ok((i, Some(a))) = r {
+            got.push((i, a));
+        }
+    }
+    got.sort_by_key(|(i, _)| *i);
+    got.into_iter().map(|(_, a)| a).collect()
+}
+
+/// A peer-chosen name made safe to show: control and bidi-override characters
+/// removed, trimmed, at most [`MAX_NAME_CHARS`] characters.
+pub fn sanitize_name(name: &str) -> String {
+    let bidi = |c: char| {
+        matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    };
+    let clean: String = name.chars().filter(|&c| !c.is_control() && !bidi(c)).collect();
+    let clean: String = clean.trim().chars().take(MAX_NAME_CHARS).collect();
+    let clean = clean.trim_end().to_string();
+    if clean.is_empty() {
+        UNNAMED_DEVICE.to_string()
+    } else {
+        clean
     }
 }
 
@@ -164,7 +211,7 @@ fn open_body(
 
 /// Next decodable signal message, or `None` once `deadline` passes (or the
 /// subscription ends).
-async fn recv_until(rx: &mut mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<SignalMsg> {
+async fn recv_until(rx: &mut Subscription, deadline: Instant) -> Option<SignalMsg> {
     loop {
         let bytes = tokio::time::timeout_at(deadline, rx.recv()).await.ok()??;
         if let Ok(m) = decode::<SignalMsg>(&bytes) {
@@ -174,18 +221,26 @@ async fn recv_until(rx: &mut mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Opti
 }
 
 /// A fresh UDP socket for one session plus the candidates the peer should try:
-/// the STUN-mapped public address (if any) and the local candidates.
+/// the STUN-mapped public address (if any) and the local candidates. Resolving the
+/// STUN names and querying them share `stun_budget`.
 async fn session_socket(
-    stun: &[SocketAddr],
-    stun_timeout: Duration,
+    stun: &[String],
+    stun_budget: Duration,
 ) -> Result<(UdpSocket, Vec<SocketAddr>), ConnectError> {
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .await
         .map_err(other)?;
     let port = sock.local_addr().map_err(other)?.port();
     let mut cands = Vec::new();
-    if let Some(public) = stun_public_addr(&sock, stun, stun_timeout).await {
-        cands.push(public);
+    if !stun.is_empty() {
+        let deadline = Instant::now() + stun_budget;
+        let servers = resolve_stun(stun, stun_budget).await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !servers.is_empty() && !left.is_zero() {
+            if let Some(public) = stun_public_addr(&sock, &servers, left).await {
+                cands.push(public);
+            }
+        }
     }
     for c in local_candidates(port) {
         if !cands.contains(&c) {
@@ -304,6 +359,8 @@ struct Pending {
     keys: SessionKeys,
     reply_topic: String,
     born: Instant,
+    /// A sealed message for this session already failed to open (counted once).
+    failed: bool,
 }
 
 /// Starts listening on both the code topic and the device topic. Async so both
@@ -345,7 +402,7 @@ pub async fn host_listen(
 }
 
 /// Next message of an optional subscription; pends forever if absent or closed.
-async fn recv_opt(rx: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
+async fn recv_opt(rx: &mut Option<Subscription>) -> Vec<u8> {
     if let Some(r) = rx.as_mut() {
         if let Some(m) = r.recv().await {
             return m;
@@ -358,8 +415,8 @@ async fn recv_opt(rx: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
 impl Host {
     async fn run(
         self: Arc<Self>,
-        mut code_rx: Option<mpsc::Receiver<Vec<u8>>>,
-        mut dev_rx: Option<mpsc::Receiver<Vec<u8>>>,
+        mut code_rx: Option<Subscription>,
+        mut dev_rx: Option<Subscription>,
         mut cmd_rx: mpsc::UnboundedReceiver<()>,
     ) {
         let mut pending: HashMap<u64, Pending> = HashMap::new();
@@ -413,6 +470,12 @@ impl Host {
                 if !reply_topic.starts_with(REPLY_PREFIX) {
                     return; // never publish to arbitrary topics on a stranger's behalf
                 }
+                if pending
+                    .get(&session)
+                    .is_some_and(|p| p.born.elapsed() < PENDING_TTL)
+                {
+                    return; // duplicate hello: keep the keys already agreed
+                }
                 if self
                     .limiter
                     .lock()
@@ -442,6 +505,7 @@ impl Host {
                                 keys,
                                 reply_topic: reply_topic.clone(),
                                 born: Instant::now(),
+                                failed: false,
                             },
                         );
                         self.reply(&reply_topic, &SignalMsg::SpakeReply { session, msg: mine })
@@ -460,9 +524,13 @@ impl Host {
                 reply_topic,
                 body,
             }) => {
-                let Some(p) = pending.remove(&session) else {
+                let Some(p) = pending.get_mut(&session) else {
                     return;
                 };
+                if p.born.elapsed() >= PENDING_TTL {
+                    pending.remove(&session);
+                    return;
+                }
                 match open_body(
                     &p.keys.seal_key,
                     session,
@@ -476,9 +544,11 @@ impl Host {
                         fingerprint,
                         candidates,
                     }) => {
+                        // Only an authenticated offer consumes the pending session.
+                        let p = pending.remove(&session).expect("present");
                         let viewer = TrustedDevice {
                             device_id,
-                            name,
+                            name: sanitize_name(&name),
                             fingerprint,
                             pair_secret: p.keys.pair_secret,
                         };
@@ -488,9 +558,15 @@ impl Host {
                         );
                     }
                     _ => {
-                        self.record_failure();
-                        self.reply(&p.reply_topic, &SignalMsg::WrongCode { session })
-                            .await;
+                        // Wrong code (or junk injected under this session id): keep
+                        // the keys until the TTL so the real offer can still arrive;
+                        // count and report it once.
+                        if !p.failed {
+                            p.failed = true;
+                            let rt = p.reply_topic.clone();
+                            self.record_failure();
+                            self.reply(&rt, &SignalMsg::WrongCode { session }).await;
+                        }
                     }
                 }
             }
@@ -650,7 +726,7 @@ impl Host {
                 .add_trusted(viewer.clone())
                 .is_err()
         {
-            conn.close(0u32.into(), b"store failed");
+            conn.close(CLOSE_ERROR.into(), b"store failed");
             return;
         }
         let _ = self
@@ -755,7 +831,7 @@ pub async fn viewer_connect_code(
                         fingerprint,
                         candidates,
                     }) => {
-                        break (device_id, name, fingerprint, candidates);
+                        break (device_id, sanitize_name(&name), fingerprint, candidates);
                     }
                     _ => {}
                 }

@@ -428,12 +428,12 @@ async fn testutil_pair_is_connected() {
 
 // ---------------------------------------------------------------- replay / tamper
 
-async fn quiet(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, d: Duration) -> bool {
+async fn quiet(rx: &mut signal::Subscription, d: Duration) -> bool {
     tokio::time::timeout(d, rx.recv()).await.is_err()
 }
 
 /// Registers the viewer, then taps the host's device topic like a broker eavesdropper.
-async fn registered_with_tap() -> (World, tokio::sync::mpsc::Receiver<Vec<u8>>, String) {
+async fn registered_with_tap() -> (World, signal::Subscription, String) {
     let mut w = world(true).await;
     let _v = w.code_connect(&w.host.code()).await.unwrap();
     let _h = w.next_incoming().await;
@@ -526,4 +526,25 @@ async fn replayed_ping_gets_no_pong() {
         quiet(&mut replies, Duration::from_secs(1)).await,
         "replayed ping must get no Pong"
     );
+}
+
+/// Every probe/connect subscribes a fresh reply topic; it must be released again.
+#[tokio::test]
+async fn probes_and_connects_do_not_leak_subscriptions() {
+    let mut w = world(true).await;
+    let v = w.code_connect(&w.host.code()).await.expect("code connect");
+    let _h = w.next_incoming().await;
+    let base = w.signal.topic_count();
+    let (me, peer) = {
+        let s = w.viewer.store.lock().unwrap();
+        (s.identity().clone(), s.peers()[0].clone())
+    };
+    for _ in 0..10 {
+        assert!(probe_online(w.signal.clone(), &me, &peer, Duration::from_secs(2)).await);
+    }
+    assert_eq!(w.signal.topic_count(), base, "probes leaked subscriptions");
+    v.conn.close(0u32.into(), b"bye");
+    let _v2 = w.saved_connect().await.expect("saved connect");
+    let _h2 = w.next_incoming().await;
+    assert_eq!(w.signal.topic_count(), base, "connect leaked a subscription");
 }
