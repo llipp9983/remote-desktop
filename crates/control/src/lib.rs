@@ -13,6 +13,8 @@ pub use msg::*;
 pub use route::{approval_targets, Approvals, ClientInfo, Resolved};
 pub use server::{ControlServer, HostCommand};
 
+/// Windows service that launches the agent; the client trusts only its children.
+pub const SERVICE_NAME: &str = "RemoteDesktopHost";
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\remote-desktop-control";
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GRGW;;;IU)";
 pub const PROTOCOL_VERSION: u32 = 1;

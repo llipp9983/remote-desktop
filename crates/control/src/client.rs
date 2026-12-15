@@ -1,22 +1,30 @@
 //! UI side of the control pipe.
+//!
+//! Trust model: a standard user cannot read a SYSTEM process's token, so the
+//! client trusts a pipe server only if its parent process is the running
+//! `RemoteDesktopHost` service (SCM-launched; nobody else can make it a parent).
+//! Task 5 must therefore spawn the agent directly from the service process.
+//! The check runs before the client writes anything, so a rogue pipe instance learns nothing.
 
 use crate::frame::{read_msg, write_msg};
 use crate::msg::{ClientMsg, ServerMsg};
 use crate::PROTOCOL_VERSION;
-use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE};
-use windows::Win32::Security::{
-    CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinLocalSystemSid, PSID, SECURITY_MAX_SID_SIZE,
-    TOKEN_QUERY, TOKEN_USER,
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeProbe {
@@ -38,9 +46,10 @@ pub fn probe(name: &str) -> PipeProbe {
     }
 }
 
-/// Talk to the server only if it runs as SYSTEM, or the pipe name was overridden for development.
-pub fn server_trusted(server_is_system: bool, dev_override: bool) -> bool {
-    server_is_system || dev_override
+/// Talk to the server only if its parent is the host service, or the pipe name
+/// was overridden for development.
+pub fn server_trusted(server_parent_is_service: bool, dev_override: bool) -> bool {
+    server_parent_is_service || dev_override
 }
 
 pub struct ControlClient {
@@ -50,16 +59,22 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
-    /// Connects, checks that the server runs as SYSTEM (unless `dev_override`)
-    /// and says `Hello`. The receiver closes when the server goes away.
+    /// Connects, checks that the server is a child of the host service (unless
+    /// `dev_override`) and says `Hello`. The receiver closes when the server goes away.
     pub async fn connect(
         name: &str,
         dev_override: bool,
     ) -> io::Result<(ControlClient, mpsc::UnboundedReceiver<ServerMsg>)> {
         let pipe = open_pipe(name).await?;
-        let is_system = server_pid(&pipe).and_then(process_is_system).unwrap_or(false);
-        if !server_trusted(is_system, dev_override) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "control pipe server is not SYSTEM"));
+        let from_service = match (server_pid(&pipe).ok().and_then(parent_pid), service_pid(crate::SERVICE_NAME)) {
+            (Some(parent), Some(service)) => parent == service,
+            _ => false,
+        };
+        if !server_trusted(from_service, dev_override) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "control pipe server was not started by the host service",
+            ));
         }
         let (mut rd, mut wr) = tokio::io::split(pipe);
         write_msg(&mut wr, &ClientMsg::Hello { version: PROTOCOL_VERSION }).await?;
@@ -126,30 +141,39 @@ impl Drop for Owned {
     }
 }
 
-/// Whether the process's token user is LocalSystem.
-fn process_is_system(pid: u32) -> io::Result<bool> {
+/// Parent of `pid` from a process snapshot (works unelevated).
+fn parent_pid(pid: u32) -> Option<u32> {
     unsafe {
-        let process = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(io::Error::other)?);
-        let mut token = HANDLE::default();
-        OpenProcessToken(process.0, TOKEN_QUERY, &mut token).map_err(io::Error::other)?;
-        let token = Owned(token);
-
-        let mut len = 0u32;
-        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut len);
-        if len == 0 {
-            return Err(io::Error::other("GetTokenInformation returned no size"));
+        let snap = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        Process32FirstW(snap.0, &mut e).ok()?;
+        loop {
+            if e.th32ProcessID == pid {
+                return Some(e.th32ParentProcessID);
+            }
+            Process32NextW(snap.0, &mut e).ok()?;
         }
-        // u64 storage keeps TOKEN_USER aligned.
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        GetTokenInformation(token.0, TokenUser, Some(buf.as_mut_ptr() as *mut c_void), len, &mut len)
-            .map_err(io::Error::other)?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    }
+}
 
-        let mut sys = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
-        let mut sys_len = SECURITY_MAX_SID_SIZE;
-        let sys_sid = PSID(sys.as_mut_ptr() as *mut c_void);
-        CreateWellKnownSid(WinLocalSystemSid, None, Some(sys_sid), &mut sys_len).map_err(io::Error::other)?;
-        Ok(EqualSid(user.User.Sid, sys_sid).is_ok())
+struct Sc(SC_HANDLE);
+
+impl Drop for Sc {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+/// Process id of the service `name` while it is running.
+fn service_pid(name: &str) -> Option<u32> {
+    unsafe {
+        let scm = Sc(OpenSCManagerW(None, None, SC_MANAGER_CONNECT).ok()?);
+        let svc = Sc(OpenServiceW(scm.0, &HSTRING::from(name), SERVICE_QUERY_STATUS).ok()?);
+        let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
+        let mut needed = 0u32;
+        QueryServiceStatusEx(svc.0, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed).ok()?;
+        let st = std::ptr::read_unaligned(buf.as_ptr() as *const SERVICE_STATUS_PROCESS);
+        (st.dwCurrentState == SERVICE_RUNNING && st.dwProcessId != 0).then_some(st.dwProcessId)
     }
 }
 
@@ -162,5 +186,23 @@ mod tests {
         assert!(server_trusted(true, false));
         assert!(server_trusted(false, true));
         assert!(!server_trusted(false, false));
+    }
+
+    #[test]
+    fn parent_pid_of_spawned_child_is_us() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 3 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let parent = parent_pid(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(parent, Some(std::process::id()));
+    }
+
+    #[test]
+    fn service_pid_of_running_service() {
+        assert!(matches!(service_pid("Schedule"), Some(p) if p != 0));
+        assert_eq!(service_pid("RemoteDesktopHost-does-not-exist"), None);
     }
 }
