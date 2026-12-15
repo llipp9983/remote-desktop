@@ -281,6 +281,7 @@ impl FileSource for RemoteFiles {
             slots: self.slots.clone(),
             waits: self.waits,
             open: None,
+            left: 0,
             done: false,
         }))
     }
@@ -296,6 +297,10 @@ struct RemoteReader {
     waits: Waits,
     /// The stream once opened, with the fetch slot it holds.
     open: Option<(BoxRead, OwnedSemaphorePermit)>,
+    /// Bytes still to come from the open stream (its declared size minus
+    /// what was read): at 0 the stream and slot are let go of, even if the
+    /// reader never asks again (Explorer stops at the size it was told).
+    left: u64,
     /// All bytes were read: the stream and its slot are let go of at once
     /// (Explorer may hold readers it is done with), later reads are the end.
     done: bool,
@@ -312,17 +317,20 @@ impl Read for RemoteReader {
                 let work = async {
                     let slot = self.slots.clone().acquire_owned().await.map_err(io::Error::other)?;
                     let d = self.opener.open_fetch().await?;
-                    let (_, r) = xfer::fetch_file(d, self.offer, self.index).await?;
-                    io::Result::Ok((xfer::with_idle_timeout(r, self.waits.idle), slot))
+                    let (size, r) = xfer::fetch_file(d, self.offer, self.index).await?;
+                    io::Result::Ok((xfer::with_idle_timeout(r, self.waits.idle), slot, size))
                 };
                 let opened = tokio::time::timeout(self.waits.open, work)
                     .await
                     .map_err(|_| timed_out("copied file"))??;
-                self.open = Some(opened);
+                let (r, slot, size) = opened;
+                self.open = Some((r, slot));
+                self.left = size;
             }
             let (r, _) = self.open.as_mut().expect("opened above");
             let n = r.read(buf).await?;
-            if n == 0 {
+            self.left = self.left.saturating_sub(n as u64);
+            if n == 0 || self.left == 0 {
                 self.open = None;
                 self.done = true;
             }
@@ -697,9 +705,11 @@ mod tests {
                 let mut kept = Vec::new();
                 for _ in 0..MAX_FETCHES + 2 {
                     let mut r = src.open(0).unwrap();
-                    let mut got = String::new();
-                    r.read_to_string(&mut got).unwrap();
-                    assert_eq!(got, "안녕");
+                    // Read exactly the declared size, never asking past it
+                    // (as Explorer does): the slot must still be let go of.
+                    let mut got = vec![0u8; "안녕".len()];
+                    r.read_exact(&mut got).unwrap();
+                    assert_eq!(got, "안녕".as_bytes());
                     // Further reads stay at the end (no new stream).
                     assert_eq!(r.read(&mut [0u8; 8]).unwrap(), 0);
                     kept.push(r);
