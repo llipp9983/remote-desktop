@@ -8,15 +8,13 @@ pub struct ClientInfo {
     pub session: u32,
 }
 
-/// Clients in the console session if there are any, otherwise every client.
+/// Only the clients in the console session (the person in front of the PC). None
+/// there, or no console session: nobody, so the approval is denied at once.
 pub fn approval_targets(clients: &[ClientInfo], console: Option<u32>) -> Vec<u64> {
-    if let Some(con) = console {
-        let on_console: Vec<u64> = clients.iter().filter(|c| c.session == con).map(|c| c.id).collect();
-        if !on_console.is_empty() {
-            return on_console;
-        }
-    }
-    clients.iter().map(|c| c.id).collect()
+    let Some(con) = console else {
+        return Vec::new();
+    };
+    clients.iter().filter(|c| c.session == con).map(|c| c.id).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,15 +85,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn console_clients_first() {
+    fn only_console_clients_are_asked() {
         let c = [
             ClientInfo { id: 1, session: 1 },
             ClientInfo { id: 2, session: 2 },
             ClientInfo { id: 3, session: 2 },
         ];
         assert_eq!(approval_targets(&c, Some(2)), vec![2, 3]);
-        assert_eq!(approval_targets(&c, Some(5)), vec![1, 2, 3]);
-        assert_eq!(approval_targets(&c, None), vec![1, 2, 3]);
+        // No client on the console, or no console session: nobody (deny at once).
+        assert!(approval_targets(&c, Some(5)).is_empty());
+        assert!(approval_targets(&c, None).is_empty());
         assert!(approval_targets(&[], Some(1)).is_empty());
     }
 

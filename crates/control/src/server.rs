@@ -102,7 +102,7 @@ impl ControlServer {
         g.status = Some(s);
     }
 
-    /// Asks the UI in front (console session first). No UI → `false` at once;
+    /// Asks the UI in the console session only. No UI there → `false` at once;
     /// no answer within `APPROVAL_TIMEOUT_MS` → `false`.
     pub async fn ask_approval(&self, name: &str, peer_id: Uuid, replaces: bool) -> bool {
         let console = (self.console)();

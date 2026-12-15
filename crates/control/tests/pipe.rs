@@ -1,14 +1,14 @@
 //! Real named-pipe round trips: one server, clients in the same process.
 
 use control::{
-    probe, read_msg, write_msg, ClientMsg, ControlClient, ControlServer, HostCommand, HostStatus,
-    NetState, PipeProbe, ServerMsg, PROTOCOL_VERSION,
+    open_client, probe, read_msg, write_msg, ClientMsg, ControlClient, ControlServer, HostCommand, HostStatus,
+    NetState, PipeProbe, ServerMsg, PIPE_SDDL, PROTOCOL_VERSION,
 };
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -122,6 +122,23 @@ async fn approval_without_clients_is_denied_at_once() {
 }
 
 #[tokio::test]
+async fn approval_is_denied_at_once_without_a_console_client() {
+    let name = pipe();
+    let (cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    let s = status("DDDD-EEEE-FFFF");
+    server.set_status(s.clone());
+    let (_a, mut arx) = join(&name, &s).await;
+    // The console is another session: this client (e.g. a user signed in over
+    // Remote Desktop or switched away) is never asked.
+    cell.store(my_session().wrapping_add(1), Ordering::SeqCst);
+    let t = Instant::now();
+    assert!(!server.ask_approval("노트북", Uuid::new_v4(), false).await);
+    assert!(t.elapsed() < Duration::from_secs(1));
+    assert!(timeout(Duration::from_millis(300), arx.recv()).await.is_err(), "no prompt sent");
+}
+
+#[tokio::test]
 async fn client_disconnect_denies_its_pending_approval() {
     let name = pipe();
     let (_cell, con) = console();
@@ -162,7 +179,7 @@ async fn version_mismatch_is_reported() {
     let (_cell, con) = console();
     let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
     server.set_status(status("FFFF-FFFF-FFFF"));
-    let mut raw = ClientOptions::new().open(&name).unwrap();
+    let mut raw = open_client(&name).unwrap();
     write_msg(&mut raw, &ClientMsg::Hello { version: 99 }).await.unwrap();
     let first = timeout(Duration::from_secs(5), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
     assert_eq!(first, Some(ServerMsg::VersionMismatch { server: PROTOCOL_VERSION }));
@@ -215,9 +232,77 @@ async fn silent_client_is_dropped_after_hello_timeout() {
     let name = pipe();
     let (_cell, con) = console();
     let (_server, _cmds) = ControlServer::bind(&name, con).unwrap();
-    let mut raw = ClientOptions::new().open(&name).unwrap();
+    let mut raw = open_client(&name).unwrap();
     let t = Instant::now();
     let got = timeout(Duration::from_secs(8), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
     assert_eq!(got, None);
     assert!(t.elapsed() >= Duration::from_secs(4));
+}
+
+/// A first pipe instance with `sddl` (raw tokio server, no `ControlServer`).
+fn raw_server(name: &str, sddl: &str) -> NamedPipeServer {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), SDDL_REVISION_1, &mut sd, None)
+            .unwrap();
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let s = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create_with_security_attributes_raw(name, &mut sa as *mut SECURITY_ATTRIBUTES as *mut std::ffi::c_void)
+            .unwrap();
+        LocalFree(Some(HLOCAL(sd.0)));
+        s
+    }
+}
+
+#[tokio::test]
+async fn interactive_users_get_no_create_instance_right_and_the_client_still_works() {
+    // The test user owns the pipes it creates, and `PIPE_SDDL` gives the owner
+    // (the SYSTEM agent in real use) everything. Without that ACE the test user is
+    // just an interactive user, like the real UI talking to the SYSTEM agent.
+    let as_user = PIPE_SDDL.replace("(A;;GA;;;OW)", "");
+    assert_ne!(as_user, PIPE_SDDL, "the owner ACE is in PIPE_SDDL");
+    let name = pipe();
+    let mut server = raw_server(&name, &as_user);
+    // GENERIC_WRITE includes FILE_APPEND_DATA = FILE_CREATE_PIPE_INSTANCE: refused,
+    // and so is adding an instance (squatting the agent's pipe).
+    let err = ClientOptions::new().open(&name).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    let err = ServerOptions::new().create(&name).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    // The real client's access is enough to talk both ways.
+    let mut client = open_client(&name).unwrap();
+    server.connect().await.unwrap();
+    write_msg(&mut client, &ClientMsg::Hello { version: PROTOCOL_VERSION }).await.unwrap();
+    let got: Option<ClientMsg> = read_msg(&mut server).await.unwrap();
+    assert_eq!(got, Some(ClientMsg::Hello { version: PROTOCOL_VERSION }));
+    write_msg(&mut server, &ServerMsg::ApprovalClosed { approval: 7 }).await.unwrap();
+    let got: Option<ServerMsg> = read_msg(&mut client).await.unwrap();
+    assert_eq!(got, Some(ServerMsg::ApprovalClosed { approval: 7 }));
+}
+
+#[tokio::test]
+async fn control_server_serves_several_clients_with_the_pipe_sddl() {
+    // Further instances need FILE_CREATE_PIPE_INSTANCE: the owner (the agent) has it.
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, mut cmds) = ControlServer::bind(&name, con).unwrap();
+    let s = status("JJJJ-JJJJ-JJJJ");
+    server.set_status(s.clone());
+    let (a, _arx) = join(&name, &s).await;
+    let (b, _brx) = join(&name, &s).await;
+    a.send(ClientMsg::RegenerateCode);
+    assert_eq!(cmd(&mut cmds).await, HostCommand::RegenerateCode);
+    b.send(ClientMsg::Disconnect { session: 2 });
+    assert_eq!(cmd(&mut cmds).await, HostCommand::Disconnect(2));
 }

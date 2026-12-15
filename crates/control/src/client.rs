@@ -10,13 +10,19 @@ use crate::frame::{read_msg, write_msg};
 use crate::msg::{ClientMsg, ServerMsg};
 use crate::PROTOCOL_VERSION;
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::time::Duration;
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::net::windows::named_pipe::NamedPipeClient;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -111,11 +117,49 @@ impl Drop for ControlClient {
     }
 }
 
+/// What a client asks for when it opens the pipe: read, write data, write
+/// attributes; never GENERIC_WRITE, whose FILE_APPEND_DATA (= create a pipe
+/// instance) [`crate::PIPE_SDDL`] does not grant to interactive users.
+pub const PIPE_CLIENT_ACCESS: u32 = GENERIC_READ.0 | PIPE_CLIENT_ACCESS_SPECIFIC;
+/// The specific (non-generic) rights in [`PIPE_CLIENT_ACCESS`].
+pub const PIPE_CLIENT_ACCESS_SPECIFIC: u32 = FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0;
+
+/// Opens one client end of the pipe with [`PIPE_CLIENT_ACCESS`] (overlapped,
+/// identification-level impersonation only, like tokio's `ClientOptions`).
+/// Needs a tokio runtime. `ERROR_PIPE_BUSY` while every instance is in use.
+pub fn open_client(name: &str) -> io::Result<NamedPipeClient> {
+    let h = unsafe {
+        CreateFileW(
+            &HSTRING::from(name),
+            PIPE_CLIENT_ACCESS,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0),
+            None,
+        )
+    }
+    .map_err(win32_io)?;
+    // SAFETY: a fresh handle owned by nobody else; ownership moves to the
+    // client (which closes it, also when registering with the runtime fails).
+    unsafe { NamedPipeClient::from_raw_handle(h.0 as RawHandle) }
+}
+
+/// A Win32 error as an `io::Error` with its OS code (so `kind()` works).
+fn win32_io(e: windows::core::Error) -> io::Error {
+    let hr = e.code().0 as u32;
+    if hr & 0xFFFF_0000 == 0x8007_0000 {
+        io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
+    } else {
+        io::Error::other(e)
+    }
+}
+
 /// Opens the pipe, waiting briefly while every instance is busy.
 async fn open_pipe(name: &str) -> io::Result<NamedPipeClient> {
     let mut tries = 0;
     loop {
-        match ClientOptions::new().open(name) {
+        match open_client(name) {
             Ok(p) => return Ok(p),
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && tries < 100 => {
                 tries += 1;
@@ -175,6 +219,11 @@ pub fn service_installed(name: &str) -> bool {
     }
 }
 
+/// Whether the service `name` is running (its process is up). Works unelevated.
+pub fn service_running(name: &str) -> bool {
+    service_pid(name).is_some()
+}
+
 /// Process id of the service `name` while it is running.
 fn service_pid(name: &str) -> Option<u32> {
     unsafe {
@@ -215,6 +264,12 @@ mod tests {
     fn installed_service_is_seen_unelevated() {
         assert!(service_installed("Schedule"));
         assert!(!service_installed("RemoteDesktopHost-does-not-exist"));
+    }
+
+    #[test]
+    fn running_service_is_seen_unelevated() {
+        assert!(service_running("Schedule"));
+        assert!(!service_running("RemoteDesktopHost-does-not-exist"));
     }
 
     #[test]
