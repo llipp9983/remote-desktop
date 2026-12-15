@@ -424,64 +424,81 @@ struct Link {
     peer: PeerBits,
 }
 
+/// What became of one local clipboard change.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Go,
+    /// The peer's side of the sync is gone.
+    Stop,
+}
+
+/// One change of the local clipboard: files become the current offer
+/// (announced if the peer takes them), text goes to the peer. The peer's
+/// bits are read here, at the point of use: the service mode's helper learns
+/// them after the sync started.
+fn on_local(c: LocalClip, peer: &PeerBits, offers: &ClipOffers, echo: &mut TextEcho, to_peer: &mpsc::Sender<ClipMsg>) -> Flow {
+    let (s, private) = match c {
+        LocalClip::Text(s) => (s, false),
+        LocalClip::PrivateText(s) => (s, true),
+        LocalClip::Files(paths) => {
+            let n = paths.len();
+            let bits = peer.load(Ordering::Relaxed);
+            let Some(m) = offers.with(|o| o.local_files(paths, bits)) else {
+                return Flow::Go;
+            };
+            match to_peer.try_send(m) {
+                Ok(()) => {
+                    log!("clipboard: {n} copied item(s) offered");
+                    echo.forget();
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => log!("clipboard: peer is slow; file offer dropped"),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Stop,
+            }
+            return Flow::Go;
+        }
+    };
+    // Something else was copied: the files are no longer offered.
+    offers.with(|o| o.clear());
+    if !echo.should_send(&s) {
+        return Flow::Go;
+    }
+    let len = s.len();
+    let Some(m) = outgoing(s, private, peer.load(Ordering::Relaxed)) else {
+        if len > MAX_TEXT {
+            log!("clipboard: text of {len} bytes not sent (max {MAX_TEXT})");
+        }
+        return Flow::Go;
+    };
+    let sent = match &m {
+        ClipMsg::Text(t) | ClipMsg::PrivateText(t) => t.clone(),
+        ClipMsg::Files { .. } => String::new(),
+    };
+    // Never wait on the peer here: the peer's messages must keep flowing. A
+    // full queue drops this text (newer content follows).
+    match to_peer.try_send(m) {
+        Ok(()) => echo.shared(&sent),
+        Err(mpsc::error::TrySendError::Full(_)) => log!("clipboard: peer is slow; text of {len} bytes dropped"),
+        Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Stop,
+    }
+    Flow::Go
+}
+
 async fn run(clip: Clipboard, mut local: broadcast::Receiver<LocalClip>, mut from_peer: mpsc::Receiver<ClipMsg>, link: Link) {
     let Link { to_peer, opener, offers, peer } = link;
     let rt = Handle::current();
     let slots = Arc::new(Semaphore::new(MAX_FETCHES));
     let mut echo = TextEcho::default();
     loop {
-        let peer_features = peer.load(Ordering::Relaxed);
         tokio::select! {
-            c = local.recv() => {
-                let (s, private) = match c {
-                    Ok(LocalClip::Text(s)) => (s, false),
-                    Ok(LocalClip::PrivateText(s)) => (s, true),
-                    Ok(LocalClip::Files(paths)) => {
-                        let n = paths.len();
-                        let Some(m) = offers.with(|o| o.local_files(paths, peer_features)) else {
-                            continue;
-                        };
-                        match to_peer.try_send(m) {
-                            Ok(()) => {
-                                log!("clipboard: {n} copied item(s) offered");
-                                echo.forget();
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                log!("clipboard: peer is slow; file offer dropped");
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                        continue;
+            c = local.recv() => match c {
+                Ok(c) => {
+                    if on_local(c, &peer, &offers, &mut echo, &to_peer) == Flow::Stop {
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                // Something else was copied: the files are no longer offered.
-                offers.with(|o| o.clear());
-                if !echo.should_send(&s) {
-                    continue;
                 }
-                let len = s.len();
-                let Some(m) = outgoing(s, private, peer_features) else {
-                    if len > MAX_TEXT {
-                        log!("clipboard: text of {len} bytes not sent (max {MAX_TEXT})");
-                    }
-                    continue;
-                };
-                let sent = match &m {
-                    ClipMsg::Text(t) | ClipMsg::PrivateText(t) => t.clone(),
-                    ClipMsg::Files { .. } => String::new(),
-                };
-                // Never wait on the peer here: the peer's messages must keep
-                // flowing. A full queue drops this text (newer content follows).
-                match to_peer.try_send(m) {
-                    Ok(()) => echo.shared(&sent),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        log!("clipboard: peer is slow; text of {len} bytes dropped");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                }
-            }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
             m = from_peer.recv() => match m {
                 Some(ClipMsg::Text(s)) => {
                     echo.shared(&s);
@@ -659,8 +676,11 @@ mod tests {
                     let h = std::thread::spawn(move || r.read(&mut [0u8; 1]).map(|_| ()));
                     held.push(h);
                 }
-                std::thread::sleep(Duration::from_millis(200));
-                assert_eq!(src.slots.available_permits(), 0);
+                let t = std::time::Instant::now();
+                while src.slots.available_permits() != 0 {
+                    assert!(t.elapsed() < Duration::from_secs(5), "slots never all taken");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 // ...so one more waits for a slot and gives up in bounded time.
                 let started = std::time::Instant::now();
                 let e = src.open(9).unwrap().read(&mut [0u8; 1]).unwrap_err();
@@ -683,6 +703,29 @@ mod tests {
             waits: SHORT,
         };
         assert!(src.manifest().is_err());
+    }
+
+    #[test]
+    fn files_use_the_peer_bits_known_when_copied() {
+        // The helper's sync starts with CLIP_TEXT; the viewer's real bits
+        // arrive later. A copy after that is offered.
+        let peer = peer_bits(features::CLIP_TEXT);
+        let offers = ClipOffers::default();
+        let mut echo = TextEcho::default();
+        let (to_peer, mut out) = mpsc::channel(4);
+        let files = || LocalClip::Files(vec![PathBuf::from("C:/a")]);
+        assert_eq!(on_local(files(), &peer, &offers, &mut echo, &to_peer), Flow::Go);
+        assert!(out.try_recv().is_err());
+        peer.store(features::ALL, Ordering::Relaxed);
+        assert_eq!(on_local(files(), &peer, &offers, &mut echo, &to_peer), Flow::Go);
+        assert_eq!(out.try_recv().unwrap(), ClipMsg::Files { offer: 1, count: 1 });
+        assert_eq!(offers.with(|o| o.current().map(|c| c.id)), Some(1));
+        // Text then: sent, and the offer is gone.
+        on_local(LocalClip::Text("t".into()), &peer, &offers, &mut echo, &to_peer);
+        assert_eq!(out.try_recv().unwrap(), ClipMsg::Text("t".into()));
+        assert!(offers.with(|o| o.current()).is_none());
+        drop(out);
+        assert_eq!(on_local(files(), &peer, &offers, &mut echo, &to_peer), Flow::Stop);
     }
 
     #[test]

@@ -82,8 +82,11 @@ impl UserSide {
         let Some(clip) = &self.clip else {
             return log!("host: no clipboard here; clipboard sync off");
         };
-        let bridge = ClipBridge::start(clip.clone(), to_peer, from_peer, opener, self.offers.clone(), peer);
-        *self.bridge.lock().unwrap() = Some(bridge);
+        let mut slot = self.bridge.lock().unwrap();
+        // The old sync goes first: its drop clears the offers, which must not
+        // undo what the new one publishes.
+        drop(slot.take());
+        *slot = Some(ClipBridge::start(clip.clone(), to_peer, from_peer, opener, self.offers.clone(), peer));
     }
 
     /// The viewer's `Clip` stream (portable host): once the viewer's

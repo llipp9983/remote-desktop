@@ -21,7 +21,7 @@ use proto::{EntryHeader, FetchMsg};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
 
@@ -191,8 +191,24 @@ fn open_listed(abs: &std::path::Path) -> io::Result<fs::File> {
     if is_name_surrogate(info.ReparseTag) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "is a link"));
     }
-    drop(f);
-    open(0)
+    // Opened again following the reparse point, so the cloud filter can
+    // supply the contents. It must still be the file checked above: a swap in
+    // between (e.g. a parent folder replaced by a junction) is refused. Such a
+    // swap needs write access to the folders here, i.e. a local program of
+    // this user, not the peer.
+    let again = open(0)?;
+    if file_id(&again)? != file_id(&f)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "changed while opening"));
+    }
+    Ok(again)
+}
+
+/// Volume serial number and file index: which file a handle is open on.
+fn file_id(f: &fs::File) -> io::Result<(u32, u32, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a valid open handle and out-pointer.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.map_err(io::Error::from)?;
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
 /// What the owner said instead of the expected answer.

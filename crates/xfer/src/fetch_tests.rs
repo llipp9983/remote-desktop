@@ -170,3 +170,17 @@ async fn idle_reader_times_out() {
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     drop(w);
 }
+
+#[test]
+fn listed_file_opens_and_is_the_same_file() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let f = open_listed(&a).unwrap();
+    assert_eq!(file_id(&f).unwrap(), file_id(&fs::File::open(&a).unwrap()).unwrap());
+    let b = t.path().join("b.txt");
+    fs::write(&b, "b").unwrap();
+    assert_ne!(file_id(&f).unwrap(), file_id(&fs::File::open(&b).unwrap()).unwrap());
+    // A folder is not served.
+    assert!(open_listed(t.path()).is_err());
+}
