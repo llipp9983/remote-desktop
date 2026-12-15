@@ -184,6 +184,23 @@ fn stop_handle_arg(args: &[String]) -> Option<isize> {
     args.get(i + 1)?.parse().ok()
 }
 
+/// Portable host (the only one, by the single-instance mutex): removes
+/// staging folders a killed receive left on the Desktop, off the UI thread.
+/// (Service mode: the user helper does it.)
+fn sweep_staging() {
+    let spawned = std::thread::Builder::new().name("sweep".into()).spawn(|| match userside::desktop_dir() {
+        Ok(dest) => {
+            for gone in xfer::sweep_stale(&dest) {
+                log!("host: removed stale {}", gone.display());
+            }
+        }
+        Err(e) => log!("host: no Desktop folder to sweep ({e})"),
+    });
+    if let Err(e) = spawned {
+        log!("host: cannot start the staging sweep: {e}");
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--service") {
@@ -230,6 +247,7 @@ fn main() -> eframe::Result {
     log!("ui: host mode {host_mode:?}");
     if host_mode == mode::HostMode::Portable {
         hostside::log_settings(&mut store);
+        sweep_staging();
     }
 
     let options = eframe::NativeOptions {

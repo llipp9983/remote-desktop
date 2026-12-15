@@ -140,10 +140,18 @@ impl TextEcho {
 
 /// The files this side offers the peer: at most one offer, the files last
 /// copied here. Pure state (see [`ClipOffers`] for the shared one).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OfferState {
     last_id: u64,
     current: Option<Arc<Offer>>,
+}
+
+impl Default for OfferState {
+    /// Ids start at a random point: a restarted helper must not reuse an id
+    /// the viewer may still hold for an older offer.
+    fn default() -> Self {
+        OfferState { last_id: rand::random(), current: None }
+    }
 }
 
 impl OfferState {
@@ -156,7 +164,7 @@ impl OfferState {
             self.current = None;
             return None;
         }
-        self.last_id += 1;
+        self.last_id = self.last_id.wrapping_add(1);
         let count = u32::try_from(paths.len()).unwrap_or(u32::MAX);
         self.current = Some(Arc::new(Offer::new(self.last_id, paths)));
         Some(ClipMsg::Files { offer: self.last_id, count })
@@ -273,6 +281,7 @@ impl FileSource for RemoteFiles {
             slots: self.slots.clone(),
             waits: self.waits,
             open: None,
+            done: false,
         }))
     }
 }
@@ -287,10 +296,16 @@ struct RemoteReader {
     waits: Waits,
     /// The stream once opened, with the fetch slot it holds.
     open: Option<(BoxRead, OwnedSemaphorePermit)>,
+    /// All bytes were read: the stream and its slot are let go of at once
+    /// (Explorer may hold readers it is done with), later reads are the end.
+    done: bool,
 }
 
 impl Read for RemoteReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
         let rt = self.rt.clone();
         block(&rt, async {
             if self.open.is_none() {
@@ -306,7 +321,12 @@ impl Read for RemoteReader {
                 self.open = Some(opened);
             }
             let (r, _) = self.open.as_mut().expect("opened above");
-            r.read(buf).await
+            let n = r.read(buf).await?;
+            if n == 0 {
+                self.open = None;
+                self.done = true;
+            }
+            Ok(n)
         })
     }
 }
@@ -548,15 +568,34 @@ mod tests {
     #[test]
     fn local_text_invalidates_file_offer() {
         let mut o = OfferState::default();
+        let first = o.last_id.wrapping_add(1);
         let m = o.local_files(vec![PathBuf::from("C:/a")], features::ALL);
-        assert_eq!(m, Some(ClipMsg::Files { offer: 1, count: 1 }));
-        assert_eq!(o.current().map(|c| c.id), Some(1));
+        assert_eq!(m, Some(ClipMsg::Files { offer: first, count: 1 }));
+        assert_eq!(o.current().map(|c| c.id), Some(first));
         // Text was copied: the files are no longer fetchable.
         o.clear();
         assert!(o.current().is_none());
         let m = o.local_files(vec![PathBuf::from("C:/b"), PathBuf::from("C:/c")], features::ALL);
-        assert_eq!(m, Some(ClipMsg::Files { offer: 2, count: 2 }));
-        assert_eq!(o.current().map(|c| c.id), Some(2));
+        let second = first.wrapping_add(1);
+        assert_eq!(m, Some(ClipMsg::Files { offer: second, count: 2 }));
+        assert_eq!(o.current().map(|c| c.id), Some(second));
+    }
+
+    #[test]
+    fn offer_ids_start_at_random() {
+        // A restarted helper starts elsewhere (not at 1 again).
+        let (a, b) = (OfferState::default(), OfferState::default());
+        assert_ne!(a.last_id, b.last_id);
+        let mut o = OfferState { last_id: u64::MAX, current: None };
+        assert_eq!(o.local_files(vec![PathBuf::from("C:/a")], features::ALL), Some(ClipMsg::Files { offer: 0, count: 1 }));
+    }
+
+    /// The id of the offer `m` announces.
+    fn offer_id(m: Option<ClipMsg>) -> u64 {
+        match m {
+            Some(ClipMsg::Files { offer, .. }) => offer,
+            other => panic!("not a files offer: {other:?}"),
+        }
     }
 
     #[test]
@@ -622,9 +661,8 @@ mod tests {
         std::fs::create_dir(t.path().join("d")).unwrap();
         std::fs::write(t.path().join("d").join("x.txt"), "안녕").unwrap();
         let offers = ClipOffers::default();
-        let m = offers.with(|o| o.local_files(vec![t.path().join("d")], features::ALL));
-        assert_eq!(m, Some(ClipMsg::Files { offer: 1, count: 1 }));
-        let src = remote(Arc::new(ServedBy(offers.clone())), 1, &rt, WAITS);
+        let id = offer_id(offers.with(|o| o.local_files(vec![t.path().join("d")], features::ALL)));
+        let src = remote(Arc::new(ServedBy(offers.clone())), id, &rt, WAITS);
         // Called on a thread outside the runtime, as COM does.
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -640,6 +678,33 @@ mod tests {
                 assert_eq!(e.kind(), io::ErrorKind::NotFound);
                 let e = src.open(1).unwrap().read(&mut [0u8; 8]).unwrap_err();
                 assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            });
+        });
+    }
+
+    #[test]
+    fn readers_read_to_the_end_free_their_slot() {
+        let rt = runtime();
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("x.txt"), "안녕").unwrap();
+        let offers = ClipOffers::default();
+        let id = offer_id(offers.with(|o| o.local_files(vec![t.path().join("x.txt")], features::ALL)));
+        let src = remote(Arc::new(ServedBy(offers)), id, &rt, SHORT);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Explorer may keep readers it is done with: each read to the
+                // end must not hold on to a fetch slot.
+                let mut kept = Vec::new();
+                for _ in 0..MAX_FETCHES + 2 {
+                    let mut r = src.open(0).unwrap();
+                    let mut got = String::new();
+                    r.read_to_string(&mut got).unwrap();
+                    assert_eq!(got, "안녕");
+                    // Further reads stay at the end (no new stream).
+                    assert_eq!(r.read(&mut [0u8; 8]).unwrap(), 0);
+                    kept.push(r);
+                }
+                assert_eq!(src.slots.available_permits(), MAX_FETCHES);
             });
         });
     }
@@ -718,8 +783,10 @@ mod tests {
         assert!(out.try_recv().is_err());
         peer.store(features::ALL, Ordering::Relaxed);
         assert_eq!(on_local(files(), &peer, &offers, &mut echo, &to_peer), Flow::Go);
-        assert_eq!(out.try_recv().unwrap(), ClipMsg::Files { offer: 1, count: 1 });
-        assert_eq!(offers.with(|o| o.current().map(|c| c.id)), Some(1));
+        let m = out.try_recv().unwrap();
+        assert!(matches!(m, ClipMsg::Files { count: 1, .. }), "{m:?}");
+        let id = offer_id(Some(m));
+        assert_eq!(offers.with(|o| o.current().map(|c| c.id)), Some(id));
         // Text then: sent, and the offer is gone.
         on_local(LocalClip::Text("t".into()), &peer, &offers, &mut echo, &to_peer);
         assert_eq!(out.try_recv().unwrap(), ClipMsg::Text("t".into()));

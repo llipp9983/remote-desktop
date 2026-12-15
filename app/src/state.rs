@@ -504,6 +504,11 @@ impl AppState {
                             proto::features::ALL,
                             Some(Arc::new(FetchHandler(offers.clone())) as Arc<dyn session::StreamHandler>),
                         ),
+                        // No clipboard here, and the viewer never takes
+                        // pushes either way; PUSH is announced anyway so the
+                        // bits are non-zero: a `Features` message is sent and
+                        // the host settles what this viewer takes at once
+                        // (with none it waits for the first other message).
                         false => (proto::features::PUSH, None),
                     };
                     match ViewerSession::start_with(link, features, handler).await {
