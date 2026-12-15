@@ -148,6 +148,19 @@ impl Injector {
         v.extend(buttons.into_iter().map(|b| button_input(b, false)));
         let _ = send(&v);
     }
+
+    /// Records a key as pressed without sending it (tests of the tracking).
+    #[cfg(test)]
+    pub(crate) fn track_key_for_test(&self, scancode: u16, extended: bool) {
+        self.pressed.lock().unwrap().keys.push((scancode, extended));
+    }
+
+    /// Keys plus buttons currently tracked as pressed.
+    #[cfg(test)]
+    pub(crate) fn pressed_count_for_test(&self) -> usize {
+        let p = self.pressed.lock().unwrap();
+        p.keys.len() + p.buttons.len()
+    }
 }
 
 impl Drop for Injector {

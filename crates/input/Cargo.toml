@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 proto = { path = "../proto" }
+desktop = { path = "../desktop" }
 thiserror.workspace = true
 windows = { version = "0.101", features = [
     "Win32_Foundation",

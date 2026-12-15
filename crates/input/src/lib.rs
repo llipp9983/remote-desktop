@@ -1,9 +1,12 @@
-//! Input: coordinate mapping, SendInput injector, low-level keyboard hook.
+//! Input: coordinate mapping, SendInput injector (plain and input-desktop
+//! following), low-level keyboard hook.
 
+pub mod follow;
 pub mod hook;
 pub mod inject;
 pub mod map;
 
+pub use follow::DesktopInjector;
 pub use hook::{should_forward, Decision, KeyState, KeyboardHook, Mods};
 pub use inject::Injector;
 pub use map::{abs_to_sendinput, view_to_abs, Rect};

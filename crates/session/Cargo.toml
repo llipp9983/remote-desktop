@@ -17,5 +17,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 
 [dev-dependencies]
+desktop = { path = "../desktop" }
 link = { path = "../link", features = ["testutil"] }
 tokio = { version = "1", features = ["test-util"] }

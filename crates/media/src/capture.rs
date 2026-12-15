@@ -339,7 +339,9 @@ impl Capturer {
         }
     }
 
-    /// (Re)creates the duplication and the internal textures.
+    /// (Re)creates the duplication and the internal textures, first moving this
+    /// thread onto the input desktop (`desktop::follow_input_desktop`), so a
+    /// desktop switch (ACCESS_LOST -> recreate) continues on the new desktop.
     fn open(&mut self) -> Result<(), MediaError> {
         self.dup = None;
         let outputs = desktop_outputs()?;
@@ -358,6 +360,12 @@ impl Capturer {
                 e
             }
         };
+        // Duplicate the desktop that receives input (Default, or Winlogon for the
+        // lock screen / UAC prompt): DuplicateOutput works on this thread's
+        // desktop. Capture threads own no windows, so the switch is allowed.
+        if let Err(e) = desktop::follow_input_desktop() {
+            eprintln!("media: cannot follow the input desktop: {e}");
+        }
         let dup = unsafe { entry.output.DuplicateOutput(&self.device) }.ctx("DuplicateOutput")?;
         let desc = unsafe { dup.GetDesc() };
         let size = (desc.ModeDesc.Width, desc.ModeDesc.Height);

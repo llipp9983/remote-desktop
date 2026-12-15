@@ -104,6 +104,19 @@ impl InputSink for input::Injector {
     }
 }
 
+impl InputSink for input::DesktopInjector {
+    fn inject(&mut self, ev: &InputEvent) {
+        // Errors are logged by the injector thread.
+        input::DesktopInjector::inject(self, ev);
+    }
+    fn release_all(&mut self) {
+        input::DesktopInjector::release_all(self);
+    }
+    fn set_monitor(&mut self, rect: Rect) {
+        input::DesktopInjector::set_monitor(self, rect);
+    }
+}
+
 /// Writes one length-prefixed control message (`u32` LE length + postcard).
 pub async fn write_control<W: AsyncWrite + Unpin>(w: &mut W, msg: &Control) -> std::io::Result<()> {
     let body = proto::encode(msg);

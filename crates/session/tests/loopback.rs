@@ -341,6 +341,29 @@ async fn desktop_source_produces_keyframe() {
     assert!(f.keyframe);
 }
 
+/// The thread that builds the capture pipeline (as the app does, via
+/// `spawn_blocking`) must stay able to change desktop: `SetThreadDesktop` fails with
+/// `ERROR_BUSY` once a thread owns a window or hook, and capture follows the input
+/// desktop from that thread. `attach_to_input_desktop` always calls it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn desktop_source_thread_can_switch_desktop() {
+    let _gpu = GPU.lock().await;
+    tokio::task::spawn_blocking(|| {
+        let mut src = DesktopSource::new(0, 60, 20_000).unwrap();
+        // Encode a little too: the host's encode thread both encodes and rebuilds.
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            src.next(true).unwrap();
+        }
+        desktop::attach_to_input_desktop().expect("SetThreadDesktop on the source thread");
+        assert!(desktop::follow_input_desktop().is_ok());
+        drop(src);
+    })
+    .await
+    .unwrap();
+}
+
 // ------------------------------------------------------------------ raw host tests
 
 /// Emits tiny fake frames every 5 ms. The first frame is never a keyframe (even
