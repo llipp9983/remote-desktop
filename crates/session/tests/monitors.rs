@@ -41,8 +41,9 @@ fn size_of(device: &str) -> (u32, u32) {
 struct TwoOutputs {
     current: String,
     wanted: Option<String>,
-    /// Calls to `select_display`.
+    /// Calls to `select_display`, and the last device passed.
     selects: Arc<AtomicUsize>,
+    last: Arc<Mutex<Option<String>>>,
     /// Set by the test: the output being shown is gone (falls back to A).
     lose: Arc<AtomicBool>,
 }
@@ -73,6 +74,7 @@ impl FrameSource for TwoOutputs {
     }
     fn select_display(&mut self, device: &str) {
         self.selects.fetch_add(1, Ordering::SeqCst);
+        *self.last.lock().unwrap() = Some(device.to_string());
         self.wanted = Some(device.to_string());
     }
     fn current_display(&self) -> Option<String> {
@@ -101,6 +103,7 @@ impl InputSink for SeenSink {
 struct Host {
     list: Arc<Mutex<Vec<MonitorInfo>>>,
     selects: Arc<AtomicUsize>,
+    last: Arc<Mutex<Option<String>>>,
     lose: Arc<AtomicBool>,
     seen: Seen,
     stop: CancellationToken,
@@ -110,6 +113,7 @@ struct Host {
 fn start_host(host: link::Link) -> Host {
     let list = Arc::new(Mutex::new(two()));
     let selects = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(Mutex::new(None));
     let lose = Arc::new(AtomicBool::new(false));
     let seen = Seen::default();
     let stop = CancellationToken::new();
@@ -117,6 +121,7 @@ fn start_host(host: link::Link) -> Host {
         current: A.into(),
         wanted: None,
         selects: selects.clone(),
+        last: last.clone(),
         lose: lose.clone(),
     };
     let l = list.clone();
@@ -131,7 +136,7 @@ fn start_host(host: link::Link) -> Host {
         stop.clone(),
         opts,
     ));
-    Host { list, selects, lose, seen, stop, task }
+    Host { list, selects, last, lose, seen, stop, task }
 }
 
 async fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -220,7 +225,8 @@ async fn unknown_or_rapid_selects_ignored() {
     tokio::time::timeout(Duration::from_secs(2), h.task).await.unwrap().unwrap().unwrap();
 
     // A raw viewer that sends them anyway: the host ignores unknown devices and
-    // takes at most one request per SELECT_INTERVAL.
+    // takes at most one request per SELECT_INTERVAL; one that comes too soon is
+    // applied when the interval ends (the latest wins).
     let (host_link, viewer_link) = link::testutil::linked_pair().await;
     let h = start_host(host_link);
     let (mut send, _recv, _conn) = raw_viewer(viewer_link).await;
@@ -234,12 +240,15 @@ async fn unknown_or_rapid_selects_ignored() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // A at once; B was replaced by the last A, applied once the interval ended.
     let n = h.selects.load(Ordering::SeqCst);
-    assert!((1..=2).contains(&n), "rapid requests reached the source {n} times");
-    // After the interval a request goes through again.
+    assert_eq!(n, 2, "rapid requests reached the source {n} times");
+    assert_eq!(h.last.lock().unwrap().as_deref(), Some(A));
+    // After the interval a request goes through at once again.
     tokio::time::sleep(SELECT_INTERVAL).await;
     write_control(&mut send, &Control::SelectMonitor { device: B.into() }).await.unwrap();
-    assert!(wait_until(Duration::from_secs(1), || h.selects.load(Ordering::SeqCst) == n + 1).await);
+    assert!(wait_until(Duration::from_millis(150), || h.selects.load(Ordering::SeqCst) == n + 1).await);
+    assert_eq!(h.last.lock().unwrap().as_deref(), Some(B));
     assert!(!h.task.is_finished());
     h.stop.cancel();
     tokio::time::timeout(Duration::from_secs(2), h.task).await.unwrap().unwrap().unwrap();

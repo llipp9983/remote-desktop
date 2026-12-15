@@ -510,7 +510,9 @@ pub async fn run_host_with(
     let mut sas_limit = RateLimit::new(SAS_INTERVAL);
     let mut sas_refused_logged = false;
     let mut select_limit = RateLimit::new(SELECT_INTERVAL);
-    let (mut unknown_monitor_logged, mut rapid_select_logged) = (false, false);
+    let mut unknown_monitor_logged = false;
+    // A `SelectMonitor` that came too soon, applied when `select_limit` allows.
+    let mut later_select: Option<String> = None;
     // `Some(reason)` = we end the session and tell the viewer why.
     let (result, bye): (Result<()>, Option<ByeReason>) = loop {
         tokio::select! {
@@ -556,6 +558,13 @@ pub async fn run_host_with(
                     Some(ByeReason::Error),
                 ),
             },
+            _ = sleep_until_allowed(&select_limit), if later_select.is_some() => {
+                if let Some(device) = later_select.take() {
+                    if list.iter().any(|m| m.device == device) && select_limit.allow(Instant::now()) {
+                        shared.request_select(&device);
+                    }
+                }
+            }
             Some(fresh) = mon_rx.recv(), if polling => {
                 // The shown display left the list and the source has not moved on
                 // (e.g. its duplication cannot reopen): back to the primary.
@@ -582,11 +591,13 @@ pub async fn run_host_with(
                             eprintln!("session: viewer asked for unknown display {device:?}; ignored");
                         }
                     } else if select_limit.allow(Instant::now()) {
+                        // The switch itself forces the keyframe (`Resized`).
                         shared.request_select(&device);
-                        shared.want_key.store(true, Ordering::Release);
-                    } else if !rapid_select_logged {
-                        rapid_select_logged = true;
-                        eprintln!("session: display switches closer than {SELECT_INTERVAL:?} ignored");
+                        later_select = None;
+                    } else {
+                        // Too soon after the last one: the latest request is applied
+                        // when the interval ends (the user's last click wins).
+                        later_select = Some(device);
                     }
                 }
                 Some(Control::RequestKeyframe) => {
@@ -677,6 +688,17 @@ impl RateLimit {
         }
         false
     }
+    /// When `allow` will next let one through (`None` = now).
+    fn next_allowed(&self) -> Option<Instant> {
+        self.last.map(|t| t + self.interval)
+    }
+}
+
+/// Waits until `limit` lets the next action through.
+async fn sleep_until_allowed(limit: &RateLimit) {
+    if let Some(due) = limit.next_allowed() {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+    }
 }
 
 /// Aborts a spawned task when dropped.
@@ -749,10 +771,21 @@ impl Pipeline {
 /// `display_index` of the primary display (desktop rectangle at (0, 0)); 0 if
 /// none is found.
 fn primary_index() -> u32 {
-    media::list_displays()
-        .ok()
-        .and_then(|l| l.into_iter().find(|d| d.x == 0 && d.y == 0))
-        .map_or(0, |d| d.index)
+    primary_of(&media::list_displays().unwrap_or_default())
+}
+
+fn primary_of(displays: &[media::DisplayInfo]) -> u32 {
+    displays.iter().find(|d| d.x == 0 && d.y == 0).map_or(0, |d| d.index)
+}
+
+/// `display_index` for `device` in one enumeration: its own, or `Err(primary's)`
+/// when it is not attached.
+fn index_for(displays: &[media::DisplayInfo], device: &str) -> Result<u32, u32> {
+    displays
+        .iter()
+        .find(|d| d.device == device)
+        .map(|d| d.index)
+        .ok_or_else(|| primary_of(displays))
 }
 
 /// Desktop capture -> NV12 -> H.264 for one display. Frames are encoded at most
@@ -770,6 +803,8 @@ pub struct DesktopSource {
     device: String,
     /// Switch asked for by `select_display`, done by the next `next`.
     wanted: Option<String>,
+    /// Test hook: pipeline builds still to fail.
+    fail_builds: u32,
     fps: u32,
     kbps: u32,
     pipe: Option<Pipeline>,
@@ -793,6 +828,7 @@ impl DesktopSource {
         Ok(DesktopSource {
             device: pipe.cap.device_name().to_string(),
             wanted: None,
+            fail_builds: 0,
             fps: fps.max(1),
             kbps,
             size: pipe.cap.size(),
@@ -843,15 +879,18 @@ impl DesktopSource {
     fn build_for(&mut self, device: &str, gpu: Option<Gpu>) -> Result<SourceEvent, MediaError> {
         self.pipe = None;
         self.held = None;
-        let index = match media::display_index_of(device) {
-            Some(i) => i,
-            None => {
-                let p = primary_index();
+        let index = match index_for(&media::list_displays().unwrap_or_default(), device) {
+            Ok(i) => i,
+            Err(p) => {
                 eprintln!("session: display {device} not found; capturing the primary (output {p})");
                 p
             }
         };
         let gpu = gpu.filter(|g| g.serves_output(index));
+        if self.fail_builds > 0 {
+            self.fail_builds -= 1;
+            return Err(MediaError::Unsupported("simulated pipeline build failure".into()));
+        }
         let p = Pipeline::build(gpu, index, self.fps, self.kbps)?;
         self.size = p.cap.size();
         self.rect = Some(p.rect());
@@ -861,26 +900,41 @@ impl DesktopSource {
         Ok(SourceEvent::Resized { width: self.size.0, height: self.size.1 })
     }
 
-    /// Moves to the display `select_display` asked for.
+    /// Moves to the display `select_display` asked for. If that cannot be built,
+    /// goes back to the display shown before (or the primary, if it is gone), so
+    /// the picture resumes and `current_display` stays true; when even that
+    /// fails, the usual rebuild retries the previous display.
     fn switch(&mut self, device: String) -> SourceEvent {
         let started = Instant::now();
-        self.device = device.clone();
+        let previous = std::mem::replace(&mut self.device, device.clone());
         self.last_rebuild = started;
         let gpu = self.pipe.take().map(Pipeline::into_gpu);
-        match self.build_for(&device, gpu) {
+        let err = match self.build_for(&device, gpu) {
             Ok(ev) => {
                 eprintln!(
                     "session: switched to display {} in {} ms",
                     self.device,
                     started.elapsed().as_millis()
                 );
-                ev
+                return ev;
             }
+            Err(e) => e,
+        };
+        eprintln!("session: switch to display {device} failed ({err}); back to {previous}");
+        self.device = previous.clone();
+        match self.build_for(&previous, None) {
+            Ok(ev) => ev,
             Err(e) => {
-                eprintln!("session: switch to display {device} failed ({e}); retrying");
+                eprintln!("session: rebuild onto display {previous} failed ({e}); retrying");
                 SourceEvent::Idle
             }
         }
+    }
+
+    /// Makes the next `n` pipeline builds fail (for tests of the recovery paths).
+    #[doc(hidden)]
+    pub fn simulate_build_failures(&mut self, n: u32) {
+        self.fail_builds = n;
     }
 
     fn slot_open(&self) -> bool {
@@ -1025,6 +1079,33 @@ impl FrameSource for DesktopSource {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn index_for_finds_device_or_primary() {
+        let d = |index: u32, device: &str, x: i32| media::DisplayInfo {
+            index,
+            device: device.into(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let l = [d(0, "B", 1920), d(1, "A", 0)];
+        assert_eq!(index_for(&l, "B"), Ok(0));
+        assert_eq!(index_for(&l, "A"), Ok(1));
+        assert_eq!(index_for(&l, "gone"), Err(1));
+        assert_eq!(index_for(&[d(0, "B", 1920)], "gone"), Err(0));
+        assert_eq!(index_for(&[], "gone"), Err(0));
+    }
+
+    #[test]
+    fn rate_limit_next_allowed() {
+        let mut r = RateLimit::new(SELECT_INTERVAL);
+        assert_eq!(r.next_allowed(), None);
+        let t0 = Instant::now();
+        assert!(r.allow(t0));
+        assert_eq!(r.next_allowed(), Some(t0 + SELECT_INTERVAL));
+    }
 
     #[test]
     fn host_caps_only_for_protocol_2() {

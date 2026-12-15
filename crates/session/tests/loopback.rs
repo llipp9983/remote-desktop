@@ -393,6 +393,43 @@ async fn desktop_source_unknown_display_falls_back_to_primary() {
     assert!(key, "no keyframe after the rebuild");
 }
 
+/// A switch whose pipeline cannot be built goes back to the display shown
+/// before (`Resized`, same device), frames flow again, and the same switch can be
+/// asked for again (it is not mistaken for the display already shown).
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_source_failed_switch_returns_to_previous_display() {
+    let _gpu = GPU.lock().await;
+    let mut src = DesktopSource::new_primary(60, 8_000).unwrap();
+    let device = src.current_display().unwrap();
+    let other = r"\\.\DISPLAY99";
+    src.simulate_build_failures(1);
+    src.select_display(other);
+    assert!(matches!(src.next(false).unwrap(), SourceEvent::Resized { .. }));
+    assert_eq!(src.current_display(), Some(device.clone()));
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut key = false;
+    while Instant::now() < end && !key {
+        if let SourceEvent::Encoded(f) = src.next(false).unwrap() {
+            key = f.keyframe;
+        }
+    }
+    assert!(key, "no keyframe after going back");
+
+    // Both builds fail: no picture for now, but the rebuild targets the previous
+    // display and gets there.
+    src.simulate_build_failures(2);
+    src.select_display(other);
+    assert!(matches!(src.next(false).unwrap(), SourceEvent::Idle));
+    assert_eq!(src.current_display(), Some(device.clone()));
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut resized = false;
+    while Instant::now() < end && !resized {
+        resized = matches!(src.next(false).unwrap(), SourceEvent::Resized { .. });
+    }
+    assert!(resized, "no rebuild onto the previous display");
+    assert_eq!(src.current_display(), Some(device));
+}
+
 /// The thread that builds the capture pipeline (as the app does, via
 /// `spawn_blocking`) must stay able to change desktop: `SetThreadDesktop` fails with
 /// `ERROR_BUSY` once a thread owns a window or hook, and capture follows the input
