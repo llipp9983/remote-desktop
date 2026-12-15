@@ -16,6 +16,9 @@ use tokio::task::JoinHandle;
 pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(60);
 /// Per-topic bound of remembered payload hashes (oldest forgotten first).
 pub(crate) const DEDUP_CAP: usize = 256;
+/// Longest a subscribe waits for slow brokers once at least one has answered; the
+/// rest are attached in the background when they finish.
+pub(crate) const SUBSCRIBE_WAIT: Duration = Duration::from_millis(1500);
 
 /// Recently delivered payload hashes of one topic.
 struct Dedup {
@@ -134,8 +137,10 @@ impl FanOut {
         Err(last)
     }
 
-    /// Returns once every child has subscribed (each child bounds its own wait;
-    /// a disconnected child records the topic and subscribes when it connects).
+    /// Returns once every child has subscribed, or [`SUBSCRIBE_WAIT`] after the call
+    /// if at least one child has answered by then. Children still busy (a slow or
+    /// half-dead broker) are attached in the background when they finish, so one bad
+    /// broker cannot hold every subscribe for its whole SUBACK timeout.
     pub(crate) async fn subscribe(&self, topic: &str) -> Result<Subscription, SignalError> {
         let (tx, rx) = mpsc::channel(64);
         let generation = {
@@ -168,33 +173,84 @@ impl FanOut {
             let (c, t) = (c.clone(), topic.to_string());
             set.spawn(async move { c.subscribe(&t).await });
         }
-        let mut forwarders = Vec::new();
+        let attach = Attach {
+            topics: Arc::downgrade(&self.topics),
+            topic: topic.to_string(),
+            generation,
+        };
+        let soft_deadline = tokio::time::Instant::now() + SUBSCRIBE_WAIT;
+        let mut attached = 0usize;
         let mut last_err = None;
-        while let Some(r) = set.join_next().await {
-            match r {
-                Ok(Ok(child)) => forwarders.push(tokio::spawn(forward(
-                    Arc::downgrade(&self.topics),
-                    topic.to_string(),
-                    child,
-                ))),
-                Ok(Err(e)) => last_err = Some(e),
-                Err(e) => last_err = Some(SignalError::Other(e.to_string())),
+        loop {
+            let next = if attached > 0 {
+                match tokio::time::timeout_at(soft_deadline, set.join_next()).await {
+                    Ok(n) => n,
+                    Err(_) => {
+                        // Enough brokers are in; finish the slow ones in the background.
+                        tokio::spawn(async move {
+                            while let Some(r) = set.join_next().await {
+                                if let Ok(Ok(child)) = r {
+                                    attach.child(child);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                }
+            } else {
+                set.join_next().await
+            };
+            match next {
+                None => break,
+                Some(Ok(Ok(child))) => {
+                    if attach.child(child) {
+                        attached += 1;
+                    }
+                }
+                Some(Ok(Err(e))) => last_err = Some(e),
+                Some(Err(e)) => last_err = Some(SignalError::Other(e.to_string())),
             }
         }
-        if forwarders.is_empty() {
+        if attached == 0 {
             if let Some(e) = last_err {
                 drop(sub);
                 return Err(e);
             }
         }
-        let mut map = self.topics.lock().unwrap();
-        match map.get_mut(topic) {
-            Some(t) if t.generation == generation => t.forwarders.extend(forwarders),
-            // Every receiver was dropped meanwhile: release the child subscriptions.
-            _ => forwarders.iter().for_each(JoinHandle::abort),
-        }
-        drop(map);
         Ok(sub)
+    }
+}
+
+/// Hooks finished child subscriptions up to one topic entry (if it still exists).
+struct Attach {
+    topics: Weak<Mutex<HashMap<String, Topic>>>,
+    topic: String,
+    generation: u64,
+}
+
+impl Attach {
+    /// Starts forwarding `child` into the topic. If every receiver was dropped
+    /// meanwhile, `child` is dropped (released) instead and `false` is returned.
+    fn child(&self, child: Subscription) -> bool {
+        let Some(topics) = self.topics.upgrade() else {
+            return false;
+        };
+        let mut map = topics.lock().unwrap();
+        match map.get_mut(&self.topic) {
+            Some(t) if t.generation == self.generation => {
+                t.forwarders.push(tokio::spawn(forward(
+                    self.topics.clone(),
+                    self.topic.clone(),
+                    child,
+                )));
+                true
+            }
+            _ => {
+                drop(map);
+                drop(child);
+                false
+            }
+        }
     }
 }
 
@@ -306,6 +362,83 @@ mod tests {
         // Aborted forwarders drop their child subscriptions on the next runtime turn.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!((a.topic_count(), b.topic_count()), (0, 0));
+    }
+
+    /// A broker that takes `delay` to answer every SUBSCRIBE (a slow public broker).
+    struct Slow {
+        inner: Arc<MemorySignal>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl Signal for Slow {
+        async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<(), SignalError> {
+            self.inner.publish(topic, payload).await
+        }
+        async fn subscribe(&self, topic: &str) -> Result<Subscription, SignalError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.subscribe(topic).await
+        }
+    }
+
+    fn with_slow(fast: &Arc<MemorySignal>, slow: &Arc<MemorySignal>, delay: Duration) -> FanOut {
+        FanOut::new(vec![
+            fast.clone() as Arc<dyn Signal>,
+            Arc::new(Slow { inner: slow.clone(), delay }) as Arc<dyn Signal>,
+        ])
+    }
+
+    /// One slow broker must not hold every subscribe for its full SUBACK timeout:
+    /// the subscribe returns within SUBSCRIBE_WAIT and the fast broker works at once.
+    #[tokio::test]
+    async fn slow_broker_does_not_hold_subscribe() {
+        let (a, b) = (MemorySignal::new(), MemorySignal::new());
+        let f = with_slow(&a, &b, Duration::from_secs(5));
+        let start = Instant::now();
+        let mut rx = f.subscribe("t").await.unwrap();
+        assert!(
+            start.elapsed() < SUBSCRIBE_WAIT + Duration::from_millis(300),
+            "subscribe took {:?}",
+            start.elapsed()
+        );
+        fan(&[&a]).publish("t", b"fast".to_vec()).await.unwrap();
+        assert_eq!(next(&mut rx).await, b"fast");
+    }
+
+    /// When the slow broker's subscription finally completes it is still attached, so
+    /// messages that only travel through that broker arrive.
+    #[tokio::test]
+    async fn slow_broker_is_attached_when_it_answers() {
+        let (a, b) = (MemorySignal::new(), MemorySignal::new());
+        let f = with_slow(&a, &b, SUBSCRIBE_WAIT + Duration::from_millis(400));
+        let mut rx = f.subscribe("t").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        fan(&[&b]).publish("t", b"late".to_vec()).await.unwrap();
+        assert_eq!(next(&mut rx).await, b"late");
+    }
+
+    /// A receiver dropped before the slow broker answers leaves no subscription behind.
+    #[tokio::test]
+    async fn slow_broker_subscription_released_if_dropped_meanwhile() {
+        let (a, b) = (MemorySignal::new(), MemorySignal::new());
+        let f = with_slow(&a, &b, SUBSCRIBE_WAIT + Duration::from_millis(300));
+        let rx = f.subscribe("t").await.unwrap();
+        drop(rx);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!((a.topic_count(), b.topic_count(), f.topic_count()), (0, 0, 0));
+    }
+
+    /// Healthy brokers: subscribe still waits for all of them (no message is missed
+    /// right after it returns), and returns as soon as they are done.
+    #[tokio::test]
+    async fn healthy_brokers_return_immediately() {
+        let (a, b) = (MemorySignal::new(), MemorySignal::new());
+        let f = fan(&[&a, &b]);
+        let start = Instant::now();
+        let mut rx = f.subscribe("t").await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        fan(&[&b]).publish("t", b"x".to_vec()).await.unwrap();
+        assert_eq!(next(&mut rx).await, b"x");
     }
 
     #[test]

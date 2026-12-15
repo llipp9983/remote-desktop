@@ -180,7 +180,12 @@ impl Inner {
             self.waiters.lock().unwrap().push_back(tx); // dummy waiter swallows the SUBACK
             match timeout(REQUEST_TIMEOUT, client.subscribe(t, QoS::AtLeastOnce)).await {
                 Ok(Ok(())) => {}
-                _ => return, // connection gone again; the next connect resubscribes
+                _ => {
+                    // Never sent: no SUBACK will come for this waiter (all pushes
+                    // happen under `sub_gate`, so it is the last one).
+                    self.waiters.lock().unwrap().pop_back();
+                    return; // the next connect resubscribes
+                }
             }
         }
     }
@@ -312,7 +317,12 @@ impl Signal for BrokerConn {
             self.inner.waiters.lock().unwrap().push_back(ack_tx);
             match timeout(REQUEST_TIMEOUT, client.subscribe(topic, QoS::AtLeastOnce)).await {
                 Ok(Ok(())) => ack_rx,
-                _ => return Ok(sub), // connection dropped; the reconnect resubscribes
+                _ => {
+                    // Never sent: drop our waiter so later SUBACKs stay matched (all
+                    // pushes happen under `sub_gate`, so it is the last one).
+                    self.inner.waiters.lock().unwrap().pop_back();
+                    return Ok(sub); // the reconnect resubscribes
+                }
             }
         };
         // Any SUBACK (or the timeout) releases us; reason codes are not inspected because

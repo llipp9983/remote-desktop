@@ -494,12 +494,22 @@ fn admit_host_session(
     ctx: &egui::Context,
 ) {
     let (peer, name) = (link.peer_id, link.peer_name.clone());
-    if store.lock().unwrap().find_trusted(&peer).is_none() {
+    // Check trust while holding the registry: `remove_trusted` drops the store entry
+    // before it revokes, so either we see the removal here or the revoke sees this
+    // session. (Lock order: hosts, then store; nothing takes them the other way.)
+    let admitted = {
+        let mut reg = hosts.lock().unwrap();
+        if store.lock().unwrap().find_trusted(&peer).is_none() {
+            None
+        } else {
+            Some(reg.admit(peer, &name))
+        }
+    };
+    let Some(admitted) = admitted else {
         log!("host: '{name}' ({peer}) is no longer trusted; refused");
         tokio::spawn(session::reject(link, ByeReason::NotTrusted));
         return;
-    }
-    let admitted = hosts.lock().unwrap().admit(peer, &name);
+    };
     match admitted {
         Admit::Accepted { id, stop } => {
             send(tx, ctx, AppEvent::HostsChanged);

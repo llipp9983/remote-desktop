@@ -755,9 +755,14 @@ pub async fn viewer_connect_code(
 ) -> Result<Link, ConnectError> {
     let mut deadline = Instant::now() + cfg.connect_timeout;
     let me = store.lock().unwrap().identity().clone();
-    let (sock, cands) = session_socket(&cfg.stun_servers, stun_budget(deadline)).await?;
     let reply_topic = new_reply_topic();
-    let mut rx = signal.subscribe(&reply_topic).await.map_err(other)?;
+    // STUN and the reply-topic subscribe both wait on the network: run them together.
+    let (sock, rx) = tokio::join!(
+        session_socket(&cfg.stun_servers, stun_budget(deadline)),
+        signal.subscribe(&reply_topic)
+    );
+    let (sock, cands) = sock?;
+    let mut rx = rx.map_err(other)?;
     let session: u64 = rand::random();
     let (spake, hello) = Spake::start(code);
     let topic = code.topic();
@@ -867,9 +872,14 @@ pub async fn viewer_connect_saved(
 ) -> Result<Link, ConnectError> {
     let deadline = Instant::now() + cfg.connect_timeout;
     let me = store.lock().unwrap().identity().clone();
-    let (sock, cands) = session_socket(&cfg.stun_servers, stun_budget(deadline)).await?;
     let reply_topic = new_reply_topic();
-    let mut rx = signal.subscribe(&reply_topic).await.map_err(other)?;
+    // STUN and the reply-topic subscribe both wait on the network: run them together.
+    let (sock, rx) = tokio::join!(
+        session_socket(&cfg.stun_servers, stun_budget(deadline)),
+        signal.subscribe(&reply_topic)
+    );
+    let (sock, cands) = sock?;
+    let mut rx = rx.map_err(other)?;
     let session: u64 = rand::random();
     let key = key_from_pair_secret(&peer.pair_secret, session);
     let offer = SealedBody::Offer {
@@ -927,11 +937,12 @@ pub async fn probe_online(
     peer: &Peer,
     timeout: Duration,
 ) -> bool {
-    let deadline = Instant::now() + timeout;
     let reply_topic = new_reply_topic();
     let Ok(mut rx) = signal.subscribe(&reply_topic).await else {
         return false;
     };
+    // The answer window starts once we can hear the answer.
+    let deadline = Instant::now() + timeout;
     let session: u64 = rand::random();
     let nonce: u64 = rand::random();
     let key = key_from_pair_secret(&peer.pair_secret, session);
