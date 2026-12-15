@@ -191,9 +191,14 @@ impl Store {
         self.settings.auto_accept_code
     }
 
+    /// Saved first: if the write fails the setting keeps its old value.
     pub fn set_auto_accept_code(&mut self, on: bool) -> Result<()> {
-        self.settings.auto_accept_code = on;
-        save_json(&self.dir.join("settings.json"), &self.settings)
+        let next = Settings {
+            auto_accept_code: on,
+        };
+        save_json(&self.dir.join("settings.json"), &next)?;
+        self.settings = next;
+        Ok(())
     }
 
     /// Once: why the settings file could not be used (corrupt or unreadable).
@@ -391,6 +396,16 @@ mod tests {
         assert!(!s.auto_accept_code());
         s.set_auto_accept_code(true).unwrap();
         assert!(Store::open(dir.path()).unwrap().auto_accept_code());
+    }
+
+    #[test]
+    fn failed_settings_write_keeps_the_old_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        // A directory where the temp file goes makes the write fail.
+        std::fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
+        assert!(s.set_auto_accept_code(false).is_err());
+        assert!(s.auto_accept_code());
     }
 
     #[test]

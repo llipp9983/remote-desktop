@@ -25,6 +25,8 @@ struct CountingApprover {
     calls: AtomicUsize,
     /// `auto_accepted` notifications (host setting on, no prompt).
     auto: AtomicUsize,
+    /// ... of which replaced an already trusted device.
+    auto_replaced: AtomicUsize,
 }
 
 #[async_trait]
@@ -33,8 +35,11 @@ impl Approver for CountingApprover {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.answer
     }
-    fn auto_accepted(&self, _peer_name: &str, _peer_id: Uuid) {
+    fn auto_accepted(&self, _peer_name: &str, _peer_id: Uuid, replaces: bool) {
         self.auto.fetch_add(1, Ordering::SeqCst);
+        if replaces {
+            self.auto_replaced.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -97,6 +102,7 @@ async fn world_with(approve: bool, auto_accept: bool) -> World {
         answer: approve,
         calls: AtomicUsize::new(0),
         auto: AtomicUsize::new(0),
+        auto_replaced: AtomicUsize::new(0),
     });
     let handle = host_listen(host.store.clone(), signal.clone(), approver.clone(), cfg()).await;
     World {
@@ -264,10 +270,17 @@ async fn auto_accept_connects_by_code_without_asking() {
     let t = w.host.store.lock().unwrap().find_trusted(&viewer_id).cloned();
     assert_eq!(t.expect("trusted").name, "뷰어PC");
     drop(v);
-    let _v = w.saved_connect().await.expect("saved connect");
+    let v = w.saved_connect().await.expect("saved connect");
     let _h = w.next_incoming().await;
     assert_eq!(w.approver.calls.load(Ordering::SeqCst), 0);
     assert_eq!(w.approver.auto.load(Ordering::SeqCst), 1);
+    assert_eq!(w.approver.auto_replaced.load(Ordering::SeqCst), 0);
+    drop(v);
+    // The same device pairing by code again replaces its trusted entry.
+    let _v = w.code_connect(&w.host.code()).await.expect("code connect again");
+    let _h = w.next_incoming().await;
+    assert_eq!(w.approver.auto.load(Ordering::SeqCst), 2);
+    assert_eq!(w.approver.auto_replaced.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

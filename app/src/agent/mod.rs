@@ -246,7 +246,9 @@ fn apply(cmd: HostCommand, side: &HostSide, code_tx: &mpsc::UnboundedSender<()>)
             log!("host: disconnect session {id}");
             side.hosts.lock().unwrap().stop(id);
         }
-        HostCommand::SetAutoAcceptCode(on) => hostside::set_auto_accept(&side.store, on),
+        HostCommand::SetAutoAcceptCode { on, session } => {
+            hostside::set_auto_accept(&side.store, on, &format!("the UI in session {session}"))
+        }
     }
 }
 
@@ -275,8 +277,8 @@ impl link::Approver for PipeApprover {
         ok
     }
 
-    fn auto_accepted(&self, peer_name: &str, peer_id: Uuid) {
-        log!("host: auto-accepted new device '{peer_name}' ({peer_id}) by code");
+    fn auto_accepted(&self, peer_name: &str, peer_id: Uuid, replaces: bool) {
+        crate::hostside::log_auto_accepted(peer_name, peer_id, replaces);
     }
 }
 
@@ -327,10 +329,12 @@ mod tests {
         let side = side(dir.path());
         assert!(side.status(&NetState::Ready).auto_accept_code);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        apply(HostCommand::SetAutoAcceptCode(false), &side, &tx);
+        let off = HostCommand::SetAutoAcceptCode { on: false, session: 1 };
+        apply(off, &side, &tx);
         assert!(!side.status(&NetState::Ready).auto_accept_code);
         assert!(!Store::open(dir.path()).unwrap().auto_accept_code());
-        apply(HostCommand::SetAutoAcceptCode(true), &side, &tx);
+        let on = HostCommand::SetAutoAcceptCode { on: true, session: 1 };
+        apply(on, &side, &tx);
         assert!(side.status(&NetState::Ready).auto_accept_code);
         assert!(Store::open(dir.path()).unwrap().auto_accept_code());
         // Not a code change: the listener keeps its code subscription.

@@ -84,8 +84,8 @@ impl link::Approver for UiApprover {
         ok
     }
 
-    fn auto_accepted(&self, peer_name: &str, peer_id: Uuid) {
-        log!("host: auto-accepted new device '{peer_name}' ({peer_id}) by code");
+    fn auto_accepted(&self, peer_name: &str, peer_id: Uuid, replaces: bool) {
+        crate::hostside::log_auto_accepted(peer_name, peer_id, replaces);
     }
 }
 

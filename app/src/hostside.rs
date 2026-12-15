@@ -95,15 +95,34 @@ pub fn log_settings(store: &mut Store) {
     if let Some(w) = store.take_settings_warning() {
         log!("store: {w}");
     }
-    log!("host: new devices {}", new_devices_note(store.auto_accept_code()));
+    log!(
+        "host: new devices {}",
+        new_devices_note(store.auto_accept_code())
+    );
 }
 
-/// Changes and saves the host's "connect by code alone" setting.
-pub fn set_auto_accept(store: &Mutex<Store>, on: bool) {
+/// Changes and saves the host's "connect by code alone" setting. `by`: who
+/// asked, for the log (e.g. "the UI in session 1"); a failed save keeps the old value.
+pub fn set_auto_accept(store: &Mutex<Store>, on: bool, by: &str) {
     match store.lock().unwrap().set_auto_accept_code(on) {
-        Ok(()) => log!("host: new devices {}", new_devices_note(on)),
-        Err(e) => log!("store: save settings: {e}"),
+        Ok(()) => log!("host: new devices {} (set by {by})", new_devices_note(on)),
+        Err(e) => log!("store: save settings: {e}; setting unchanged"),
     }
+}
+
+pub fn auto_accepted_line(peer_name: &str, peer_id: uuid::Uuid, replaces: bool) -> String {
+    format!(
+        "host: auto-accepted new device '{peer_name}' ({peer_id}) by code{}",
+        if replaces {
+            " (replaced an existing trusted device)"
+        } else {
+            ""
+        }
+    )
+}
+
+pub fn log_auto_accepted(peer_name: &str, peer_id: uuid::Uuid, replaces: bool) {
+    log!("{}", auto_accepted_line(peer_name, peer_id, replaces));
 }
 
 /// What the UI shows for this PC's host side.
@@ -276,6 +295,21 @@ pub(crate) mod tests {
             fingerprint: [1; 32],
             pair_secret: [2; 32],
         }
+    }
+
+    #[test]
+    fn auto_accept_log_line_notes_replacement() {
+        let id = Uuid::from_u128(1);
+        assert_eq!(
+            auto_accepted_line("노트북", id, false),
+            format!("host: auto-accepted new device '노트북' ({id}) by code")
+        );
+        assert_eq!(
+            auto_accepted_line("노트북", id, true),
+            format!(
+                "host: auto-accepted new device '노트북' ({id}) by code (replaced an existing trusted device)"
+            )
+        );
     }
 
     #[test]

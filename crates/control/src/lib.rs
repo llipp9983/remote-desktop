@@ -24,7 +24,8 @@ pub const DEFAULT_PIPE: &str = r"\\.\pipe\remote-desktop-control";
 /// cannot add (squat) instances of the agent's pipe. Clients must open with
 /// [`client::PIPE_CLIENT_ACCESS`], not GENERIC_WRITE.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;0x0012018b;;;IU)";
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2: `HostStatus::auto_accept_code`, `ClientMsg::SetAutoAcceptCode`.
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const APPROVAL_TIMEOUT_MS: u32 = 60_000;
 

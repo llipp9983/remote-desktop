@@ -81,10 +81,11 @@ async fn commands_are_forwarded() {
     assert_eq!(cmd(&mut cmds).await, HostCommand::Disconnect(4));
     a.send(ClientMsg::RegenerateCode);
     assert_eq!(cmd(&mut cmds).await, HostCommand::RegenerateCode);
+    // Carries the requesting client's session, for the agent's log.
     a.send(ClientMsg::SetAutoAcceptCode { on: false });
-    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode(false));
+    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode { on: false, session: my_session() });
     a.send(ClientMsg::SetAutoAcceptCode { on: true });
-    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode(true));
+    assert_eq!(cmd(&mut cmds).await, HostCommand::SetAutoAcceptCode { on: true, session: my_session() });
 }
 
 #[tokio::test]
@@ -189,6 +190,21 @@ async fn version_mismatch_is_reported() {
     assert_eq!(first, Some(ServerMsg::VersionMismatch { server: PROTOCOL_VERSION }));
     let after = timeout(Duration::from_secs(5), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
     assert_eq!(after, None);
+}
+
+/// Version 2 added `HostStatus::auto_accept_code`: a version-1 UI cannot read
+/// its status, so it must get the mismatch message instead.
+#[tokio::test]
+async fn version_1_client_is_told_mismatch() {
+    assert_eq!(PROTOCOL_VERSION, 2);
+    let name = pipe();
+    let (_cell, con) = console();
+    let (server, _cmds) = ControlServer::bind(&name, con).unwrap();
+    server.set_status(status("GGGG-GGGG-GGGG"));
+    let mut raw = open_client(&name).unwrap();
+    write_msg(&mut raw, &ClientMsg::Hello { version: 1 }).await.unwrap();
+    let first = timeout(Duration::from_secs(5), read_msg::<_, ServerMsg>(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(first, Some(ServerMsg::VersionMismatch { server: PROTOCOL_VERSION }));
 }
 
 async fn closes_within(rx: &mut UnboundedReceiver<ServerMsg>, d: Duration) {

@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn client_and_server_msgs_roundtrip() {
         let id = Uuid::new_v4();
-        rt(ClientMsg::Hello { version: 1 });
+        rt(ClientMsg::Hello { version: crate::PROTOCOL_VERSION });
         rt(ClientMsg::RegenerateCode);
         rt(ClientMsg::RemoveTrusted { device_id: id });
         rt(ClientMsg::Disconnect { session: 9 });
@@ -102,6 +102,6 @@ mod tests {
             timeout_ms: 60_000,
         }));
         rt(ServerMsg::ApprovalClosed { approval: 5 });
-        rt(ServerMsg::VersionMismatch { server: 1 });
+        rt(ServerMsg::VersionMismatch { server: crate::PROTOCOL_VERSION });
     }
 }

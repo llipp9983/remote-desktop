@@ -29,7 +29,8 @@ pub enum HostCommand {
     RegenerateCode,
     RemoveTrusted(Uuid),
     Disconnect(u64),
-    SetAutoAcceptCode(bool),
+    /// `session`: the requesting client's Windows session, for the log.
+    SetAutoAcceptCode { on: bool, session: u32 },
 }
 
 type Console = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
@@ -332,7 +333,7 @@ async fn serve_client(pipe: NamedPipeServer, shared: Shared, cmds: mpsc::Unbound
             ClientMsg::RegenerateCode => HostCommand::RegenerateCode,
             ClientMsg::RemoveTrusted { device_id } => HostCommand::RemoveTrusted(device_id),
             ClientMsg::Disconnect { session } => HostCommand::Disconnect(session),
-            ClientMsg::SetAutoAcceptCode { on } => HostCommand::SetAutoAcceptCode(on),
+            ClientMsg::SetAutoAcceptCode { on } => HostCommand::SetAutoAcceptCode { on, session },
             ClientMsg::Answer { approval, allow } => {
                 let mut g = lock(&shared);
                 if let Some(r) = g.approvals.answer(approval, id, allow) {

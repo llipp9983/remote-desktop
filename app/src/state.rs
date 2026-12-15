@@ -416,7 +416,7 @@ impl AppState {
     /// asking. Saved here (portable) or by the agent (service mode).
     pub fn set_auto_accept_code(&mut self, on: bool) {
         match &self.host {
-            HostLink::Local { .. } => crate::hostside::set_auto_accept(&self.store, on),
+            HostLink::Local { .. } => crate::hostside::set_auto_accept(&self.store, on, "this app"),
             HostLink::Service { .. } => self.send_service(ClientMsg::SetAutoAcceptCode { on }),
         }
     }

@@ -70,7 +70,8 @@ pub trait Approver: Send + Sync {
     async fn approve(&self, peer_name: &str, peer_id: Uuid) -> bool;
     /// A new device was let in by its code alone (the host's
     /// [`Store::auto_accept_code`] is on); [`Approver::approve`] is not called.
-    fn auto_accepted(&self, _peer_name: &str, _peer_id: Uuid) {}
+    /// `replaces`: that device id was already trusted (its entry is replaced).
+    fn auto_accepted(&self, _peer_name: &str, _peer_id: Uuid, _replaces: bool) {}
 }
 
 /// `connect_timeout` bounds the signaling phase of every connect, measured from the
@@ -596,9 +597,13 @@ impl Host {
     ) {
         let key = p.keys.seal_key;
         let rt = p.reply_topic;
-        let auto = self.store.lock().unwrap().auto_accept_code();
+        let (auto, replaces) = {
+            let s = self.store.lock().unwrap();
+            (s.auto_accept_code(), s.find_trusted(&viewer.device_id).is_some())
+        };
         let approved = if auto {
-            self.approver.auto_accepted(&viewer.name, viewer.device_id);
+            self.approver
+                .auto_accepted(&viewer.name, viewer.device_id, replaces);
             true
         } else {
             self.reply(
