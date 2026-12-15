@@ -1,0 +1,114 @@
+//! The eframe app: main window plus one immediate viewport per viewer session.
+pub mod home;
+pub mod session;
+
+use crate::log;
+use crate::render;
+use crate::state::AppState;
+use eframe::egui;
+use session::{SessionWindow, WindowAction};
+
+pub struct RemoteApp {
+    state: AppState,
+    home: home::HomeUi,
+    windows: Vec<SessionWindow>,
+    render_state: egui_wgpu::RenderState,
+    /// A window waiting for its [다시 연결]: (window id, connect attempt).
+    reconnecting: Option<(u64, u64)>,
+}
+
+impl RemoteApp {
+    pub fn new(state: AppState, render_state: egui_wgpu::RenderState) -> RemoteApp {
+        RemoteApp {
+            state,
+            home: home::HomeUi::default(),
+            windows: Vec::new(),
+            render_state,
+            reconnecting: None,
+        }
+    }
+}
+
+impl eframe::App for RemoteApp {
+    /// Runs even while the main window is minimized: an approval request brings it
+    /// to the front.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.state.poll() {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Minimized(false),
+            );
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+            );
+        }
+        for new in std::mem::take(&mut self.state.new_sessions) {
+            let id = self.state.next_id();
+            let w = SessionWindow::new(id, new.session, new.peer_id, new.name, ctx);
+            // A reconnect reuses the old window's place in the list.
+            let target = match self.reconnecting {
+                Some((wid, attempt)) if attempt == new.attempt => {
+                    self.reconnecting = None;
+                    self.windows.iter().position(|x| x.id == wid)
+                }
+                _ => None,
+            };
+            match target {
+                Some(i) => {
+                    render::forget(&self.render_state, self.windows[i].id);
+                    self.windows[i].replace(w);
+                }
+                None => self.windows.push(w),
+            }
+        }
+        if self
+            .reconnecting
+            .is_some_and(|(_, a)| self.state.connect_attempt() != Some(a))
+        {
+            self.reconnecting = None; // failed or superseded; any error shows on the main window
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.home.show(ui, &mut self.state);
+        let ctx = ui.ctx().clone();
+        let mut i = 0;
+        while i < self.windows.len() {
+            match self.windows[i].show(&ctx) {
+                WindowAction::None => i += 1,
+                WindowAction::Close => {
+                    let w = self.windows.remove(i);
+                    log!("viewer: window for '{}' closed", w.name);
+                    render::forget(&self.render_state, w.id);
+                    w.shutdown();
+                }
+                WindowAction::Reconnect => {
+                    let w = &self.windows[i];
+                    match self.state.peer(&w.peer_id) {
+                        Some(p) => {
+                            let wid = w.id;
+                            self.state.connect_saved(p);
+                            self.reconnecting = self.state.connect_attempt().map(|a| (wid, a));
+                        }
+                        None => {
+                            self.state.connect_error =
+                                Some("목록에 없는 컴퓨터입니다. 코드로 다시 연결하세요".into())
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let viewers = !self.windows.is_empty();
+        for w in self.windows.drain(..) {
+            w.shutdown();
+        }
+        self.state.shutdown(viewers);
+    }
+}

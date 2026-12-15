@@ -1,0 +1,504 @@
+//! One viewer session = one OS window (immediate viewport, title = peer name):
+//! the letterboxed picture, the hover bar at the top centre, stats, mouse input
+//! from egui events, keyboard input from the low-level hook, and game mode.
+use crate::log;
+use crate::render;
+use eframe::egui;
+use input::KeyboardHook;
+use proto::{InputEvent, MouseBtn};
+use session::{EndReason, ViewerSession};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Hover zone at the top centre of the window that reveals the bar.
+const BAR_ZONE_HEIGHT: f32 = 40.0;
+const BAR_ZONE_HALF_WIDTH: f32 = 220.0;
+const GAME_HINT: Duration = Duration::from_secs(2);
+/// egui scrolls ~50 points per wheel notch for pixel deltas.
+const POINTS_PER_NOTCH: f32 = 50.0;
+const WHEEL_DELTA: f32 = 120.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Sharp,
+    Auto,
+    Fast,
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Sharp => "선명",
+            Quality::Auto => "자동",
+            Quality::Fast => "빠름",
+        }
+    }
+    pub fn kbps(self) -> u32 {
+        match self {
+            Quality::Sharp => 30_000,
+            Quality::Auto => 20_000,
+            Quality::Fast => 8_000,
+        }
+    }
+}
+
+pub fn end_text(r: EndReason) -> &'static str {
+    match r {
+        EndReason::HostClosed => "상대 컴퓨터에서 연결을 끊었습니다",
+        EndReason::HostError => "상대 컴퓨터에서 오류가 발생했습니다",
+        EndReason::NetworkLost => "연결이 끊어졌습니다",
+    }
+}
+
+/// What the window asks the app to do after a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    None,
+    Close,
+    Reconnect,
+}
+
+pub struct SessionWindow {
+    pub id: u64,
+    viewport: egui::ViewportId,
+    pub peer_id: Uuid,
+    pub name: String,
+    session: Option<Arc<ViewerSession>>,
+    hook: Option<KeyboardHook>,
+    mode: Arc<AtomicU8>,
+    hotkey: Arc<AtomicBool>,
+    fullscreen: bool,
+    game: bool,
+    game_hint_until: Option<Instant>,
+    quality: Quality,
+    /// Unsent fractions of relative mouse motion / wheel notches.
+    rel_rest: egui::Vec2,
+    wheel_rest: egui::Vec2,
+    /// Picture rect of the last pass (pointer events are mapped against it).
+    video_rect: Option<egui::Rect>,
+    bar_rect: Option<egui::Rect>,
+    first_frame_logged: bool,
+}
+
+impl SessionWindow {
+    pub fn new(
+        id: u64,
+        session: ViewerSession,
+        peer_id: Uuid,
+        name: String,
+        ctx: &egui::Context,
+    ) -> SessionWindow {
+        let viewport = egui::ViewportId::from_hash_of(("session", id));
+        let session = Arc::new(session);
+        let repaint_ctx = ctx.clone();
+        session.on_frame(Box::new(move || repaint_ctx.request_repaint_of(viewport)));
+
+        // Keyboard: hook -> forwarding thread -> session (no wait for a UI pass).
+        let mode = Arc::new(AtomicU8::new(0));
+        let hotkey = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
+        let weak: Weak<ViewerSession> = Arc::downgrade(&session);
+        let _ = std::thread::Builder::new()
+            .name("kbd-forward".into())
+            .spawn(move || {
+                for ev in rx {
+                    match weak.upgrade() {
+                        Some(s) => s.send_input(ev),
+                        None => break,
+                    }
+                }
+            });
+        let (hk, hk_ctx) = (hotkey.clone(), ctx.clone());
+        let hook = match KeyboardHook::install(
+            tx,
+            mode.clone(),
+            Box::new(move || {
+                hk.store(true, Ordering::SeqCst);
+                hk_ctx.request_repaint_of(viewport);
+            }),
+        ) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log!("viewer: keyboard hook unavailable: {e}");
+                None
+            }
+        };
+        SessionWindow {
+            id,
+            viewport,
+            peer_id,
+            name,
+            session: Some(session),
+            hook,
+            mode,
+            hotkey,
+            fullscreen: false,
+            game: false,
+            game_hint_until: None,
+            quality: Quality::Auto,
+            rel_rest: egui::Vec2::ZERO,
+            wheel_rest: egui::Vec2::ZERO,
+            video_rect: None,
+            bar_rect: None,
+            first_frame_logged: false,
+        }
+    }
+
+    /// Replaces the session after [다시 연결].
+    pub fn replace(&mut self, new: SessionWindow) {
+        let old = std::mem::replace(self, new);
+        old.shutdown();
+    }
+
+    /// Stops the hook and closes the session (says `Bye`).
+    pub fn shutdown(mut self) {
+        self.mode.store(0, Ordering::SeqCst);
+        drop(self.hook.take()); // joins the hook thread; the forwarder then ends
+        if let Some(s) = self.session.take() {
+            if let Ok(s) = Arc::try_unwrap(s) {
+                s.close();
+            } // else: the forwarder still holds it for a moment; its drop closes it
+        }
+    }
+
+    fn ended(&self) -> Option<EndReason> {
+        self.session.as_ref().and_then(|s| s.end_reason())
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> WindowAction {
+        let builder = egui::ViewportBuilder::default()
+            .with_title(&self.name)
+            .with_inner_size([1280.0, 760.0])
+            .with_min_inner_size([320.0, 200.0]);
+        ctx.show_viewport_immediate(self.viewport, builder, |ui, _class| self.ui(ui))
+    }
+
+    fn set_game(&mut self, ctx: &egui::Context, on: bool) {
+        if self.game == on {
+            return;
+        }
+        self.game = on;
+        self.rel_rest = egui::Vec2::ZERO;
+        if on {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+            self.game_hint_until = Some(Instant::now() + GAME_HINT);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+            self.game_hint_until = None;
+        }
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) -> WindowAction {
+        let ctx = ui.ctx().clone();
+        let mut action = WindowAction::None;
+        if ui.input(|i| i.viewport().close_requested()) {
+            return WindowAction::Close;
+        }
+        let ended = self.ended();
+        if ended.is_some() {
+            self.set_game(&ctx, false);
+        }
+        if self.hotkey.swap(false, Ordering::SeqCst) && ended.is_none() {
+            self.set_game(&ctx, !self.game);
+        }
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
+        let mode = match (focused && ended.is_none(), self.fullscreen || self.game) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
+        self.mode.store(mode, Ordering::SeqCst);
+        if !focused && self.game {
+            // Alt+Tab etc. away from game mode: give the cursor back.
+            self.set_game(&ctx, false);
+        }
+
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0.0, egui::Color32::BLACK);
+        let frame = self.session.as_ref().and_then(|s| s.latest_frame());
+        if let Some(f) = &frame {
+            if !self.first_frame_logged {
+                self.first_frame_logged = true;
+                log!(
+                    "viewer: first frame decoded {}x{} (stride {})",
+                    f.width,
+                    f.height,
+                    f.stride
+                );
+            }
+            let rect = render::letterbox(full, f.width, f.height);
+            self.video_rect = Some(rect);
+            ui.painter().add(render::VideoCallback::paint_callback(
+                rect,
+                self.id,
+                f.clone(),
+            ));
+        } else if ended.is_none() {
+            ui.painter().text(
+                full.center(),
+                egui::Align2::CENTER_CENTER,
+                "화면을 받는 중…",
+                egui::FontId::proportional(18.0),
+                egui::Color32::GRAY,
+            );
+        }
+
+        if ended.is_none() && focused {
+            self.forward_pointer(ui);
+        }
+
+        // Hover bar: top centre 40 px reveals it; it stays while hovered.
+        let hover = ui.input(|i| i.pointer.hover_pos());
+        let in_zone = hover.is_some_and(|p| {
+            p.y - full.top() <= BAR_ZONE_HEIGHT
+                && (p.x - full.center().x).abs() <= BAR_ZONE_HALF_WIDTH
+        });
+        let on_bar =
+            hover.is_some_and(|p| self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)));
+        if ended.is_none() && !self.game && (in_zone || on_bar) {
+            self.bar_rect = Some(self.top_bar(&ctx, full));
+        } else {
+            self.bar_rect = None;
+        }
+
+        // Stats, bottom right.
+        if let (Some(s), None) = (&self.session, ended) {
+            let st = s.stats();
+            ui.painter().text(
+                full.right_bottom() + egui::vec2(-8.0, -6.0),
+                egui::Align2::RIGHT_BOTTOM,
+                format!("{:.0} ms · {:.0} fps", st.rtt_ms, st.fps),
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgba_unmultiplied(220, 220, 220, 180),
+            );
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        // Game-mode hint, 2 s.
+        if let Some(until) = self.game_hint_until {
+            if Instant::now() < until {
+                let r = egui::Rect::from_center_size(full.center(), egui::vec2(420.0, 56.0));
+                ui.painter()
+                    .rect_filled(r, 8.0, egui::Color32::from_black_alpha(190));
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "게임 모드 — Ctrl+Alt+Shift+G로 해제",
+                    egui::FontId::proportional(18.0),
+                    egui::Color32::WHITE,
+                );
+                ctx.request_repaint_after(until - Instant::now());
+            } else {
+                self.game_hint_until = None;
+            }
+        }
+
+        if let Some(r) = ended {
+            if self.fullscreen {
+                self.set_fullscreen(&ctx, false);
+            }
+            ui.painter()
+                .rect_filled(full, 0.0, egui::Color32::from_black_alpha(160));
+            egui::Area::new(egui::Id::unique(("end", self.id)))
+                .fixed_pos(full.center() - egui::vec2(170.0, 40.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new(end_text(r)).size(17.0));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(90.0);
+                                if ui.button("다시 연결").clicked() {
+                                    action = WindowAction::Reconnect;
+                                }
+                                if ui.button("닫기").clicked() {
+                                    action = WindowAction::Close;
+                                }
+                            });
+                        });
+                    });
+                });
+        }
+        action
+    }
+
+    /// The thin bar: [전체화면] [게임 모드] [화질 ▾] [끊기]. Returns its rect.
+    fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
+        let mut disconnect = false;
+        let resp = egui::Area::new(egui::Id::unique(("bar", self.id)))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 2.0))
+            .constrain_to(full)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let fs = if self.fullscreen {
+                                "전체화면 끝내기"
+                            } else {
+                                "전체화면"
+                            };
+                            if ui.button(fs).clicked() {
+                                let on = !self.fullscreen;
+                                self.set_fullscreen(ctx, on);
+                            }
+                            if ui.button("게임 모드").clicked() {
+                                self.set_game(ctx, true);
+                            }
+                            let before = self.quality;
+                            egui::ComboBox::from_id_salt(("quality", self.id))
+                                .selected_text(format!("화질: {}", self.quality.label()))
+                                .show_ui(ui, |ui| {
+                                    for q in [Quality::Sharp, Quality::Auto, Quality::Fast] {
+                                        ui.selectable_value(&mut self.quality, q, q.label());
+                                    }
+                                });
+                            if self.quality != before {
+                                if let Some(s) = &self.session {
+                                    s.set_bitrate(self.quality.kbps());
+                                }
+                            }
+                            if ui.button("끊기").clicked() {
+                                disconnect = true;
+                            }
+                        });
+                    });
+            });
+        if disconnect {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        resp.response.rect
+    }
+
+    /// Mouse: absolute moves/buttons/wheel over the picture; relative motion in
+    /// game mode (fractions carried over, never dropped).
+    fn forward_pointer(&mut self, ui: &egui::Ui) {
+        let (Some(s), Some(video)) = (self.session.clone(), self.video_rect) else {
+            return;
+        };
+        let events = ui.input(|i| i.events.clone());
+        let over_bar = |p: egui::Pos2| self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p));
+        let to_abs = |p: egui::Pos2| {
+            input::view_to_abs(
+                p.x,
+                p.y,
+                (video.min.x, video.min.y, video.width(), video.height()),
+            )
+        };
+        for ev in events {
+            match ev {
+                egui::Event::PointerMoved(p) if !self.game && !over_bar(p) => {
+                    if let Some((x, y)) = to_abs(p) {
+                        s.send_input(InputEvent::MouseAbs { x, y });
+                    }
+                }
+                egui::Event::MouseMoved(d) if self.game => {
+                    let acc = self.rel_rest + d;
+                    let (dx, dy) = (acc.x.round(), acc.y.round());
+                    self.rel_rest = acc - egui::vec2(dx, dy);
+                    if dx != 0.0 || dy != 0.0 {
+                        s.send_input(InputEvent::MouseRel {
+                            dx: dx as i32,
+                            dy: dy as i32,
+                        });
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let Some(button) = map_button(button) else {
+                        continue;
+                    };
+                    // Presses only over the picture (any position in game mode);
+                    // releases always, so nothing stays held on the remote.
+                    let inside = self.game || (to_abs(pos).is_some() && !over_bar(pos));
+                    if !pressed || inside {
+                        if !self.game && pressed {
+                            if let Some((x, y)) = to_abs(pos) {
+                                s.send_input(InputEvent::MouseAbs { x, y });
+                            }
+                        }
+                        s.send_input(InputEvent::MouseButton {
+                            button,
+                            down: pressed,
+                        });
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let over = self.game
+                        || ui
+                            .input(|i| i.pointer.hover_pos())
+                            .is_some_and(|p| to_abs(p).is_some());
+                    if !over {
+                        continue;
+                    }
+                    let notches = match unit {
+                        egui::MouseWheelUnit::Line => delta,
+                        egui::MouseWheelUnit::Point => delta / POINTS_PER_NOTCH,
+                        egui::MouseWheelUnit::Page => delta * 3.0,
+                    };
+                    // egui: +y = scroll up (= Windows +WHEEL); +x = scroll left (Windows +HWHEEL = right).
+                    let acc = self.wheel_rest + egui::vec2(-notches.x, notches.y) * WHEEL_DELTA;
+                    let (dx, dy) = (acc.x.trunc(), acc.y.trunc());
+                    self.wheel_rest = acc - egui::vec2(dx, dy);
+                    if dx != 0.0 || dy != 0.0 {
+                        let c = |v: f32| v.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                        s.send_input(InputEvent::Wheel {
+                            dx: c(dx),
+                            dy: c(dy),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn map_button(b: egui::PointerButton) -> Option<MouseBtn> {
+    Some(match b {
+        egui::PointerButton::Primary => MouseBtn::Left,
+        egui::PointerButton::Secondary => MouseBtn::Right,
+        egui::PointerButton::Middle => MouseBtn::Middle,
+        egui::PointerButton::Extra1 => MouseBtn::X1,
+        egui::PointerButton::Extra2 => MouseBtn::X2,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_presets_match_plan() {
+        assert_eq!(Quality::Sharp.kbps(), 30_000);
+        assert_eq!(Quality::Auto.kbps(), 20_000);
+        assert_eq!(Quality::Fast.kbps(), 8_000);
+    }
+
+    #[test]
+    fn end_texts() {
+        assert_eq!(
+            end_text(EndReason::HostClosed),
+            "상대 컴퓨터에서 연결을 끊었습니다"
+        );
+        assert_eq!(
+            end_text(EndReason::HostError),
+            "상대 컴퓨터에서 오류가 발생했습니다"
+        );
+        assert_eq!(end_text(EndReason::NetworkLost), "연결이 끊어졌습니다");
+    }
+}
