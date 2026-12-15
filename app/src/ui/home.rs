@@ -1,5 +1,7 @@
-//! Main window: this PC's code, code entry, "내 컴퓨터" cards, the devices allowed
-//! to control this PC, the "connected now" banner and the one-time approval dialog.
+//! Main window, two tabs: [연결하기] (saved computers, code entry) and [이 컴퓨터]
+//! (this PC's code, the approval switch, the devices allowed to control it);
+//! above them the "connected now" band; the one-time approval dialog.
+use super::theme;
 use crate::state::{AppState, HostView, ServiceState};
 use eframe::egui;
 use proto::DeviceCode;
@@ -13,8 +15,20 @@ pub const AUTO_ACCEPT_NOTE: &str =
 const REGEN_WARNING: &str =
     "새 코드를 만들면 옛 코드로는 새로 연결할 수 없습니다. 이미 등록된 컴퓨터는 그대로 유지됩니다.";
 
+/// The main window's two tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    /// Saved computers and code entry (used every day).
+    #[default]
+    Connect,
+    /// This PC's code and who may control it.
+    ThisPc,
+}
+
 #[derive(Default)]
 pub struct HomeUi {
+    logo: Option<egui::TextureHandle>,
+    tab: Tab,
     code_input: String,
     confirm_regen: bool,
     rename: Option<(Uuid, String)>,
@@ -42,53 +56,72 @@ pub fn approval_text(name: &str, replaces: bool) -> String {
 }
 
 impl HomeUi {
+    /// Debug screenshots: open on [이 컴퓨터].
+    #[cfg(debug_assertions)]
+    pub fn show_this_pc(&mut self) {
+        self.tab = Tab::ThisPc;
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
         let ctx = ui.ctx().clone();
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let view = st.host_view();
-                    self.banner(ui, st, &view);
-                    self.my_code(ui, &view);
-                    self.approval_setting(ui, st, &view);
-                    ui.add_space(14.0);
-                    self.connect_box(ui, st);
-                    ui.add_space(18.0);
-                    self.peer_cards(ui, st);
-                    ui.add_space(18.0);
-                    self.trusted_list(ui, &view);
-                });
-        });
+        let view = st.host_view();
+        egui::Frame::new()
+            .fill(theme::GROUND)
+            .inner_margin(egui::Margin::symmetric(24, 18))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.header(ui);
+                ui.add_space(14.0);
+                self.banner(ui, st, &view);
+                self.tabs(ui);
+                ui.add_space(14.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Connect => {
+                            self.peer_list(ui, st);
+                            ui.add_space(22.0);
+                            self.connect_box(ui, st);
+                        }
+                        Tab::ThisPc => {
+                            self.my_code(ui, &view);
+                            ui.add_space(22.0);
+                            self.access(ui, st, &view);
+                        }
+                    });
+            });
         self.dialogs(&ctx, st);
     }
 
+    /// Who is connected to this PC right now, and the service / network state.
     fn banner(&mut self, ui: &mut egui::Ui, st: &mut AppState, view: &HostView) {
         if let Some(e) = &st.service_error {
-            ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(200, 40, 40)));
-            ui.add_space(4.0);
+            ui.label(egui::RichText::new(e).color(theme::DANGER));
+            ui.add_space(6.0);
         } else if view.service == Some(ServiceState::Connecting) {
-            ui.label(egui::RichText::new("원격 서비스에 연결하는 중…").color(egui::Color32::GRAY));
-            ui.add_space(4.0);
+            ui.label(theme::muted("원격 서비스에 연결하는 중…"));
+            ui.add_space(6.0);
         }
         let mut stop = None;
         for (id, name) in &view.sessions {
-            let id = *id;
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(255, 244, 214))
+            egui::Frame::new()
+                .fill(theme::NOTICE_BG)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("지금 '{name}'이(가) 이 컴퓨터에 접속 중"))
-                                .color(egui::Color32::from_rgb(90, 60, 0)),
+                            egui::RichText::new(format!("'{name}'이(가) 이 컴퓨터에 접속해 있습니다"))
+                                .color(theme::NOTICE_INK),
                         );
-                        if ui.button("끊기").clicked() {
-                            stop = Some(id);
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(egui::RichText::new("끊기").color(theme::DANGER)).clicked() {
+                                stop = Some(*id);
+                            }
+                        });
                     });
                 });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
         if let Some(id) = stop {
             st.disconnect_host(id);
@@ -99,60 +132,147 @@ impl HomeUi {
             } else {
                 "연결 준비 중…"
             };
-            ui.label(egui::RichText::new(text).color(egui::Color32::GRAY));
-            ui.add_space(4.0);
+            ui.label(theme::muted(text));
+            ui.add_space(6.0);
         }
+    }
+
+    /// Logo and name.
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let logo = self.logo.get_or_insert_with(|| theme::logo(ui.ctx())).clone();
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(30.0, 30.0)));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("원격").size(20.0).family(theme::bold()).color(theme::INK));
+        });
+    }
+
+    /// [연결하기] [이 컴퓨터]: a segmented control on a grey strip.
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(0xE6, 0xE8, 0xEC))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (t, label) in [(Tab::Connect, "연결하기"), (Tab::ThisPc, "이 컴퓨터")] {
+                        let on = self.tab == t;
+                        let text = if on {
+                            egui::RichText::new(label).family(theme::bold()).color(theme::INK)
+                        } else {
+                            theme::muted(label)
+                        };
+                        let b = egui::Button::new(text)
+                            .min_size(egui::vec2(96.0, 28.0))
+                            .fill(if on { theme::SURFACE } else { egui::Color32::TRANSPARENT })
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(7));
+                        if ui.add(b).clicked() {
+                            self.tab = t;
+                        }
+                    }
+                });
+            });
     }
 
     fn my_code(&mut self, ui: &mut egui::Ui, view: &HostView) {
         let code = view.code.clone();
         let known = code.is_some();
+        ui.label(theme::muted("다른 컴퓨터에서 이 코드를 입력하면 이 컴퓨터에 연결됩니다"));
+        ui.add_space(2.0);
+        let shown = code.as_deref().unwrap_or("확인하는 중…");
+        ui.label(
+            egui::RichText::new(shown)
+                .size(if known { 32.0 } else { 20.0 })
+                .family(theme::bold())
+                .extra_letter_spacing(if known { 2.5 } else { 0.0 })
+                .color(if known { theme::INK } else { theme::MUTED }),
+        );
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("이 컴퓨터 코드:").size(16.0));
-            let shown = code.as_deref().unwrap_or("—");
-            ui.label(egui::RichText::new(shown).size(22.0).monospace().strong());
             let copied = self
                 .copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            let copy = ui.add_enabled(
-                known,
-                egui::Button::new(if copied { "복사됨" } else { "복사" }),
-            );
+            let copy = ui.add_enabled(known, egui::Button::new(if copied { "복사됨" } else { "코드 복사" }));
             if let (true, Some(code)) = (copy.clicked(), &code) {
                 ui.ctx().copy_text(code.clone());
                 self.copied_at = Some(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
             }
-            if ui
-                .add_enabled(known, egui::Button::new("새로 만들기"))
-                .clicked()
-            {
+            if ui.add_enabled(known, theme::ghost(theme::muted("새 코드 만들기"))).clicked() {
                 self.confirm_regen = true;
             }
         });
     }
 
-    /// Checked = each new device needs the user's approval (`auto_accept_code` off).
-    fn approval_setting(&mut self, ui: &mut egui::Ui, st: &mut AppState, view: &HostView) {
-        // Service mode before the agent reports: the setting is not known yet.
-        if view.code.is_none() {
-            return;
-        }
-        let mut ask = !view.auto_accept_code;
-        if ui.checkbox(&mut ask, ASK_NEW_DEVICES).changed() {
-            st.set_auto_accept_code(!ask);
-        }
-        if !ask {
-            ui.label(
-                egui::RichText::new(AUTO_ACCEPT_NOTE)
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-        }
+    /// Who may control this PC: the approval switch and the allowed devices.
+    fn access(&mut self, ui: &mut egui::Ui, st: &mut AppState, view: &HostView) {
+        ui.label(egui::RichText::new("접근 관리").text_style(egui::TextStyle::Heading));
+        ui.add_space(4.0);
+        theme::list_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Service mode before the agent reports: the setting is not known yet.
+            if view.code.is_some() {
+                row(ui, |ui| {
+                    let mut ask = !view.auto_accept_code;
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 60.0);
+                        ui.label(ASK_NEW_DEVICES);
+                        let note = if ask {
+                            "처음 연결하는 컴퓨터는 이 화면에서 허용해야 들어옵니다."
+                        } else {
+                            AUTO_ACCEPT_NOTE
+                        };
+                        ui.add(egui::Label::new(theme::muted(note).small()).wrap());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::switch(ui, &mut ask).changed() {
+                            st.set_auto_accept_code(!ask);
+                        }
+                    });
+                });
+                theme::row_line(ui);
+            }
+            let trusted = &view.trusted;
+            let id = ui.make_persistent_id("trusted-open");
+            let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+            let header = row(ui, |ui| {
+                ui.label("이 컴퓨터를 조작할 수 있는 기기");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(theme::muted(if open { "접기" } else { "보기" }));
+                    ui.label(theme::muted(format!("{}대", trusted.len())));
+                });
+            });
+            if ui.interact(header.response.rect, id, egui::Sense::click()).clicked() {
+                ui.data_mut(|d| d.insert_temp(id, !open));
+            }
+            if open {
+                for (device_id, name) in trusted {
+                    theme::row_line(ui);
+                    row(ui, |ui| {
+                        ui.label(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme::ghost(egui::RichText::new("삭제").color(theme::DANGER))).clicked() {
+                                self.delete_trusted = Some((*device_id, name.clone()));
+                            }
+                        });
+                    });
+                }
+                if trusted.is_empty() {
+                    theme::row_line(ui);
+                    row(ui, |ui| {
+                        ui.label(theme::muted("아직 없습니다. 다른 컴퓨터가 코드로 연결하면 여기에 추가됩니다."));
+                    });
+                }
+            }
+        });
     }
 
     fn connect_box(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
-        ui.label("다른 컴퓨터에 연결");
+        ui.label(egui::RichText::new("코드로 연결").text_style(egui::TextStyle::Heading));
+        ui.label(theme::muted("처음 연결하는 컴퓨터는 그 컴퓨터의 [이 컴퓨터] 탭에 나오는 코드를 입력하세요."));
+        ui.add_space(4.0);
         let busy = st.connecting.is_some();
         ui.horizontal(|ui| {
             // Read Enter before the text box runs: it may consume the key event.
@@ -161,16 +281,16 @@ impl HomeUi {
                 !busy,
                 egui::TextEdit::singleline(&mut self.code_input)
                     .hint_text("XXXX-XXXX-XXXX")
-                    .desired_width(220.0)
-                    .font(egui::TextStyle::Monospace),
+                    .desired_width(240.0)
+                    .margin(egui::Margin::symmetric(10, 7))
+                    .font(egui::FontId::proportional(16.0)),
             );
             let enter = enter_pressed && (edit.lost_focus() || edit.has_focus());
             if busy {
-                let _ = ui.add_enabled(false, egui::Button::new("연결 중…"));
                 if ui.button("취소").clicked() {
                     st.cancel_connect();
                 }
-            } else if ui.button("연결").clicked() || enter {
+            } else if ui.add(egui::Button::new("연결")).clicked() || enter {
                 match DeviceCode::parse(&self.code_input) {
                     Ok(code) => st.connect_code(code),
                     Err(e) => st.connect_error = Some(e.to_string()),
@@ -180,132 +300,75 @@ impl HomeUi {
         if let Some(c) = &st.connecting {
             let text = match (&c.peer_name, c.waiting_approval) {
                 (_, true) => "상대 컴퓨터에서 승인을 기다리는 중…".to_string(),
-                (Some(name), false) => format!("'{name}'에 연결 중…"),
-                (None, false) => "연결 중…".to_string(),
+                (Some(name), false) => format!("'{name}'에 연결하는 중…"),
+                (None, false) => "연결하는 중…".to_string(),
             };
-            ui.label(egui::RichText::new(text).color(egui::Color32::GRAY));
+            ui.label(theme::muted(text));
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         } else if let Some(e) = &st.connect_error {
-            ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(200, 40, 40)));
+            ui.label(egui::RichText::new(e).color(theme::DANGER));
         }
     }
 
-    fn peer_cards(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
-        ui.heading("내 컴퓨터");
+    /// "내 컴퓨터": one row per saved computer, on/off, [연결], [⋯].
+    fn peer_list(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
+        ui.label(egui::RichText::new("내 컴퓨터").text_style(egui::TextStyle::Heading));
+        ui.add_space(4.0);
         let peers = st.store.lock().unwrap().peers().to_vec();
-        if peers.is_empty() {
-            ui.label(
-                egui::RichText::new("코드로 한 번 연결한 컴퓨터가 여기에 표시됩니다.")
-                    .color(egui::Color32::GRAY),
-            );
-            return;
-        }
         let mut connect = None;
-        ui.horizontal_wrapped(|ui| {
-            for p in &peers {
-                let online = st.online.get(&p.device_id).copied().unwrap_or(false);
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(200.0, 56.0), egui::Sense::click());
-                // Pencil button on the right edge of the card: rename (this PC only).
-                let pencil_rect = egui::Rect::from_center_size(
-                    rect.right_center() - egui::vec2(20.0, 0.0),
-                    egui::vec2(26.0, 26.0),
-                );
-                let visuals = *ui.style().interact(&resp);
-                ui.painter().rect(
-                    rect,
-                    6.0,
-                    visuals.bg_fill,
-                    visuals.bg_stroke,
-                    egui::StrokeKind::Inside,
-                );
-                let dot = rect.left_center() + egui::vec2(18.0, 0.0);
-                let colour = if online {
-                    egui::Color32::from_rgb(40, 180, 70)
-                } else {
-                    egui::Color32::from_gray(60)
-                };
-                ui.painter().circle_filled(dot, 6.0, colour);
-                let text_rect = egui::Rect::from_min_max(
-                    egui::pos2(dot.x + 16.0, rect.top()),
-                    egui::pos2(pencil_rect.left() - 4.0, rect.bottom()),
-                );
-                let galley = ui.painter().layout(
-                    p.display_name().to_string(),
-                    egui::FontId::proportional(15.0),
-                    visuals.text_color(),
-                    text_rect.width(),
-                );
-                let galley_pos = egui::pos2(
-                    text_rect.left(),
-                    text_rect.center().y - galley.size().y / 2.0,
-                );
-                ui.painter().with_clip_rect(text_rect).galley(
-                    galley_pos,
-                    galley,
-                    visuals.text_color(),
-                );
-                // Interact without adding a widget to the layout, so cards stay aligned.
-                let pencil = ui
-                    .interact(
-                        pencil_rect,
-                        ui.scope_id().with(("rename", p.device_id)),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_text("이름 바꾸기 (이 컴퓨터에서만)");
-                draw_pencil(ui.painter(), pencil_rect, &pencil, visuals.text_color());
-                if pencil.clicked() {
-                    self.rename = Some((p.device_id, p.display_name().to_string()));
-                }
-                let resp = resp.on_hover_text(if online {
-                    "켜져 있음 · 클릭하면 연결"
-                } else {
-                    "꺼져 있음 · 클릭하면 연결을 시도합니다"
+        theme::list_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if peers.is_empty() {
+                row(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("아직 연결한 컴퓨터가 없습니다");
+                        ui.label(theme::muted("아래에 코드를 입력해 한 번 연결하면 여기에 저장되고, 다음부터는 클릭 한 번으로 연결됩니다.").small());
+                    });
                 });
-                if resp.clicked() && !pencil.hovered() {
+            }
+            for (i, p) in peers.iter().enumerate() {
+                if i > 0 {
+                    theme::row_line(ui);
+                }
+                let online = st.online.get(&p.device_id).copied().unwrap_or(false);
+                let r = row(ui, |ui| {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, if online { theme::LIVE } else { theme::OFF });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(egui::RichText::new(p.display_name()).size(15.0));
+                        ui.label(theme::muted(if online { "켜져 있음" } else { "꺼져 있음" }).small());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button(theme::muted("•••").size(10.0), |ui| {
+                            if ui.button("이름 바꾸기").clicked() {
+                                self.rename = Some((p.device_id, p.display_name().to_string()));
+                                ui.close();
+                            }
+                            if ui.button(egui::RichText::new("목록에서 삭제").color(theme::DANGER)).clicked() {
+                                self.delete_peer = Some((p.device_id, p.display_name().to_string()));
+                                ui.close();
+                            }
+                        });
+                        let b = if online { theme::primary("연결") } else { egui::Button::new("연결") };
+                        let b = ui.add(b).on_hover_text(if online {
+                            "지금 연결합니다"
+                        } else {
+                            "꺼져 있는 것 같지만 연결을 시도합니다"
+                        });
+                        if b.clicked() {
+                            connect = Some(p.clone());
+                        }
+                    });
+                });
+                if r.response.double_clicked() {
                     connect = Some(p.clone());
                 }
-                resp.context_menu(|ui| {
-                    if ui.button("연결").clicked() {
-                        connect = Some(p.clone());
-                        ui.close();
-                    }
-                    if ui.button("이름 바꾸기").clicked() {
-                        self.rename = Some((p.device_id, p.display_name().to_string()));
-                        ui.close();
-                    }
-                    if ui.button("삭제").clicked() {
-                        self.delete_peer = Some((p.device_id, p.display_name().to_string()));
-                        ui.close();
-                    }
-                });
             }
         });
         if let Some(p) = connect {
             st.connect_saved(p);
         }
-    }
-
-    fn trusted_list(&mut self, ui: &mut egui::Ui, view: &HostView) {
-        let trusted = &view.trusted;
-        egui::CollapsingHeader::new(format!(
-            "이 컴퓨터를 조작할 수 있는 기기 ({})",
-            trusted.len()
-        ))
-        .default_open(false)
-        .show(ui, |ui| {
-            if trusted.is_empty() {
-                ui.label(egui::RichText::new("없음").color(egui::Color32::GRAY));
-            }
-            for (device_id, name) in trusted {
-                ui.horizontal(|ui| {
-                    ui.label(name);
-                    if ui.small_button("삭제").clicked() {
-                        self.delete_trusted = Some((*device_id, name.clone()));
-                    }
-                });
-            }
-        });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, st: &mut AppState) {
@@ -440,28 +503,18 @@ impl HomeUi {
     }
 }
 
-/// A small pencil icon (the malgun font has no ✏ glyph).
-fn draw_pencil(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    resp: &egui::Response,
-    colour: egui::Color32,
-) {
-    if resp.hovered() {
-        painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(25));
-    }
-    let c = rect.center();
-    let (a, b) = (c + egui::vec2(5.0, -5.0), c + egui::vec2(-3.0, 3.0));
-    painter.line_segment([a, b], egui::Stroke::new(3.0, colour));
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            b + egui::vec2(-1.5, -1.5),
-            b + egui::vec2(1.5, 1.5),
-            c + egui::vec2(-6.0, 6.0),
-        ],
-        colour,
-        egui::Stroke::NONE,
-    ));
+/// One list row: 16 px side margins, at least 48 px tall, content centred.
+fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(16, 9))
+        .show(ui, |ui| {
+            let size = egui::vec2(ui.available_width(), 36.0);
+            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(size);
+                add(ui)
+            })
+            .inner
+        })
 }
 
 #[cfg(test)]

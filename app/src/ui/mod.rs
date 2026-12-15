@@ -2,6 +2,7 @@
 pub mod home;
 pub mod picker;
 pub mod session;
+pub mod theme;
 pub mod transfers;
 
 use crate::log;
@@ -108,6 +109,14 @@ impl eframe::App for RemoteApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "ui-preview")]
+        if std::env::var("REMOTE_UI_TAB").as_deref() == Ok("bar") {
+            shot::preview_bar(ui.ctx(), &mut self.state, &self.windows);
+        } else {
+            shot::step(ui.ctx(), &mut self.home);
+        }
+        #[cfg(all(debug_assertions, not(feature = "ui-preview")))]
+        shot::step(ui.ctx(), &mut self.home);
         self.home.show(ui, &mut self.state);
         let ctx = ui.ctx().clone();
         let mut i = 0;
@@ -145,5 +154,128 @@ impl eframe::App for RemoteApp {
             w.shutdown();
         }
         self.state.shutdown(viewers);
+    }
+}
+
+/// Debug builds: `REMOTE_UI_SHOT=<file.bmp>` saves the main window as a picture
+/// after a few frames and exits (`REMOTE_UI_TAB=this` shows the second tab).
+#[cfg(debug_assertions)]
+mod shot {
+    use eframe::egui;
+
+    pub fn step(ctx: &egui::Context, home: &mut super::home::HomeUi) {
+        let Some(path) = std::env::var_os("REMOTE_UI_SHOT") else { return };
+        if std::env::var("REMOTE_UI_TAB").as_deref() == Ok("this") {
+            home.show_this_pc();
+        }
+        static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if ctx.cumulative_frame_nr() >= 20 && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let path = std::path::PathBuf::from(path);
+            let cb = egui::ScreenshotCallback::new(move |img| {
+                if let Err(e) = write_bmp(&path, &img) {
+                    crate::log!("ui shot: {e}");
+                }
+                std::process::exit(0);
+            });
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Screenshot(cb));
+        }
+        ctx.request_repaint();
+    }
+
+    /// A remote window over an in-memory connection (a blank host, no input
+    /// applied anywhere); its bar is saved after a few frames.
+    #[cfg(feature = "ui-preview")]
+    pub fn preview_bar(
+        ctx: &egui::Context,
+        st: &mut crate::state::AppState,
+        windows: &[super::SessionWindow],
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static SHOT_AT: AtomicU64 = AtomicU64::new(0);
+        let Some(path) = std::env::var_os("REMOTE_UI_SHOT") else { return };
+        ctx.request_repaint();
+        if !STARTED.swap(true, Ordering::Relaxed) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            st.rt_handle().spawn(async move {
+                let (host, viewer) = link::testutil::linked_pair().await;
+                tokio::spawn(session::run_host_with(
+                    host,
+                    Box::new(Blank),
+                    Box::new(Nothing),
+                    xfer::CancellationToken::new(),
+                    session::HostOptions { features: proto::features::ALL, ..Default::default() },
+                ));
+                let v = session::ViewerSession::start_with(viewer, proto::features::ALL, None).await;
+                let _ = tx.send(v);
+            });
+            let session = rx.recv().expect("preview").expect("preview session");
+            st.new_sessions.push(crate::state::NewSession {
+                attempt: 0,
+                session,
+                peer_id: uuid::Uuid::nil(),
+                name: "서버컴".into(),
+                clip: None,
+                sound: std::sync::Arc::new(crate::sound::Sound::new()),
+            });
+            return;
+        }
+        let Some(w) = windows.first() else { return };
+        let n = ctx.cumulative_frame_nr();
+        if SHOT_AT.load(Ordering::Relaxed) == 0 {
+            SHOT_AT.store(n + 40, Ordering::Relaxed);
+        } else if n == SHOT_AT.load(Ordering::Relaxed) {
+            let path = std::path::PathBuf::from(path);
+            let cb = egui::ScreenshotCallback::new(move |img| {
+                if let Err(e) = write_bmp(&path, &img) {
+                    crate::log!("ui shot: {e}");
+                }
+                std::process::exit(0);
+            });
+            ctx.send_viewport_cmd_to(w.viewport, egui::ViewportCommand::Screenshot(cb));
+        }
+    }
+
+    #[cfg(feature = "ui-preview")]
+    struct Blank;
+    #[cfg(feature = "ui-preview")]
+    impl session::FrameSource for Blank {
+        fn size(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn next(&mut self, _force_key: bool) -> session::Result<session::SourceEvent> {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(session::SourceEvent::Idle)
+        }
+        fn set_bitrate(&mut self, _kbps: u32) {}
+    }
+    #[cfg(feature = "ui-preview")]
+    struct Nothing;
+    #[cfg(feature = "ui-preview")]
+    impl session::InputSink for Nothing {
+        fn inject(&mut self, _ev: &proto::InputEvent) {}
+        fn release_all(&mut self) {}
+    }
+
+    fn write_bmp(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<()> {
+        let [w, h] = img.resolution();
+        let row = w * 4;
+        let mut b = Vec::with_capacity(54 + row * h);
+        let size = (54 + row * h) as u32;
+        b.extend_from_slice(b"BM");
+        b.extend_from_slice(&size.to_le_bytes());
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&54u32.to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&(w as i32).to_le_bytes());
+        b.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&[0; 24]);
+        for p in img.pixels() {
+            let [r, g, bl, a] = p.to_srgba_unmultiplied();
+            b.extend_from_slice(&[bl, g, r, a]);
+        }
+        std::fs::write(path, b)
     }
 }

@@ -3,6 +3,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=remote.rc");
     println!("cargo:rerun-if-changed=remote.exe.manifest");
+    println!("cargo:rerun-if-changed=assets/remote.ico");
     embed_resource::compile("remote.rc", embed_resource::NONE)
         .manifest_required()
         .unwrap();

@@ -42,7 +42,6 @@ macro_rules! log {
     }};
 }
 
-const FONT_PATH: &str = r"C:\Windows\Fonts\malgun.ttf";
 
 /// `%APPDATA%\Remote\`, or `REMOTE_DATA_DIR` if set.
 fn data_dir() -> PathBuf {
@@ -156,24 +155,6 @@ fn low_latency_wgpu() -> egui_wgpu::WgpuConfiguration {
     }
 }
 
-fn install_fonts(ctx: &egui::Context) {
-    match std::fs::read(FONT_PATH) {
-        Ok(bytes) => {
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                ctx.add_font(egui::epaint::text::FontInsert {
-                    name: format!("malgun-{family:?}"),
-                    data: egui::FontData::from_owned(bytes.clone()),
-                    families: vec![egui::epaint::text::InsertFontFamily {
-                        family,
-                        priority: egui::epaint::text::FontPriority::Lowest,
-                    }],
-                });
-            }
-        }
-        Err(e) => log!("font: {FONT_PATH}: {e}"),
-    }
-}
-
 /// `--user-helper <pipe>`: the agent's pipe name.
 fn user_helper_arg(args: &[String]) -> Option<&str> {
     let i = args.iter().position(|a| a == "--user-helper")?;
@@ -268,6 +249,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("원격")
+            .with_icon(ui::theme::window_icon())
             .with_inner_size([560.0, 640.0])
             .with_min_inner_size([420.0, 400.0]),
         renderer: eframe::Renderer::Wgpu,
@@ -278,7 +260,8 @@ fn main() -> eframe::Result {
         "remote",
         options,
         Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx);
+            ui::theme::install_fonts(&cc.egui_ctx);
+            ui::theme::apply(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let Some(rs) = cc.wgpu_render_state.clone() else {
                 return Err("wgpu 렌더러를 시작할 수 없습니다".into());

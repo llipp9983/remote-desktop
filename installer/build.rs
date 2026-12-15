@@ -3,6 +3,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=setup.rc");
     println!("cargo:rerun-if-changed=setup.exe.manifest");
+    println!("cargo:rerun-if-changed=../app/assets/remote.ico");
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/release/remote.exe");
     println!("cargo:rerun-if-changed={}", exe.display());
     if !exe.exists() {
