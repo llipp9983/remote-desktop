@@ -15,11 +15,12 @@
 //!   [`CLOSE_NORMAL`] (or [`CLOSE_ERROR`] when the host failed, or
 //!   [`CLOSE_NOT_TRUSTED`] when the host removed the viewer's registration).
 pub mod host;
+pub mod monitors;
 pub mod viewer;
 
 pub use host::{
-    reject, run_host, run_host_filtered, send_budget, DatagramFilter, DesktopSource, HostStop,
-    SAS_INTERVAL,
+    reject, run_host, run_host_filtered, run_host_with, send_budget, DatagramFilter,
+    DesktopSource, HostOptions, HostStop, MonitorList, SAS_INTERVAL,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use viewer::{EndReason, Stats, ViewerSession};
@@ -78,6 +79,16 @@ pub trait FrameSource: Send {
     }
     /// Current target bitrate, for the host's send budget (default assumed if `None`).
     fn bitrate_kbps(&self) -> Option<u32> {
+        None
+    }
+    /// Switch to the display named `device` (e.g. `\\.\DISPLAY2`): the next
+    /// `next` call rebuilds onto it and returns `Resized`. The display already
+    /// shown, or one that does not exist, changes nothing / falls back as the
+    /// source sees fit. Default: sources with one picture ignore it.
+    fn select_display(&mut self, _device: &str) {}
+    /// Device name of the display being captured, if the source knows it (told to
+    /// the viewer as `Monitors.current`).
+    fn current_display(&self) -> Option<String> {
         None
     }
 }

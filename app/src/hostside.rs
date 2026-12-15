@@ -1,6 +1,7 @@
 //! The host role shared by the portable app and the `--agent`: signaling with
 //! retries, accepting connections (admission, one session per device) and the
-//! host session itself (capture display 0, inject the viewer's input).
+//! host session itself (capture the primary display, switchable from the viewer;
+//! inject the viewer's input).
 use crate::hosts::{Admit, HostRegistry};
 use crate::log;
 use control::{HostStatus, NetState, SessionView, TrustedView};
@@ -14,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 const SIGNAL_RETRY: Duration = Duration::from_secs(5);
-/// Host capture settings (display 0, 60 fps, 20 Mbps = "자동").
+/// Host capture settings (60 fps, 20 Mbps = "자동"); sessions start on the primary display.
 const HOST_FPS: u32 = 60;
 const HOST_KBPS: u32 = 20_000;
 
@@ -157,7 +158,7 @@ async fn open_capture() -> Result<DesktopSource, String> {
     let spawned = std::thread::Builder::new()
         .name("capture-open".into())
         .spawn(move || {
-            let _ = tx.send(DesktopSource::new(0, HOST_FPS, HOST_KBPS));
+            let _ = tx.send(DesktopSource::new_primary(HOST_FPS, HOST_KBPS));
         });
     if let Err(e) = spawned {
         return Err(format!("capture task failed: {e}"));
@@ -191,7 +192,15 @@ async fn host_session_inner(link: Link, stop: HostStop, sas: bool) {
         sas,
     };
     let name = link.peer_name.clone();
-    let r = session::run_host(link, Box::new(src), Box::new(sink), stop.clone()).await;
+    let opts = session::HostOptions {
+        monitors: Some(Arc::new(|| {
+            media::list_displays()
+                .map(|d| session::monitors::order(&d))
+                .unwrap_or_default()
+        })),
+        ..Default::default()
+    };
+    let r = session::run_host_with(link, Box::new(src), Box::new(sink), stop.clone(), opts).await;
     match r {
         Ok(()) if stop.reason() == Some(ByeReason::NotTrusted) => {
             log!("host: session with '{name}' ended (device removed)")

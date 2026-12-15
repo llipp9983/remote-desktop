@@ -355,6 +355,44 @@ async fn desktop_source_produces_keyframe() {
     assert!(f.keyframe);
 }
 
+/// Selecting the display already shown rebuilds nothing: the next `next` is not
+/// `Resized`.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_source_select_same_display_does_not_rebuild() {
+    let _gpu = GPU.lock().await;
+    let mut src = DesktopSource::new_primary(60, 8_000).unwrap();
+    let device = src.current_display().expect("device name");
+    assert!(device.starts_with(r"\\.\DISPLAY"), "{device}");
+    let listed = media::list_displays().unwrap();
+    let primary = listed.iter().find(|d| d.x == 0 && d.y == 0).map(|d| d.device.clone());
+    assert_eq!(Some(device.clone()), primary.or_else(|| listed.first().map(|d| d.device.clone())));
+    src.select_display(&device);
+    assert!(!matches!(src.next(true).unwrap(), SourceEvent::Resized { .. }));
+    assert_eq!(src.current_display(), Some(device));
+}
+
+/// A display that does not exist falls back to the primary through a real
+/// rebuild (`Resized`), and frames flow again afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_source_unknown_display_falls_back_to_primary() {
+    let _gpu = GPU.lock().await;
+    let mut src = DesktopSource::new_primary(60, 8_000).unwrap();
+    let device = src.current_display().unwrap();
+    src.select_display(r"\\.\DISPLAY99");
+    let t = Instant::now();
+    assert!(matches!(src.next(false).unwrap(), SourceEvent::Resized { .. }));
+    assert!(t.elapsed() < Duration::from_millis(500), "rebuild took {:?}", t.elapsed());
+    assert_eq!(src.current_display(), Some(device));
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut key = false;
+    while Instant::now() < end && !key {
+        if let SourceEvent::Encoded(f) = src.next(false).unwrap() {
+            key = f.keyframe;
+        }
+    }
+    assert!(key, "no keyframe after the rebuild");
+}
+
 /// The thread that builds the capture pipeline (as the app does, via
 /// `spawn_blocking`) must stay able to change desktop: `SetThreadDesktop` fails with
 /// `ERROR_BUSY` once a thread owns a window or hook, and capture follows the input

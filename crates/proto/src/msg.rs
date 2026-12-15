@@ -46,6 +46,24 @@ pub enum Control {
     HostCaps { sas: bool },
     /// Viewer -> host: send Ctrl+Alt+Del (ignored by hosts that cannot).
     SecureAttention,
+    /// Host -> viewer (rmt/2 only, after `HostCaps`; again whenever the list or the
+    /// shown monitor changes): the host's monitors in screen order (left to right,
+    /// then top to bottom) and the device name of the one being shown.
+    Monitors { list: Vec<MonitorInfo>, current: String },
+    /// Viewer -> host: show this monitor (a `device` from the last `Monitors`).
+    SelectMonitor { device: String },
+}
+
+/// One host monitor in [`Control::Monitors`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    /// Windows device name, e.g. `\\.\DISPLAY2` (stable across hot-plug, unlike
+    /// the DXGI enumeration order).
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+    /// The primary monitor (its desktop rectangle starts at (0, 0)).
+    pub primary: bool,
 }
 
 /// Messages exchanged over the rendezvous `Signal` (MQTT topics).
@@ -134,6 +152,22 @@ mod tests {
         assert_eq!(encode(&Control::Bye { reason: ByeReason::User })[0], 7);
         assert_eq!(encode(&Control::HostCaps { sas: false })[0], 8);
         assert_eq!(encode(&Control::SecureAttention)[0], 9);
+    }
+
+    #[test]
+    fn monitor_variants_numbered() {
+        assert_eq!(encode(&Control::Monitors { list: vec![], current: String::new() })[0], 10);
+        assert_eq!(encode(&Control::SelectMonitor { device: String::new() })[0], 11);
+        rt(Control::Monitors {
+            list: vec![MonitorInfo {
+                device: r"\\.\DISPLAY1".into(),
+                width: 2560,
+                height: 1440,
+                primary: true,
+            }],
+            current: r"\\.\DISPLAY1".into(),
+        });
+        rt(Control::SelectMonitor { device: r"\\.\DISPLAY2".into() });
     }
 
     #[test]

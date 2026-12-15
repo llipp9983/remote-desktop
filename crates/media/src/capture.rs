@@ -50,6 +50,8 @@ pub struct Capturer {
     context: ID3D11DeviceContext,
     luid: LUID,
     display_index: u32,
+    /// Device name of the output last opened (e.g. `\\.\DISPLAY1`).
+    device_name: String,
     dup: Option<IDXGIOutputDuplication>,
     size: (u32, u32),
     /// Output position on the virtual desktop: (x, y, width, height).
@@ -78,6 +80,7 @@ impl Capturer {
             context: gpu.context.clone(),
             luid: device_luid(&gpu.device)?,
             display_index,
+            device_name: String::new(),
             dup: None,
             size: (0, 0),
             desktop_rect: (0, 0, 0, 0),
@@ -102,6 +105,13 @@ impl Capturer {
     /// of the last (re)creation; re-read it after `Recreated`).
     pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
         self.desktop_rect
+    }
+
+    /// Device name of the output being captured (as of the last (re)creation; the
+    /// recreate after `Recreated` reopens by `display_index`, which may name
+    /// another output after a hot-plug: compare after `Recreated`).
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     /// Waits up to `timeout_ms` for a desktop or pointer update. Never fails because
@@ -391,6 +401,7 @@ impl Capturer {
         }
         let r = entry.output_desc.DesktopCoordinates;
         self.desktop_rect = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+        self.device_name = entry.device_name();
         self.dup = Some(dup);
         self.have_image = false;
         Ok(())

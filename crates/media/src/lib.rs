@@ -249,6 +249,61 @@ impl Gpu {
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
+
+    /// Whether desktop output `display_index` is driven by this device's adapter
+    /// (so a [`Capturer`] for it can reuse this `Gpu`).
+    pub fn serves_output(&self, display_index: u32) -> bool {
+        let Ok(luid) = device_luid(&self.device) else {
+            return false;
+        };
+        desktop_outputs().is_ok_and(|outputs| {
+            outputs
+                .get(display_index as usize)
+                .is_some_and(|e| same_luid(e.adapter_desc.AdapterLuid, luid))
+        })
+    }
+}
+
+/// One desktop output, as [`list_displays`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayInfo {
+    /// Position in the DXGI enumeration (`display_index`); changes on hot-plug.
+    pub index: u32,
+    /// Windows device name, e.g. `\\.\DISPLAY2`; stable while the display stays.
+    pub device: String,
+    /// Desktop rectangle (the primary display starts at (0, 0)).
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Every output attached to the desktop, in `display_index` order.
+pub fn list_displays() -> Result<Vec<DisplayInfo>, MediaError> {
+    Ok(desktop_outputs()?
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let r = e.output_desc.DesktopCoordinates;
+            DisplayInfo {
+                index: i as u32,
+                device: e.device_name(),
+                x: r.left,
+                y: r.top,
+                width: (r.right - r.left).max(0) as u32,
+                height: (r.bottom - r.top).max(0) as u32,
+            }
+        })
+        .collect())
+}
+
+/// Current `display_index` of the output named `device` (`None` = not attached).
+pub fn display_index_of(device: &str) -> Option<u32> {
+    list_displays()
+        .ok()?
+        .into_iter()
+        .find(|d| d.device == device)
+        .map(|d| d.index)
 }
 
 /// One line per desktop output, in `display_index` order: device name, adapter,

@@ -10,7 +10,7 @@ use crate::log;
 use crate::render;
 use eframe::egui;
 use input::KeyboardHook;
-use proto::{InputEvent, MouseBtn};
+use proto::{InputEvent, MonitorInfo, MouseBtn};
 use session::{EndReason, ViewerSession};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -59,6 +59,28 @@ pub fn sas_button(caps: Option<bool>) -> (bool, Option<&'static str>) {
         Some(true) => (true, None),
         _ => (false, Some(SAS_UNAVAILABLE)),
     }
+}
+
+/// The [모니터 N] buttons from the host's `Monitors` (list in screen order, device
+/// shown): `(label, device, shown now)`. None for fewer than two monitors or
+/// before the host sent its list (older hosts never do).
+pub fn monitor_buttons(m: Option<&(Vec<MonitorInfo>, String)>) -> Vec<(String, String, bool)> {
+    let Some((list, current)) = m else {
+        return Vec::new();
+    };
+    if list.len() < 2 {
+        return Vec::new();
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, mon)| {
+            (
+                session::monitors::label(list, i),
+                mon.device.clone(),
+                mon.device == *current,
+            )
+        })
+        .collect()
 }
 
 pub fn end_text(r: EndReason) -> &'static str {
@@ -454,7 +476,8 @@ impl Inner {
         action
     }
 
-    /// The thin bar: [전체화면] [Ctrl+Alt+Del] [게임 모드] [화질 ▾] [끊기]. Returns its rect.
+    /// The thin bar: [전체화면] [모니터 1] [모니터 2]… [Ctrl+Alt+Del] [게임 모드]
+    /// [화질 ▾] [끊기] (monitor buttons only for two or more). Returns its rect.
     fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
         let mut disconnect = false;
         let resp = egui::Area::new(egui::Id::unique(("bar", self.id)))
@@ -473,6 +496,14 @@ impl Inner {
                             if ui.button(fs).clicked() {
                                 let on = !self.fullscreen;
                                 self.set_fullscreen(ctx, on);
+                            }
+                            let monitors = self.session.as_ref().and_then(|s| s.monitors());
+                            for (label, device, shown) in monitor_buttons(monitors.as_ref()) {
+                                if ui.selectable_label(shown, label).clicked() && !shown {
+                                    if let Some(s) = &self.session {
+                                        s.select_monitor(&device);
+                                    }
+                                }
                             }
                             let caps = self.session.as_ref().and_then(|s| s.host_caps());
                             let (enabled, tip) = sas_button(caps);
@@ -639,6 +670,36 @@ mod tests {
         assert_eq!(
             sas_button(None).1,
             Some("상대 컴퓨터에 원격이 설치되어 있어야 보낼 수 있습니다")
+        );
+    }
+
+    #[test]
+    fn monitor_buttons_only_for_two_or_more() {
+        let mon = |device: &str, primary: bool| MonitorInfo {
+            device: device.into(),
+            width: 1920,
+            height: 1080,
+            primary,
+        };
+        let one_primary = mon(r"\\.\DISPLAY1", true);
+        let left = mon(r"\\.\DISPLAY2", false);
+        let primary = one_primary.clone();
+        assert!(monitor_buttons(None).is_empty());
+        assert!(monitor_buttons(Some(&(
+            vec![one_primary.clone()],
+            one_primary.device.clone()
+        )))
+        .is_empty());
+        let b = monitor_buttons(Some(&(
+            vec![left.clone(), primary.clone()],
+            primary.device.clone(),
+        )));
+        assert_eq!(
+            b,
+            vec![
+                ("모니터 1".into(), left.device.clone(), false),
+                ("모니터 2 (주)".into(), primary.device.clone(), true)
+            ]
         );
     }
 

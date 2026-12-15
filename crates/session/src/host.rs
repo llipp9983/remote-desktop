@@ -1,4 +1,5 @@
 //! Host side: the session loop and the desktop frame source.
+use crate::monitors::{self, MONITOR_POLL, SELECT_INTERVAL};
 use crate::{
     read_control, write_control, FrameSource, InputSink, Result, SessionError, SourceEvent,
     CLOSE_ERROR, CLOSE_NORMAL, CLOSE_NOT_TRUSTED,
@@ -8,7 +9,7 @@ use input::Rect;
 use link::Link;
 use media::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use media::{CaptureResult, Capturer, EncodedFrame, Encoder, Gpu, MediaError, Nv12Converter};
-use proto::{fragment, ByeReason, Control};
+use proto::{fragment, ByeReason, Control, MonitorInfo};
 use quinn::SendDatagramError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,6 +126,22 @@ pub async fn reject(link: Link, reason: ByeReason) {
 #[doc(hidden)]
 pub type DatagramFilter = Box<dyn FnMut(&[u8]) -> bool + Send>;
 
+/// Reads the host's monitor list in screen order ([`monitors::order`]). Blocking
+/// (it enumerates DXGI outputs): the host calls it on the blocking pool.
+pub type MonitorList = Arc<dyn Fn() -> Vec<MonitorInfo> + Send + Sync>;
+
+/// Optional parts of a host session.
+#[derive(Default)]
+pub struct HostOptions {
+    /// The host's monitors: told to rmt/2 viewers (`Control::Monitors`), re-read
+    /// every [`MONITOR_POLL`], and the set `SelectMonitor` may choose from. `None`
+    /// = no monitor list (the viewer shows no monitor buttons).
+    pub monitors: Option<MonitorList>,
+    /// Test hook, see [`DatagramFilter`].
+    #[doc(hidden)]
+    pub filter: Option<DatagramFilter>,
+}
+
 /// Send budget in bytes for `kbps`: [`SEND_BUDGET`] of video, at least
 /// [`MIN_SEND_BUDGET`].
 pub fn send_budget(kbps: u32) -> usize {
@@ -228,11 +245,23 @@ struct Shared {
     stop: AtomicBool,
     /// Pending bitrate change in kbps (0 = none).
     bitrate: AtomicU32,
+    /// Display the viewer chose, taken by the encoding thread; `select_pending`
+    /// says one is there, so the thread's per-frame check is one atomic swap.
+    select: Mutex<Option<String>>,
+    select_pending: AtomicBool,
+}
+
+impl Shared {
+    fn request_select(&self, device: &str) {
+        *self.select.lock().unwrap() = Some(device.to_string());
+        self.select_pending.store(true, Ordering::Release);
+    }
 }
 
 enum HostEvent {
     Frame(EncodedFrame),
-    Resized { width: u32, height: u32, rect: Option<Rect> },
+    /// `display` = the source's `current_display()` after the change.
+    Resized { width: u32, height: u32, rect: Option<Rect>, display: Option<String> },
     Failed(SessionError),
 }
 
@@ -280,6 +309,12 @@ fn encode_loop(mut source: Box<dyn FrameSource>, shared: Arc<Shared>, tx: mpsc::
         if shared.want_key.swap(false, Ordering::AcqRel) {
             force.need();
         }
+        if shared.select_pending.swap(false, Ordering::AcqRel) {
+            let wanted = shared.select.lock().unwrap().take();
+            if let Some(device) = wanted {
+                source.select_display(&device);
+            }
+        }
         match source.next(force.force_now(Instant::now())) {
             Ok(SourceEvent::Encoded(f)) => {
                 if !gate.admit(f.keyframe) {
@@ -302,7 +337,8 @@ fn encode_loop(mut source: Box<dyn FrameSource>, shared: Arc<Shared>, tx: mpsc::
                 gate.require();
                 force.need();
                 let rect = source.desktop_rect();
-                if tx.blocking_send(HostEvent::Resized { width, height, rect }).is_err() {
+                let display = source.current_display();
+                if tx.blocking_send(HostEvent::Resized { width, height, rect, display }).is_err() {
                     return;
                 }
             }
@@ -369,7 +405,7 @@ pub async fn run_host(
     sink: Box<dyn InputSink>,
     stop: impl Into<HostStop>,
 ) -> Result<()> {
-    run_host_filtered(link, source, sink, stop.into(), None).await
+    run_host_with(link, source, sink, stop, HostOptions::default()).await
 }
 
 /// [`run_host`] with a datagram filter (tests simulate loss with it).
@@ -379,8 +415,23 @@ pub async fn run_host_filtered(
     source: Box<dyn FrameSource>,
     sink: Box<dyn InputSink>,
     stop: impl Into<HostStop>,
-    mut filter: Option<DatagramFilter>,
+    filter: Option<DatagramFilter>,
 ) -> Result<()> {
+    run_host_with(link, source, sink, stop, HostOptions { filter, ..Default::default() }).await
+}
+
+/// [`run_host`] with options. With `opts.monitors` (and an rmt/2 viewer) the host
+/// sends `Monitors` right after `HostCaps`, again whenever the list (re-read every
+/// [`MONITOR_POLL`]) or the shown display changes, and honours `SelectMonitor`
+/// for a device in the last list sent, at most once per [`SELECT_INTERVAL`].
+pub async fn run_host_with(
+    link: Link,
+    source: Box<dyn FrameSource>,
+    sink: Box<dyn InputSink>,
+    stop: impl Into<HostStop>,
+    opts: HostOptions,
+) -> Result<()> {
+    let HostOptions { monitors, mut filter } = opts;
     let stop: HostStop = stop.into();
     let conn = link.conn;
     let mut guard = HostGuard { sink, shared: None, encoder: None, done: false };
@@ -411,12 +462,26 @@ pub async fn run_host_filtered(
         .await
         .map_err(|e| lost(&e))?;
     let sas = guard.sink.supports_secure_attention();
-    // rmt/1 viewers cannot decode `HostCaps` (it would end their session).
-    if sends_host_caps(link::protocol_version(&conn)) {
+    // rmt/1 viewers cannot decode `HostCaps` or `Monitors` (it would end their session).
+    let v2 = sends_host_caps(link::protocol_version(&conn));
+    if v2 {
         write_control(&mut send, &Control::HostCaps { sas })
             .await
             .map_err(|e| lost(&e))?;
     }
+    let monitors = monitors.filter(|_| v2);
+    let mut current = source.current_display().unwrap_or_default();
+    let mut list: Vec<MonitorInfo> = Vec::new();
+    if let Some(read) = monitors.clone() {
+        list = tokio::task::spawn_blocking(move || read()).await.unwrap_or_default();
+        write_control(&mut send, &Control::Monitors { list: list.clone(), current: current.clone() })
+            .await
+            .map_err(|e| lost(&e))?;
+    }
+    // Re-reads the list off the session loop (enumeration blocks for a moment).
+    let polling = monitors.is_some();
+    let (mon_tx, mut mon_rx) = mpsc::channel::<Vec<MonitorInfo>>(1);
+    let _poller = monitors.map(|read| AbortOnDrop(tokio::spawn(poll_monitors(read, mon_tx))));
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Control>(64);
     let reader = tokio::spawn(crate::forward_controls(recv, ctrl_tx, "host"));
@@ -426,6 +491,8 @@ pub async fn run_host_filtered(
         want_key: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         bitrate: AtomicU32::new(0),
+        select: Mutex::new(None),
+        select_pending: AtomicBool::new(false),
     });
     guard.shared = Some(shared.clone());
     let (ev_tx, mut ev_rx) = mpsc::channel::<HostEvent>(FRAME_QUEUE);
@@ -442,6 +509,8 @@ pub async fn run_host_filtered(
     let mut last_key_request: Option<Instant> = None;
     let mut sas_limit = RateLimit::new(SAS_INTERVAL);
     let mut sas_refused_logged = false;
+    let mut select_limit = RateLimit::new(SELECT_INTERVAL);
+    let (mut unknown_monitor_logged, mut rapid_select_logged) = (false, false);
     // `Some(reason)` = we end the session and tell the viewer why.
     let (result, bye): (Result<()>, Option<ByeReason>) = loop {
         tokio::select! {
@@ -463,13 +532,22 @@ pub async fn run_host_filtered(
                         Err(e) => break (Err(e), Some(ByeReason::Error)),
                     }
                 }
-                Some(HostEvent::Resized { width, height, rect }) => {
+                Some(HostEvent::Resized { width, height, rect, display }) => {
                     if let Some(r) = rect {
                         guard.sink.set_monitor(r);
                     }
                     gate.require();
                     if write_control(&mut send, &Control::VideoConfig { width, height }).await.is_err() {
                         break (Ok(()), None);
+                    }
+                    if let Some(d) = display.filter(|d| *d != current) {
+                        current = d;
+                        if polling {
+                            let m = Control::Monitors { list: list.clone(), current: current.clone() };
+                            if write_control(&mut send, &m).await.is_err() {
+                                break (Ok(()), None);
+                            }
+                        }
                     }
                 }
                 Some(HostEvent::Failed(e)) => break (Err(e), Some(ByeReason::Error)),
@@ -478,8 +556,39 @@ pub async fn run_host_filtered(
                     Some(ByeReason::Error),
                 ),
             },
+            Some(fresh) = mon_rx.recv(), if polling => {
+                // The shown display left the list and the source has not moved on
+                // (e.g. its duplication cannot reopen): back to the primary.
+                if !current.is_empty() && !fresh.iter().any(|m| m.device == current) {
+                    if let Some(p) = monitors::primary(&fresh) {
+                        eprintln!("session: display {current} is gone; switching to {p}");
+                        shared.request_select(p);
+                    }
+                }
+                if fresh != list {
+                    list = fresh;
+                    let m = Control::Monitors { list: list.clone(), current: current.clone() };
+                    if write_control(&mut send, &m).await.is_err() {
+                        break (Ok(()), None);
+                    }
+                }
+            }
             msg = ctrl_rx.recv() => match msg {
                 Some(Control::Input(ev)) => guard.sink.inject(&ev),
+                Some(Control::SelectMonitor { device }) => {
+                    if !list.iter().any(|m| m.device == device) {
+                        if !unknown_monitor_logged {
+                            unknown_monitor_logged = true;
+                            eprintln!("session: viewer asked for unknown display {device:?}; ignored");
+                        }
+                    } else if select_limit.allow(Instant::now()) {
+                        shared.request_select(&device);
+                        shared.want_key.store(true, Ordering::Release);
+                    } else if !rapid_select_logged {
+                        rapid_select_logged = true;
+                        eprintln!("session: display switches closer than {SELECT_INTERVAL:?} ignored");
+                    }
+                }
                 Some(Control::RequestKeyframe) => {
                     if last_key_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {
                         last_key_request = Some(Instant::now());
@@ -525,6 +634,24 @@ pub async fn run_host_filtered(
     conn.close(close_code(bye, result.is_ok()).into(), b"bye");
     guard.finish().await;
     result
+}
+
+/// Re-reads the monitor list every [`MONITOR_POLL`] and hands it to the session
+/// loop. An empty list (enumeration failed for a moment) is not passed on.
+async fn poll_monitors(read: MonitorList, tx: mpsc::Sender<Vec<MonitorInfo>>) {
+    let mut tick = tokio::time::interval(MONITOR_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await; // the first tick is immediate; the list was just sent
+    loop {
+        tick.tick().await;
+        let read = read.clone();
+        let Ok(list) = tokio::task::spawn_blocking(move || read()).await else {
+            return;
+        };
+        if !list.is_empty() && tx.send(list).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// `HostCaps` goes only to viewers that negotiated session protocol 2.
@@ -589,8 +716,13 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn build(display_index: u32, fps: u32, kbps: u32) -> Result<Pipeline, MediaError> {
-        let gpu = Gpu::for_output(display_index)?;
+    /// Builds capture -> convert -> encode for `display_index`, on `gpu` if given
+    /// (it must drive that output, see [`Gpu::serves_output`]), else a new device.
+    fn build(gpu: Option<Gpu>, display_index: u32, fps: u32, kbps: u32) -> Result<Pipeline, MediaError> {
+        let gpu = match gpu {
+            Some(g) => g,
+            None => Gpu::for_output(display_index)?,
+        };
         let cap = Capturer::new(&gpu, display_index)?;
         let (w, h) = cap.size();
         let conv = Nv12Converter::new(&gpu, w, h)?;
@@ -602,6 +734,25 @@ impl Pipeline {
         let (x, y, w, h) = self.cap.desktop_rect();
         Rect { x, y, w, h }
     }
+
+    /// Drops encoder, converter and capture (encoder first) and keeps the device
+    /// for the next pipeline.
+    fn into_gpu(self) -> Gpu {
+        let Pipeline { enc, conv, cap, gpu } = self;
+        drop(enc);
+        drop(conv);
+        drop(cap);
+        gpu
+    }
+}
+
+/// `display_index` of the primary display (desktop rectangle at (0, 0)); 0 if
+/// none is found.
+fn primary_index() -> u32 {
+    media::list_displays()
+        .ok()
+        .and_then(|l| l.into_iter().find(|d| d.x == 0 && d.y == 0))
+        .map_or(0, |d| d.index)
 }
 
 /// Desktop capture -> NV12 -> H.264 for one display. Frames are encoded at most
@@ -609,8 +760,16 @@ impl Pipeline {
 /// When the duplication is recreated the converter/encoder follow the new size and
 /// `Resized` is reported; when the device is lost (or the pipeline fails) the whole
 /// pipeline is rebuilt every [`REBUILD_INTERVAL`] until it works, then `Resized`.
+///
+/// The display is tracked by device name (`\\.\DISPLAY2`), not DXGI index, which
+/// changes on hot-plug. [`FrameSource::select_display`] switches displays on the
+/// next `next` (reusing the device when the same adapter drives both); a rebuild
+/// that cannot find the display any more falls back to the primary one.
 pub struct DesktopSource {
-    display_index: u32,
+    /// Device name of the display captured (or being rebuilt onto).
+    device: String,
+    /// Switch asked for by `select_display`, done by the next `next`.
+    wanted: Option<String>,
     fps: u32,
     kbps: u32,
     pipe: Option<Pipeline>,
@@ -628,10 +787,12 @@ pub struct DesktopSource {
 unsafe impl Send for DesktopSource {}
 
 impl DesktopSource {
+    /// Captures desktop output `display_index` (DXGI order).
     pub fn new(display_index: u32, fps: u32, kbps: u32) -> Result<DesktopSource> {
-        let pipe = Pipeline::build(display_index, fps, kbps)?;
+        let pipe = Pipeline::build(None, display_index, fps, kbps)?;
         Ok(DesktopSource {
-            display_index,
+            device: pipe.cap.device_name().to_string(),
+            wanted: None,
             fps: fps.max(1),
             kbps,
             size: pipe.cap.size(),
@@ -642,6 +803,11 @@ impl DesktopSource {
             last_encode: None,
             held: None,
         })
+    }
+
+    /// Captures the primary display (output 0 if there is no primary).
+    pub fn new_primary(fps: u32, kbps: u32) -> Result<DesktopSource> {
+        DesktopSource::new(primary_index(), fps, kbps)
     }
 
     fn lose(&mut self, e: &MediaError) {
@@ -661,16 +827,57 @@ impl DesktopSource {
             }
         }
         self.last_rebuild = Instant::now();
-        match Pipeline::build(self.display_index, self.fps, self.kbps) {
-            Ok(p) => {
-                self.size = p.cap.size();
-                self.rect = Some(p.rect());
-                self.pipe = Some(p);
-                self.pending_key = true;
-                SourceEvent::Resized { width: self.size.0, height: self.size.1 }
-            }
+        let device = self.device.clone();
+        match self.build_for(&device, None) {
+            Ok(ev) => ev,
             Err(e) => {
                 eprintln!("session: pipeline rebuild failed: {e}");
+                SourceEvent::Idle
+            }
+        }
+    }
+
+    /// Builds the pipeline onto display `device`, or onto the primary display if
+    /// it is gone; reuses `gpu` when its adapter drives the output. On failure
+    /// there is no pipeline (`next` keeps rebuilding onto `self.device`).
+    fn build_for(&mut self, device: &str, gpu: Option<Gpu>) -> Result<SourceEvent, MediaError> {
+        self.pipe = None;
+        self.held = None;
+        let index = match media::display_index_of(device) {
+            Some(i) => i,
+            None => {
+                let p = primary_index();
+                eprintln!("session: display {device} not found; capturing the primary (output {p})");
+                p
+            }
+        };
+        let gpu = gpu.filter(|g| g.serves_output(index));
+        let p = Pipeline::build(gpu, index, self.fps, self.kbps)?;
+        self.size = p.cap.size();
+        self.rect = Some(p.rect());
+        self.device = p.cap.device_name().to_string();
+        self.pipe = Some(p);
+        self.pending_key = true;
+        Ok(SourceEvent::Resized { width: self.size.0, height: self.size.1 })
+    }
+
+    /// Moves to the display `select_display` asked for.
+    fn switch(&mut self, device: String) -> SourceEvent {
+        let started = Instant::now();
+        self.device = device.clone();
+        self.last_rebuild = started;
+        let gpu = self.pipe.take().map(Pipeline::into_gpu);
+        match self.build_for(&device, gpu) {
+            Ok(ev) => {
+                eprintln!(
+                    "session: switched to display {} in {} ms",
+                    self.device,
+                    started.elapsed().as_millis()
+                );
+                ev
+            }
+            Err(e) => {
+                eprintln!("session: switch to display {device} failed ({e}); retrying");
                 SourceEvent::Idle
             }
         }
@@ -738,6 +945,14 @@ impl DesktopSource {
             },
             CaptureResult::Recreated { width, height } => {
                 self.held = None;
+                if self.pipe.as_ref().expect("pipeline present").cap.device_name() != self.device {
+                    // The duplication reopens by DXGI index, which a hot-plug
+                    // renumbers: it found another display. Rebuild onto ours (or the
+                    // primary, if ours is gone).
+                    let gpu = self.pipe.take().map(Pipeline::into_gpu);
+                    let device = self.device.clone();
+                    return self.build_for(&device, gpu);
+                }
                 let p = self.pipe.as_mut().expect("pipeline present");
                 if (width, height) != self.size {
                     p.conv = Nv12Converter::new(&p.gpu, width, height)?;
@@ -764,6 +979,9 @@ impl FrameSource for DesktopSource {
     fn next(&mut self, force_key: bool) -> Result<SourceEvent> {
         if force_key {
             self.pending_key = true;
+        }
+        if let Some(device) = self.wanted.take() {
+            return Ok(self.switch(device));
         }
         if self.pipe.is_none() {
             return Ok(self.rebuild());
@@ -792,6 +1010,14 @@ impl FrameSource for DesktopSource {
 
     fn bitrate_kbps(&self) -> Option<u32> {
         Some(self.kbps)
+    }
+
+    fn select_display(&mut self, device: &str) {
+        self.wanted = (device != self.device).then(|| device.to_string());
+    }
+
+    fn current_display(&self) -> Option<String> {
+        Some(self.device.clone())
     }
 }
 

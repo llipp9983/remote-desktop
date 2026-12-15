@@ -3,7 +3,7 @@
 use crate::{write_control, Result, SessionError, CLOSE_NORMAL, CLOSE_NOT_TRUSTED};
 use link::Link;
 use media::{Decoder, Nv12Frame};
-use proto::{ByeReason, Control, InputEvent, Reassembler};
+use proto::{ByeReason, Control, InputEvent, MonitorInfo, Reassembler};
 use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -119,6 +119,10 @@ struct Shared {
     end: Mutex<Option<EndReason>>,
     /// `HostCaps.sas`, once the host sent it (older hosts never do).
     host_caps: Mutex<Option<bool>>,
+    /// The last `Monitors` (list, current device); older hosts never send one.
+    monitors: Mutex<Option<(Vec<MonitorInfo>, String)>>,
+    /// Size from the last `VideoConfig`.
+    video_size: Mutex<Option<(u32, u32)>>,
 }
 
 enum Out {
@@ -158,6 +162,8 @@ impl ViewerSession {
             bye: Mutex::new(None),
             end: Mutex::new(None),
             host_caps: Mutex::new(None),
+            monitors: Mutex::new(None),
+            video_size: Mutex::new(None),
         });
         let (out_tx, out_rx) = mpsc::unbounded_channel();
 
@@ -222,6 +228,32 @@ impl ViewerSession {
         if self.host_caps() == Some(true) {
             _ = self.out.send(Out::Msg(Control::SecureAttention));
         }
+    }
+
+    /// The host's monitors in screen order and the device being shown; `None`
+    /// until the host sent its list (and forever from hosts too old to).
+    pub fn monitors(&self) -> Option<(Vec<MonitorInfo>, String)> {
+        self.shared.monitors.lock().unwrap().clone()
+    }
+
+    /// Asks the host to show monitor `device`. Sent only once the host's list
+    /// arrived and only for a device in it (older hosts would not understand it).
+    pub fn select_monitor(&self, device: &str) {
+        let known = self
+            .shared
+            .monitors
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(list, _)| list.iter().any(|m| m.device == device));
+        if known {
+            _ = self.out.send(Out::Msg(Control::SelectMonitor { device: device.to_string() }));
+        }
+    }
+
+    /// Video size from the host's last `VideoConfig` (`None` before the first).
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        *self.shared.video_size.lock().unwrap()
     }
 
     pub fn set_bitrate(&self, kbps: u32) {
@@ -316,12 +348,16 @@ async fn recv_loop(
                 }
             }
             c = ctrl.recv() => match c {
-                Some(Control::VideoConfig { .. }) => {
+                Some(Control::VideoConfig { width, height }) => {
+                    *shared.video_size.lock().unwrap() = Some((width, height));
                     reasm.reset();
                     skip_until_key = false;
                 }
                 Some(Control::Pong { t_us }) => shared.stats.lock().unwrap().pong(t_us),
                 Some(Control::HostCaps { sas }) => *shared.host_caps.lock().unwrap() = Some(sas),
+                Some(Control::Monitors { list, current }) => {
+                    *shared.monitors.lock().unwrap() = Some((list, current));
+                }
                 Some(Control::Bye { .. }) | None => break,
                 Some(_) => {}
             },
