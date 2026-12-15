@@ -263,6 +263,11 @@ impl AppState {
         }
     }
 
+    /// The network runtime, for work a session window starts (file sends).
+    pub fn rt_handle(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
+    }
+
     pub fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -479,7 +484,8 @@ impl AppState {
                         .find(|p| p.device_id == peer_id)
                         .map(|p| p.display_name().to_string())
                         .unwrap_or_else(|| link.peer_name.clone());
-                    match ViewerSession::start(link).await {
+                    // Task 7/9 add clipboard bits and a handler for host-opened streams.
+                    match ViewerSession::start_with(link, proto::features::PUSH, None).await {
                         Ok(session) => AppEvent::Connected {
                             attempt,
                             new: NewSession {
@@ -661,6 +667,7 @@ async fn net_main(
         hosts,
         on_change,
         sas: false,
+        files: hostside::FilesMode::Local,
     };
     hostside::serve(side, signal, approver, cfg, &mut code_rx).await;
 }

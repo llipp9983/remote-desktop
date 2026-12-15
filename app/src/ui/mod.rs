@@ -1,6 +1,8 @@
 //! The eframe app: main window plus one deferred viewport per viewer session.
 pub mod home;
+pub mod picker;
 pub mod session;
+pub mod transfers;
 
 use crate::log;
 use crate::render;
@@ -78,7 +80,15 @@ impl eframe::App for RemoteApp {
                 _ => None,
             };
             let viewport = target.map(|i| self.windows[i].viewport);
-            let w = SessionWindow::new(id, viewport, new.session, new.peer_id, new.name, ctx);
+            let w = SessionWindow::new(
+                id,
+                viewport,
+                new.session,
+                new.peer_id,
+                new.name,
+                ctx,
+                self.state.rt_handle(),
+            );
             match target {
                 Some(i) => {
                     render::forget(&self.render_state, self.windows[i].id);

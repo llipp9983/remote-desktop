@@ -4,7 +4,7 @@
 pub mod datadir;
 
 use crate::hosts::{self, HostRegistry};
-use crate::hostside::{self, HostSide};
+use crate::hostside::{self, FilesMode, HostSide};
 use crate::log;
 use async_trait::async_trait;
 use control::{pipe_name, ControlServer, HostCommand, NetState};
@@ -121,6 +121,7 @@ async fn agent_main(dir: &std::path::Path, stop_handle: Option<isize>) -> i32 {
         hosts: hosts.clone(),
         on_change: Arc::new(|| {}),
         sas,
+        files: FilesMode::Helper,
     };
     let publish: Arc<dyn Fn() + Send + Sync> = {
         let (server, base, net) = (server.clone(), base.clone(), net.clone());
@@ -297,6 +298,7 @@ mod tests {
             hosts: Arc::new(Mutex::new(HostRegistry::default())),
             on_change: Arc::new(|| {}),
             sas: false,
+            files: FilesMode::Helper,
         }
     }
 

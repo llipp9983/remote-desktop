@@ -14,6 +14,7 @@ mod sas;
 mod service;
 mod state;
 mod ui;
+mod userside;
 
 use eframe::egui;
 use std::path::PathBuf;

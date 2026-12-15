@@ -28,6 +28,18 @@ pub struct HostSide {
     pub on_change: Arc<dyn Fn() + Send + Sync>,
     /// Ctrl+Alt+Del can be sent (the agent runs as LocalSystem).
     pub sas: bool,
+    /// Who saves files the viewer sends.
+    pub files: FilesMode,
+}
+
+/// Who does the host's user-side work (saving pushed files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesMode {
+    /// This process runs as the signed-in user (portable): it saves itself.
+    Local,
+    /// The agent (SYSTEM) hands the work to a user helper process (Task 6;
+    /// until then the agent accepts no files).
+    Helper,
 }
 
 impl HostSide {
@@ -190,7 +202,7 @@ fn admit_host_session(link: Link, side: &HostSide) {
 /// One admitted connection, until either side ends it.
 async fn host_session(link: Link, id: u64, stop: HostStop, side: HostSide) {
     log!("host: '{}' ({}) connected", link.peer_name, link.peer_id);
-    host_session_inner(link, stop, side.sas).await;
+    host_session_inner(link, stop, side.sas, side.files).await;
     side.hosts.lock().unwrap().finish(id);
     (side.on_change)();
 }
@@ -214,7 +226,29 @@ async fn open_capture() -> Result<DesktopSource, String> {
     }
 }
 
-async fn host_session_inner(link: Link, stop: HostStop, sas: bool) {
+/// What a session offers the viewer for side streams (`Features` bits and
+/// their handler).
+fn file_features(files: FilesMode) -> (u32, Option<Arc<dyn session::StreamHandler>>) {
+    match files {
+        FilesMode::Local => match crate::userside::desktop_dir() {
+            Ok(dir) => {
+                let side = crate::userside::UserSide::new(dir);
+                (
+                    proto::features::PUSH,
+                    Some(Arc::new(crate::userside::LocalHandler(side))),
+                )
+            }
+            Err(e) => {
+                log!("host: no Desktop folder ({e}); receiving files is off");
+                (0, None)
+            }
+        },
+        // Task 6 brings the user helper; until then nothing is offered.
+        FilesMode::Helper => (0, None),
+    }
+}
+
+async fn host_session_inner(link: Link, stop: HostStop, sas: bool, files: FilesMode) {
     let src = match open_capture().await {
         Ok(s) => s,
         Err(e) => {
@@ -236,7 +270,10 @@ async fn host_session_inner(link: Link, stop: HostStop, sas: bool) {
         sas,
     };
     let name = link.peer_name.clone();
+    let (features, handler) = file_features(files);
     let opts = session::HostOptions {
+        features,
+        handler,
         monitors: Some(Arc::new(|| {
             media::list_displays()
                 .map(|d| session::monitors::order(&d))

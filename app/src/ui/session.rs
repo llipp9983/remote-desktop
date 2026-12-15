@@ -1,21 +1,28 @@
 //! One viewer session = one OS window (deferred viewport, title = peer name):
 //! the letterboxed picture, the hover bar at the top centre, stats, mouse input
-//! from egui events, keyboard input from the low-level hook, and game mode.
+//! from egui events, keyboard input from the low-level hook, game mode, and
+//! sending files (drop onto the window or [파일 보내기 ▾]) with a progress panel.
 //!
 //! The window is a *deferred* viewport: it paints on its own (driven by the
 //! session's `on_frame` -> `request_repaint_of(viewport)`), independent of the
 //! main window's frame pacing (which eframe throttles while it is minimized).
 //! Its state lives in `Arc<Mutex<Inner>>`, shared with the viewport callback.
+use super::picker::{self, PickKind};
+use super::transfers::{label_of, Transfers};
 use crate::log;
 use crate::render;
 use eframe::egui;
 use input::KeyboardHook;
-use proto::{InputEvent, MonitorInfo, MouseBtn};
-use session::{EndReason, ViewerSession};
+use proto::{features, InputEvent, MonitorInfo, MouseBtn, StreamKind};
+use session::{EndReason, Streams, ViewerSession};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use xfer::{CancellationToken, Progress, PushError};
 
 /// Hover zone at the top centre of the window that reveals the bar.
 const BAR_ZONE_HEIGHT: f32 = 40.0;
@@ -24,6 +31,10 @@ const GAME_HINT: Duration = Duration::from_secs(2);
 /// egui scrolls ~50 points per wheel notch for pixel deltas.
 const POINTS_PER_NOTCH: f32 = 50.0;
 const WHEEL_DELTA: f32 = 120.0;
+/// How long the "update needed" notice stays after a refused drop.
+const NOTICE: Duration = Duration::from_secs(3);
+/// Repaint cadence while a send runs (progress and speed).
+const PROGRESS_REPAINT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
@@ -83,6 +94,20 @@ pub fn monitor_buttons(m: Option<&(Vec<MonitorInfo>, String)>) -> Vec<(String, S
         .collect()
 }
 
+/// Tooltip of the disabled [파일 보내기 ▾] and what a refused drop says.
+pub const UPDATE_NEEDED: &str = "상대 컴퓨터의 원격을 새 버전으로 업데이트해야 파일을 보낼 수 있습니다";
+/// Shown over the picture while files are dragged over the window.
+pub const DROP_HINT: &str = "여기에 놓으면 상대 PC 바탕화면으로 보냅니다";
+
+/// [파일 보내기 ▾] state from the host's `Features` (`None` = nothing
+/// announced): `(enabled, tooltip while disabled)`.
+pub fn send_enabled(peer_features: Option<u32>) -> (bool, Option<&'static str>) {
+    match peer_features {
+        Some(bits) if bits & features::PUSH != 0 => (true, None),
+        _ => (false, Some(UPDATE_NEEDED)),
+    }
+}
+
 pub fn end_text(r: EndReason) -> &'static str {
     match r {
         EndReason::HostClosed => "상대 컴퓨터에서 연결을 끊었습니다",
@@ -108,9 +133,32 @@ pub struct SessionWindow {
     inner: Arc<Mutex<Inner>>,
 }
 
+/// A send that was added but not started yet.
+struct PendingSend {
+    paths: Vec<PathBuf>,
+    progress: Arc<Progress>,
+    cancel: CancellationToken,
+}
+
 /// Per-window state, shared with the deferred viewport callback.
 struct Inner {
     id: u64,
+    viewport: egui::ViewportId,
+    ctx: egui::Context,
+    /// Runs the window's file sends.
+    rt: tokio::runtime::Handle,
+    transfers: Transfers,
+    pending: HashMap<u64, PendingSend>,
+    /// Finished sends, from their tasks.
+    sent_tx: mpsc::Sender<(u64, Result<Vec<String>, PushError>)>,
+    sent_rx: mpsc::Receiver<(u64, Result<Vec<String>, PushError>)>,
+    /// Paths chosen in a picker, from its thread.
+    picked_tx: mpsc::Sender<Vec<PathBuf>>,
+    picked_rx: mpsc::Receiver<Vec<PathBuf>>,
+    /// Show [`UPDATE_NEEDED`] until then (files dropped on an older host).
+    notice_until: Option<Instant>,
+    /// The progress panel's rect of the last pass (no clicks reach the remote).
+    panel_rect: Option<egui::Rect>,
     session: Option<Arc<ViewerSession>>,
     hook: Option<KeyboardHook>,
     mode: Arc<AtomicU8>,
@@ -118,7 +166,7 @@ struct Inner {
     fullscreen: bool,
     game: bool,
     game_hint_until: Option<Instant>,
-    /// The bar's 화질 list is open: keep the bar up (the list hangs below it) and
+    /// The bar's 화질 list or 파일 보내기 menu is open: keep the bar up (the list hangs below it) and
     /// send no mouse input to the remote until it closes.
     menu_open: bool,
     quality: Quality,
@@ -143,6 +191,7 @@ struct Inner {
 
 impl SessionWindow {
     /// `viewport`: reuse an existing window (reconnect); `None` opens a new one.
+    /// `rt`: the network runtime (file sends run on it).
     pub fn new(
         id: u64,
         viewport: Option<egui::ViewportId>,
@@ -150,6 +199,7 @@ impl SessionWindow {
         peer_id: Uuid,
         name: String,
         ctx: &egui::Context,
+        rt: tokio::runtime::Handle,
     ) -> SessionWindow {
         let viewport = viewport.unwrap_or_else(|| egui::ViewportId::from_hash_of(("session", id)));
         let session = Arc::new(session);
@@ -194,8 +244,21 @@ impl SessionWindow {
                 None
             }
         };
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let (picked_tx, picked_rx) = mpsc::channel();
         let inner = Inner {
             id,
+            viewport,
+            ctx: ctx.clone(),
+            rt,
+            transfers: Transfers::default(),
+            pending: HashMap::new(),
+            sent_tx,
+            sent_rx,
+            picked_tx,
+            picked_rx,
+            notice_until: None,
+            panel_rect: None,
             session: Some(session),
             hook,
             mode,
@@ -259,6 +322,8 @@ impl SessionWindow {
 
 impl Inner {
     fn shutdown(&mut self) {
+        self.transfers.cancel_all();
+        self.pending.clear();
         self.release_held();
         self.mode.store(0, Ordering::SeqCst);
         drop(self.hook.take()); // joins the hook thread; the forwarder then ends
@@ -308,6 +373,182 @@ impl Inner {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
+    /// Queues a send of `paths` (it starts when nothing else is sending).
+    fn start_push(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let label = label_of(&paths);
+        let (id, progress, cancel) = self.transfers.add(label.clone());
+        log!("viewer: send '{label}' ({} item(s)) added", paths.len());
+        self.pending.insert(id, PendingSend { paths, progress, cancel });
+        self.start_next();
+    }
+
+    /// Takes the results of finished sends and starts the next one waiting.
+    fn poll_sends(&mut self) {
+        while let Ok((id, r)) = self.sent_rx.try_recv() {
+            match &r {
+                Ok(saved) => log!("viewer: send {id} done: {saved:?}"),
+                Err(e) => log!("viewer: send {id} ended: {e:?}"),
+            }
+            self.transfers.finish(id, r);
+        }
+        while let Ok(paths) = self.picked_rx.try_recv() {
+            self.start_push(paths);
+        }
+        // Sends cancelled before their task started are not started.
+        let dropped: Vec<u64> =
+            self.pending.iter().filter(|(_, p)| p.cancel.is_cancelled()).map(|(id, _)| *id).collect();
+        for id in dropped {
+            self.pending.remove(&id);
+            self.transfers.finish(id, Err(PushError::Cancelled));
+        }
+        self.start_next();
+    }
+
+    /// Starts the running send if its task has not started yet, and then any
+    /// send that becomes the running one.
+    fn start_next(&mut self) {
+        loop {
+            let id = match self.transfers.running_id() {
+                Some(id) if self.pending.contains_key(&id) => id,
+                Some(_) => return, // its task runs
+                None => match self.transfers.next_waiting() {
+                    Some(id) => id,
+                    None => return,
+                },
+            };
+            let Some(p) = self.pending.remove(&id) else {
+                // Should not happen: a running send without paths.
+                self.transfers.finish(id, Err(PushError::Protocol));
+                continue;
+            };
+            let Some(s) = self.session.as_ref().filter(|s| !s.is_closed()) else {
+                self.transfers.finish(id, Err(PushError::Connection));
+                continue;
+            };
+            let (streams, tx, ctx, viewport) =
+                (s.streams(), self.sent_tx.clone(), self.ctx.clone(), self.viewport);
+            self.rt.spawn(async move {
+                let r = push(p.paths, streams, &p.progress, &p.cancel).await;
+                _ = tx.send((id, r));
+                ctx.request_repaint_of(viewport);
+            });
+            return;
+        }
+    }
+
+    /// Opens a picker on its own thread; what it returns is sent next pass.
+    fn pick(&mut self, ctx: &egui::Context, kind: PickKind) {
+        if self.fullscreen {
+            // The dialog would open behind the full-screen window.
+            self.set_fullscreen(ctx, false);
+        }
+        let (tx, ctx, viewport) = (self.picked_tx.clone(), ctx.clone(), self.viewport);
+        picker::pick_async(
+            kind,
+            Box::new(move |paths| {
+                if tx.send(paths).is_ok() {
+                    ctx.request_repaint_of(viewport);
+                }
+            }),
+        );
+    }
+
+    /// Files dragged over / dropped on the window: the overlay, the send, or
+    /// the "update needed" notice. Ignored in game mode and after the end.
+    fn handle_drops(&mut self, ui: &egui::Ui, full: egui::Rect, live: bool) {
+        let (hovering, dropped) = ui.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        if !live || self.game {
+            return;
+        }
+        let (enabled, _) = send_enabled(self.session.as_ref().and_then(|s| s.peer_features()));
+        if hovering {
+            ui.painter()
+                .rect_filled(full, 0.0, egui::Color32::from_black_alpha(150));
+            ui.painter().text(
+                full.center(),
+                egui::Align2::CENTER_CENTER,
+                if enabled { DROP_HINT } else { UPDATE_NEEDED },
+                egui::FontId::proportional(20.0),
+                egui::Color32::WHITE,
+            );
+        }
+        if !dropped.is_empty() {
+            if enabled {
+                self.start_push(dropped);
+            } else {
+                log!("viewer: files dropped, but the host takes none");
+                self.notice_until = Some(Instant::now() + NOTICE);
+            }
+        }
+    }
+
+    /// The send list, bottom left: text, progress bar, [취소] / [닫기].
+    /// Returns its rect (`None` when empty).
+    fn transfer_panel(&mut self, ctx: &egui::Context, full: egui::Rect) -> Option<egui::Rect> {
+        let rows = self.transfers.rows(Instant::now());
+        if rows.is_empty() {
+            return None;
+        }
+        let (mut cancel, mut dismiss) = (Vec::new(), Vec::new());
+        let resp = egui::Area::new(egui::Id::unique(("transfers", self.id)))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
+            .constrain_to(full)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(380.0);
+                        for row in &rows {
+                            ui.label(&row.text);
+                            if row.fraction.is_some() || row.can_cancel || row.can_dismiss {
+                                ui.horizontal(|ui| {
+                                    if let Some(f) = row.fraction {
+                                        ui.add(
+                                            egui::ProgressBar::new(f)
+                                                .desired_width(300.0)
+                                                .desired_height(8.0),
+                                        );
+                                    }
+                                    if row.can_cancel && ui.small_button("취소").clicked() {
+                                        cancel.push(row.id);
+                                    }
+                                    if row.can_dismiss && ui.small_button("닫기").clicked() {
+                                        dismiss.push(row.id);
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+        for id in cancel {
+            log!("viewer: send {id} cancelled by the user");
+            self.transfers.cancel(id);
+        }
+        for id in dismiss {
+            self.transfers.dismiss(id);
+        }
+        if self.transfers.busy() {
+            ctx.request_repaint_after(PROGRESS_REPAINT);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1)); // finished rows fade
+        }
+        Some(resp.response.rect)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) -> WindowAction {
         let ctx = ui.ctx().clone();
         let mut action = WindowAction::None;
@@ -318,6 +559,7 @@ impl Inner {
         if ended.is_some() {
             self.set_game(&ctx, false);
         }
+        self.poll_sends();
         if self.hotkey.swap(false, Ordering::SeqCst) && ended.is_none() {
             self.set_game(&ctx, !self.game);
         }
@@ -414,6 +656,9 @@ impl Inner {
             self.menu_open = false;
         }
 
+        self.handle_drops(ui, full, ended.is_none());
+        self.panel_rect = self.transfer_panel(&ctx, full);
+
         // Stats, bottom right.
         if let (Some(s), None) = (&self.session, ended) {
             let st = s.stats();
@@ -425,6 +670,25 @@ impl Inner {
                 egui::Color32::from_rgba_unmultiplied(220, 220, 220, 180),
             );
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        // Files dropped on a host that takes none: 3 s.
+        if let Some(until) = self.notice_until {
+            if Instant::now() < until && ended.is_none() {
+                let r = egui::Rect::from_center_size(full.center(), egui::vec2(560.0, 56.0));
+                ui.painter()
+                    .rect_filled(r, 8.0, egui::Color32::from_black_alpha(190));
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    UPDATE_NEEDED,
+                    egui::FontId::proportional(16.0),
+                    egui::Color32::WHITE,
+                );
+                ctx.request_repaint_after(until - Instant::now());
+            } else {
+                self.notice_until = None;
+            }
         }
 
         // Game-mode hint, 2 s.
@@ -476,10 +740,12 @@ impl Inner {
         action
     }
 
-    /// The thin bar: [전체화면] [모니터 1] [모니터 2]… [Ctrl+Alt+Del] [게임 모드]
-    /// [화질 ▾] [끊기] (monitor buttons only for two or more). Returns its rect.
+    /// The thin bar: [전체화면] [모니터 1] [모니터 2]… [Ctrl+Alt+Del]
+    /// [파일 보내기 ▾] [게임 모드] [화질 ▾] [끊기] (monitor buttons only for two
+    /// or more). Returns its rect.
     fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
         let mut disconnect = false;
+        let mut pick = None;
         let resp = egui::Area::new(egui::Id::unique(("bar", self.id)))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 2.0))
             .constrain_to(full)
@@ -517,6 +783,24 @@ impl Inner {
                                     s.send_secure_attention();
                                 }
                             }
+                            let peer = self.session.as_ref().and_then(|s| s.peer_features());
+                            let (send_ok, send_tip) = send_enabled(peer);
+                            let send = ui.add_enabled_ui(send_ok, |ui| {
+                                ui.menu_button("파일 보내기 ▾", |ui| {
+                                    if ui.button("파일…").clicked() {
+                                        pick = Some(PickKind::Files);
+                                        ui.close();
+                                    }
+                                    if ui.button("폴더…").clicked() {
+                                        pick = Some(PickKind::Folders);
+                                        ui.close();
+                                    }
+                                })
+                            });
+                            let send_open = send.inner.inner.is_some();
+                            if let Some(tip) = send_tip {
+                                send.inner.response.on_disabled_hover_text(tip);
+                            }
                             if ui.button("게임 모드").clicked() {
                                 self.set_game(ctx, true);
                             }
@@ -528,7 +812,7 @@ impl Inner {
                                         ui.selectable_value(&mut self.quality, q, q.label());
                                     }
                                 });
-                            self.menu_open = menu.inner.is_some();
+                            self.menu_open = menu.inner.is_some() || send_open;
                             if self.quality != before {
                                 if let Some(s) = &self.session {
                                     s.set_bitrate(self.quality.kbps());
@@ -543,6 +827,10 @@ impl Inner {
         if disconnect {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if let Some(kind) = pick {
+            self.menu_open = false;
+            self.pick(ctx, kind);
+        }
         resp.response.rect
     }
 
@@ -554,8 +842,11 @@ impl Inner {
         };
         let events = ui.input(|i| i.events.clone());
         let menu_open = self.menu_open;
+        // The bar, an open menu and the send panel keep their clicks.
         let over_bar = |p: egui::Pos2| {
-            menu_open || self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p))
+            menu_open
+                || self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p))
+                || self.panel_rect.is_some_and(|r| r.expand(4.0).contains(p))
         };
         let to_abs = |p: egui::Pos2| {
             input::view_to_abs(
@@ -641,6 +932,40 @@ impl Inner {
     }
 }
 
+/// One send: list the paths (blocking pool), open a `Push` stream, send.
+async fn push(
+    paths: Vec<PathBuf>,
+    streams: Streams,
+    progress: &Progress,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, PushError> {
+    let label = label_of(&paths);
+    let planning = tokio::task::spawn_blocking(move || xfer::plan_push(&paths, &xfer::Limits::default()));
+    let plan = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(PushError::Cancelled),
+        r = planning => r.map_err(|e| {
+            log!("viewer: listing '{label}' failed: {e}");
+            PushError::Read(label.clone())
+        })??,
+    };
+    let (send, recv) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(PushError::Cancelled),
+        r = streams.open(StreamKind::Push) => r.map_err(|e| {
+            log!("viewer: push stream not opened: {e}");
+            PushError::Connection
+        })?,
+    };
+    log!(
+        "viewer: sending '{}' ({} entries, {} bytes)",
+        plan.label,
+        plan.entries.len(),
+        plan.total_bytes
+    );
+    xfer::send_push(&plan, xfer::quic::duplex_of(send, recv), progress, cancel).await
+}
+
 fn map_button(b: egui::PointerButton) -> Option<MouseBtn> {
     Some(match b {
         egui::PointerButton::Primary => MouseBtn::Left,
@@ -701,6 +1026,22 @@ mod tests {
                 ("모니터 2 (주)".into(), primary.device.clone(), true)
             ]
         );
+    }
+
+    #[test]
+    fn send_button_states() {
+        assert_eq!(send_enabled(Some(features::ALL)), (true, None));
+        assert_eq!(send_enabled(Some(features::PUSH)), (true, None));
+        assert_eq!(
+            send_enabled(Some(features::CLIP_TEXT)),
+            (false, Some(UPDATE_NEEDED))
+        );
+        assert_eq!(send_enabled(None), (false, Some(UPDATE_NEEDED)));
+        assert_eq!(
+            UPDATE_NEEDED,
+            "상대 컴퓨터의 원격을 새 버전으로 업데이트해야 파일을 보낼 수 있습니다"
+        );
+        assert_eq!(DROP_HINT, "여기에 놓으면 상대 PC 바탕화면으로 보냅니다");
     }
 
     #[test]
