@@ -56,6 +56,9 @@ pub enum Control {
     /// `HostCaps`): the side streams this side accepts ([`crate::features`] bits).
     /// The peer opens a kind only once its bit was announced here.
     Features { bits: u32 },
+    /// Viewer -> host (only to a host that announced `features::SET_FPS`):
+    /// capture at most this many frames a second.
+    SetFps { fps: u32 },
 }
 
 /// One host monitor in [`Control::Monitors`].

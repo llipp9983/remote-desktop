@@ -53,6 +53,8 @@ pub struct UserSide {
     bridge: Mutex<Option<ClipBridge>>,
     /// Clipboard files offered to the viewer (served to its `Fetch` streams).
     offers: ClipOffers,
+    /// This session's sound is being sent (once per session).
+    sound: std::sync::atomic::AtomicBool,
 }
 
 impl UserSide {
@@ -65,6 +67,7 @@ impl UserSide {
             clip,
             bridge: Mutex::new(None),
             offers: ClipOffers::default(),
+            sound: Default::default(),
         })
     }
 
@@ -102,6 +105,18 @@ impl UserSide {
             let (to_peer, from_peer) = clip_channels(d);
             side.attach_clip(to_peer, from_peer, Arc::new(QuicOpener(streams)), peer_bits(bits));
         });
+    }
+
+    /// Sends this PC's sound to the viewer on the stream `open` gives (once
+    /// per session; it stops with the session). Must be called inside the
+    /// tokio runtime.
+    pub fn send_sound<F>(&self, open: F)
+    where
+        F: std::future::Future<Output = io::Result<Duplex>> + Send + 'static,
+    {
+        if !self.sound.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            crate::sound::send(open, self.stop.child_token());
+        }
     }
 
     /// A `Fetch` stream from the viewer (it pastes files copied here):
@@ -159,6 +174,25 @@ impl Drop for UserSide {
 pub struct LocalHandler(pub Arc<UserSide>);
 
 impl StreamHandler for LocalHandler {
+    fn on_session(&self, streams: Streams) {
+        let side = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            let bits = streams
+                .wait_peer_features(session::streams::PEER_FEATURES_WAIT)
+                .await;
+            let Some(side) = side.upgrade() else { return };
+            if bits & proto::features::AUDIO != 0 {
+                side.send_sound(async move {
+                    let (send, recv) = streams
+                        .open(StreamKind::Audio)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    Ok(xfer::quic::duplex_of(send, recv))
+                });
+            }
+        });
+    }
+
     fn on_stream(
         &self,
         kind: StreamKind,
@@ -170,6 +204,8 @@ impl StreamHandler for LocalHandler {
             StreamKind::Push => self.0.on_push(xfer::quic::duplex_of(send, recv)),
             StreamKind::Clip => self.0.on_clip_stream(xfer::quic::duplex_of(send, recv), streams),
             StreamKind::Fetch => self.0.on_fetch(xfer::quic::duplex_of(send, recv)),
+            // Sound goes host -> viewer only: dropping the stream ends it.
+            StreamKind::Audio => {}
         }
     }
 }

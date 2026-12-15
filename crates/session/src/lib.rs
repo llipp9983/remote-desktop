@@ -77,6 +77,8 @@ pub trait FrameSource: Send {
     /// encode right now must remember it until it encodes a frame.
     fn next(&mut self, force_key: bool) -> Result<SourceEvent>;
     fn set_bitrate(&mut self, kbps: u32);
+    /// Capture and encode at most `fps` frames a second (a viewer's choice).
+    fn set_fps(&mut self, _fps: u32) {}
     /// Position of the captured screen on the host's virtual desktop, if known; the
     /// host hands it to the [`InputSink`] at start and after every `Resized`.
     fn desktop_rect(&self) -> Option<Rect> {

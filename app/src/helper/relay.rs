@@ -370,7 +370,7 @@ async fn refuse(kind: StreamKind, mut quic: Duplex, why: Refusal) {
                 _ = quic.send.shutdown().await;
             }
         }
-        StreamKind::Clip => {}
+        StreamKind::Clip | StreamKind::Audio => {}
     }
 }
 
@@ -747,6 +747,8 @@ impl StreamHandler for HelperSide {
         match kind {
             StreamKind::Push | StreamKind::Fetch => tokio::spawn(relay.relay_stream(kind, quic)),
             StreamKind::Clip => tokio::spawn(relay.relay_clip(quic)),
+            // Sound goes host -> viewer only: dropping the stream ends it.
+            StreamKind::Audio => return,
         };
     }
 }

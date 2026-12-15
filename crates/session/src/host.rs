@@ -44,6 +44,9 @@ const BYE_LINGER: Duration = Duration::from_millis(200);
 /// Encoded frames waiting for the network side. Small on purpose: when the network
 /// side falls behind, frames are dropped (and a keyframe forced), never queued.
 const FRAME_QUEUE: usize = 2;
+/// Frame rates a viewer may ask for (`Control::SetFps`), clamped to this range.
+pub const MIN_FPS: u32 = 10;
+pub const MAX_FPS: u32 = 240;
 
 /// Ends a host session from outside, with the reason the viewer is told.
 /// Cloning shares it; `From<CancellationToken>` gives one that says `User`.
@@ -255,6 +258,8 @@ struct Shared {
     stop: AtomicBool,
     /// Pending bitrate change in kbps (0 = none).
     bitrate: AtomicU32,
+    /// Pending frame rate change (0 = none).
+    fps: AtomicU32,
     /// Display the viewer chose, taken by the encoding thread; `select_pending`
     /// says one is there, so the thread's per-frame check is one atomic swap.
     select: Mutex<Option<String>>,
@@ -315,6 +320,10 @@ fn encode_loop(mut source: Box<dyn FrameSource>, shared: Arc<Shared>, tx: mpsc::
         let kbps = shared.bitrate.swap(0, Ordering::AcqRel);
         if kbps > 0 {
             source.set_bitrate(kbps);
+        }
+        let fps = shared.fps.swap(0, Ordering::AcqRel);
+        if fps > 0 {
+            source.set_fps(fps);
         }
         if shared.want_key.swap(false, Ordering::AcqRel) {
             force.need();
@@ -514,6 +523,7 @@ pub async fn run_host_with(
         want_key: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         bitrate: AtomicU32::new(0),
+        fps: AtomicU32::new(0),
         select: Mutex::new(None),
         select_pending: AtomicBool::new(false),
     });
@@ -650,6 +660,9 @@ pub async fn run_host_with(
                         } else if sas_limit.allow(Instant::now()) {
                             guard.sink.secure_attention();
                         }
+                    }
+                    Some(Control::SetFps { fps }) => {
+                        shared.fps.store(fps.clamp(MIN_FPS, MAX_FPS), Ordering::Release);
                     }
                     Some(Control::SetBitrate { kbps: k }) => {
                         kbps = k.max(1);
@@ -1082,6 +1095,27 @@ impl FrameSource for DesktopSource {
                 // start over with a fresh device.
                 self.lose(&e);
                 Ok(SourceEvent::Idle)
+            }
+        }
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        if fps == self.fps {
+            return;
+        }
+        self.fps = fps.max(1);
+        if let Some(p) = self.pipe.as_mut() {
+            let (w, h) = self.size;
+            match Encoder::new(&p.gpu, w, h, self.fps, self.kbps) {
+                Ok(e) => {
+                    p.enc = e;
+                    self.pending_key = true;
+                }
+                // Built again from scratch (at the new rate) by the next `next`.
+                Err(e) => {
+                    eprintln!("session: encoder at {} fps: {e}; rebuilding", self.fps);
+                    self.pipe = None;
+                }
             }
         }
     }

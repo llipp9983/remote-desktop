@@ -309,6 +309,16 @@ impl ViewerSession {
         *self.shared.video_size.lock().unwrap()
     }
 
+    /// Asks the host for at most `fps` frames a second; `false` (nothing sent)
+    /// when the host did not announce `features::SET_FPS`.
+    pub fn set_fps(&self, fps: u32) -> bool {
+        let ok = self.peer_features().is_some_and(|b| b & proto::features::SET_FPS != 0);
+        if ok {
+            _ = self.out.send(Out::Msg(Control::SetFps { fps }));
+        }
+        ok
+    }
+
     pub fn set_bitrate(&self, kbps: u32) {
         _ = self.out.send(Out::Msg(Control::SetBitrate { kbps }));
     }

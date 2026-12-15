@@ -15,8 +15,13 @@ pub mod features {
     pub const CLIP_TEXT: u32 = 2;
     /// Clipboard files, fetched on paste (`StreamKind::Fetch`).
     pub const CLIP_FILES: u32 = 4;
+    /// Plays the peer's sound (`StreamKind::Audio`).
+    pub const AUDIO: u32 = 8;
+    /// Takes `Control::SetFps` (not a side stream: a host announcing it may be
+    /// sent that message; older hosts could not decode it).
+    pub const SET_FPS: u32 = 16;
     /// Everything this build knows.
-    pub const ALL: u32 = PUSH | CLIP_TEXT | CLIP_FILES;
+    pub const ALL: u32 = PUSH | CLIP_TEXT | CLIP_FILES | AUDIO | SET_FPS;
 }
 
 /// What a side stream carries: its first byte.
@@ -29,6 +34,8 @@ pub enum StreamKind {
     Fetch = 2,
     /// Clipboard announcements ([`ClipMsg`]).
     Clip = 3,
+    /// The host's sound, host -> viewer ([`AudioMsg`]).
+    Audio = 4,
 }
 
 impl StreamKind {
@@ -37,6 +44,7 @@ impl StreamKind {
             1 => Some(StreamKind::Push),
             2 => Some(StreamKind::Fetch),
             3 => Some(StreamKind::Clip),
+            4 => Some(StreamKind::Audio),
             _ => None,
         }
     }
@@ -51,6 +59,7 @@ impl StreamKind {
             StreamKind::Push => features::PUSH,
             StreamKind::Clip => features::CLIP_TEXT,
             StreamKind::Fetch => features::CLIP_FILES,
+            StreamKind::Audio => features::AUDIO,
         }
     }
 }
@@ -119,6 +128,16 @@ pub enum FetchMsg {
     Gone,
 }
 
+/// Messages of an `Audio` stream, host -> viewer: one `Format`, then `Pcm`
+/// chunks in it (a new `Format` may follow when the host's output changes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioMsg {
+    /// Samples per second per channel, and channels (interleaved).
+    Format { rate: u32, channels: u16 },
+    /// Signed 16-bit little-endian samples, interleaved, whole frames.
+    Pcm(Vec<u8>),
+}
+
 /// Messages of a `Clip` stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipMsg {
@@ -149,7 +168,21 @@ mod tests {
         assert_eq!(StreamKind::Fetch.required_feature(), features::CLIP_FILES);
         assert_eq!(StreamKind::Push.required_feature(), features::PUSH);
         assert_eq!(StreamKind::Clip.required_feature(), features::CLIP_TEXT);
-        assert_eq!(features::ALL, features::PUSH | features::CLIP_TEXT | features::CLIP_FILES);
+        assert_eq!(StreamKind::Audio.tag(), 4);
+        assert_eq!(StreamKind::from_tag(4), Some(StreamKind::Audio));
+        assert_eq!(StreamKind::Audio.required_feature(), features::AUDIO);
+        assert_eq!((features::AUDIO, features::SET_FPS), (8, 16));
+        assert_eq!(
+            features::ALL,
+            features::PUSH | features::CLIP_TEXT | features::CLIP_FILES | features::AUDIO | features::SET_FPS
+        );
+    }
+
+    #[test]
+    fn audio_msgs_on_the_wire() {
+        assert_eq!(encode(&AudioMsg::Format { rate: 48000, channels: 2 }), [0, 0x80, 0xF7, 0x02, 2]);
+        assert_eq!(encode(&AudioMsg::Pcm(vec![1, 2])), [1, 2, 1, 2]);
+        assert_eq!(encode(&crate::Control::SetFps { fps: 120 })[..1], [13]);
     }
 
     #[test]

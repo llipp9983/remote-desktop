@@ -11,6 +11,7 @@ mod helper;
 mod hosts;
 mod hostside;
 mod kbdhook;
+mod sound;
 mod logfile;
 mod mode;
 mod render;

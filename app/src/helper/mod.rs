@@ -135,6 +135,13 @@ async fn helper_main(pipe: &str, sweep: bool) -> i32 {
             Ok(Some(ToHelper::PeerFeatures(bits))) => {
                 log!("helper: viewer features {bits:#x}");
                 peer.store(bits | proto::features::CLIP_TEXT, Ordering::Relaxed);
+                if bits & proto::features::AUDIO != 0 {
+                    let pipe = pipe.to_string();
+                    side.send_sound(async move {
+                        let hello = HelperHello::Open { kind: StreamKind::Audio.tag() };
+                        connect(&pipe, agent, &hello).await
+                    });
+                }
             }
             Ok(None) => {
                 log!("helper: the agent closed the pipe");

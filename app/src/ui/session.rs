@@ -19,7 +19,7 @@ use crate::clipsync::ClipBridge;
 use session::{EndReason, Streams, ViewerSession};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -33,6 +33,13 @@ const BAR_ZONE_HALF_WIDTH: f32 = 220.0;
 const MODE_HINT: Duration = Duration::from_secs(3);
 pub const GAME_HINT_TEXT: &str = "게임 모드 — Ctrl+Alt+Shift+G로 해제";
 pub const FULLSCREEN_HINT_TEXT: &str = "전체화면 — Ctrl+Alt+Shift+F로 해제";
+/// Frame rates offered in the bar (the host's monitor caps what it delivers).
+const FPS_CHOICES: [u32; 6] = [30, 60, 90, 120, 144, 240];
+/// The bar's last choices, for the next session window of this run.
+static LAST_FPS: AtomicU32 = AtomicU32::new(60);
+static LAST_VOLUME: AtomicU32 = AtomicU32::new(crate::sound::DEFAULT_VOLUME);
+static LAST_MUTED: AtomicBool = AtomicBool::new(false);
+
 /// Shortest time between two restarts of a keyboard hook process that ended.
 const HOOK_REINSTALL_GAP: Duration = Duration::from_secs(2);
 /// Shortest time between two "key reached the window" log lines.
@@ -274,6 +281,11 @@ struct Inner {
     /// send no mouse input to the remote until it closes.
     menu_open: bool,
     quality: Quality,
+    /// The host's sound (volume and mute set from the bar).
+    sound: Arc<crate::sound::Sound>,
+    /// Frames a second asked of the host; told once its features are known.
+    fps: u32,
+    fps_sent: bool,
     /// Unsent fractions of relative mouse motion / wheel notches.
     rel_rest: egui::Vec2,
     wheel_rest: egui::Vec2,
@@ -305,9 +317,13 @@ impl SessionWindow {
         peer_id: Uuid,
         name: String,
         clip: Option<ClipBridge>,
+        sound: Arc<crate::sound::Sound>,
         ctx: &egui::Context,
         rt: tokio::runtime::Handle,
     ) -> SessionWindow {
+        // The last session's choices carry over (this run of the program).
+        sound.set_volume(LAST_VOLUME.load(Ordering::Relaxed));
+        sound.set_muted(LAST_MUTED.load(Ordering::Relaxed));
         let viewport = viewport.unwrap_or_else(|| egui::ViewportId::from_hash_of(("session", id)));
         let session = Arc::new(session);
         let repaint_ctx = ctx.clone();
@@ -364,6 +380,9 @@ impl SessionWindow {
             hint: None,
             menu_open: false,
             quality: Quality::Auto,
+            sound,
+            fps: LAST_FPS.load(Ordering::Relaxed),
+            fps_sent: false,
             rel_rest: egui::Vec2::ZERO,
             wheel_rest: egui::Vec2::ZERO,
             video_rect: None,
@@ -758,6 +777,17 @@ impl Inner {
             self.set_game(&ctx, false);
         }
         self.poll_sends();
+        // The host starts at 60 fps: the bar's rate goes out once it can be.
+        if !self.fps_sent {
+            if let Some(s) = &self.session {
+                if s.peer_features().is_some() {
+                    self.fps_sent = true;
+                    if self.fps != 60 {
+                        s.set_fps(self.fps);
+                    }
+                }
+            }
+        }
         let bits = self.hotkeys.swap(0, Ordering::SeqCst);
         if ended.is_none() {
             for h in [Hotkey::Game, Hotkey::Fullscreen, Hotkey::SecureAttention] {
@@ -1020,7 +1050,55 @@ impl Inner {
                                         ui.selectable_value(&mut self.quality, q, q.label());
                                     }
                                 });
-                            self.menu_open = menu.inner.is_some() || send_open;
+                            let fps_ok = self
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.peer_features())
+                                .is_some_and(|b| b & features::SET_FPS != 0);
+                            let before_fps = self.fps;
+                            let fps_menu = ui
+                                .add_enabled_ui(fps_ok, |ui| {
+                                    egui::ComboBox::from_id_salt(("fps", self.id))
+                                        .selected_text(format!("프레임: {}", self.fps))
+                                        .show_ui(ui, |ui| {
+                                            for f in FPS_CHOICES {
+                                                ui.selectable_value(&mut self.fps, f, format!("{f} fps"));
+                                            }
+                                        })
+                                })
+                                .inner;
+                            let fps_open = fps_menu.inner.is_some();
+                            fps_menu
+                                .response
+                                .on_hover_text("1초에 보내는 화면 수. 원격 PC 모니터의 주사율보다 높게는 나오지 않습니다.")
+                                .on_disabled_hover_text("원격 PC의 프로그램을 새 버전으로 설치하면 바꿀 수 있습니다.");
+                            if self.fps != before_fps {
+                                LAST_FPS.store(self.fps, Ordering::Relaxed);
+                                if let Some(s) = &self.session {
+                                    s.set_fps(self.fps);
+                                }
+                            }
+                            let muted = self.sound.muted();
+                            let icon = if muted { "🔇" } else { "🔊" };
+                            let tip = if self.sound.active() {
+                                "원격 PC의 소리 켜기/끄기"
+                            } else {
+                                "원격 PC의 소리가 아직 오지 않았습니다 (원격 PC에서 소리가 나면 들립니다)"
+                            };
+                            if ui.selectable_label(!muted, icon).on_hover_text(tip).clicked() {
+                                self.sound.set_muted(!muted);
+                                LAST_MUTED.store(!muted, Ordering::Relaxed);
+                            }
+                            let mut vol = self.sound.volume();
+                            let slider = ui.add_enabled(
+                                !muted,
+                                egui::Slider::new(&mut vol, 0..=200).suffix("%").show_value(true),
+                            );
+                            if slider.changed() {
+                                self.sound.set_volume(vol);
+                                LAST_VOLUME.store(vol, Ordering::Relaxed);
+                            }
+                            self.menu_open = menu.inner.is_some() || send_open || fps_open || slider.dragged();
                             if self.quality != before {
                                 if let Some(s) = &self.session {
                                     s.set_bitrate(self.quality.kbps());

@@ -55,6 +55,8 @@ pub struct NewSession {
     /// The session's clipboard sync (the window keeps it; `None` = no
     /// clipboard here).
     pub clip: Option<ClipBridge>,
+    /// The host's sound in this session (the window sets its volume).
+    pub sound: Arc<crate::sound::Sound>,
 }
 
 /// Hidden command-line options for smoke tests (`--connect <CODE>`, `--connect-saved`).
@@ -499,18 +501,19 @@ impl AppState {
                     // opens `Fetch` streams to paste files copied here,
                     // served from this session's offers.
                     let offers = ClipOffers::default();
-                    let (features, handler) = match clip.is_some() {
-                        true => (
-                            proto::features::ALL,
-                            Some(Arc::new(FetchHandler(offers.clone())) as Arc<dyn session::StreamHandler>),
-                        ),
+                    let sound = Arc::new(crate::sound::Sound::new());
+                    use proto::features::{ALL, AUDIO, PUSH, SET_FPS};
+                    let (features, fetch) = match clip.is_some() {
+                        true => (ALL, Some(FetchHandler(offers.clone()))),
                         // No clipboard here, and the viewer never takes
-                        // pushes either way; PUSH is announced anyway so the
-                        // bits are non-zero: a `Features` message is sent and
-                        // the host settles what this viewer takes at once
-                        // (with none it waits for the first other message).
-                        false => (proto::features::PUSH, None),
+                        // pushes either way; PUSH is announced anyway, as
+                        // before sound and frame rates existed.
+                        false => (PUSH | AUDIO | SET_FPS, None),
                     };
+                    let handler = Some(Arc::new(crate::sound::ViewerHandler {
+                        fetch,
+                        sound: sound.clone(),
+                    }) as Arc<dyn session::StreamHandler>);
                     match ViewerSession::start_with(link, features, handler).await {
                         Ok(session) => AppEvent::Connected {
                             attempt,
@@ -520,6 +523,7 @@ impl AppState {
                                 session,
                                 peer_id,
                                 name,
+                                sound,
                             },
                         },
                         Err(e) => AppEvent::ConnectFailed {

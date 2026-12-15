@@ -9,4 +9,4 @@ pub use msg::{
     decode, encode, ByeReason, Control, InputEvent, MonitorInfo, MouseBtn, ProtoError, RejectReason, SealedBody,
     SignalMsg,
 };
-pub use xfer::{features, ClipMsg, EntryHeader, FetchMsg, PushMsg, Refusal, StreamKind};
+pub use xfer::{features, AudioMsg, ClipMsg, EntryHeader, FetchMsg, PushMsg, Refusal, StreamKind};

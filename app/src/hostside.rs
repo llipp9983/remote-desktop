@@ -238,11 +238,11 @@ struct FileSide {
 }
 
 fn file_side(files: FilesMode, clip: Option<clip::Clipboard>) -> FileSide {
-    use proto::features::{ALL, CLIP_FILES, CLIP_TEXT, PUSH};
+    use proto::features::{ALL, CLIP_FILES, CLIP_TEXT, PUSH, SET_FPS};
     match files {
         FilesMode::Local => match crate::userside::desktop_dir() {
             Ok(dir) => {
-                let features = PUSH | if clip.is_some() { CLIP_TEXT | CLIP_FILES } else { 0 };
+                let features = PUSH | SET_FPS | if clip.is_some() { CLIP_TEXT | CLIP_FILES } else { 0 };
                 let side = crate::userside::UserSide::new(dir, clip);
                 FileSide {
                     features,
@@ -253,7 +253,7 @@ fn file_side(files: FilesMode, clip: Option<clip::Clipboard>) -> FileSide {
             Err(e) => {
                 log!("host: no Desktop folder ({e}); receiving files is off");
                 FileSide {
-                    features: 0,
+                    features: SET_FPS,
                     handler: None,
                     helper: None,
                 }

@@ -19,6 +19,7 @@ control = { path = "../crates/control" }
 desktop = { path = "../crates/desktop" }
 xfer = { path = "../crates/xfer" }
 clip = { path = "../crates/clip" }
+audio = { path = "../crates/audio" }
 # Same features as `session` (ring only: aws-lc-rs cannot build under the non-ASCII path).
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 uuid.workspace = true
