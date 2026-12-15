@@ -5,7 +5,8 @@
 //! computer. Program Files is safe by default; a folder elsewhere (e.g. `D:\Games`)
 //! usually is not. So for any folder:
 //!
-//! - only a fixed local NTFS drive (no network, removable or FAT drives);
+//! - only a fixed local NTFS drive (no network, removable, USB/1394/SD, `subst`
+//!   or FAT drives);
 //! - the folder is `<picked>\Remote` unless the picked folder is itself named
 //!   `Remote` (so files never land straight in e.g. `D:\`);
 //! - no junction or link in place of the folder or any folder above it;
@@ -14,8 +15,9 @@
 //!   delete/re-permission rights for anyone else, nobody else may delete its
 //!   children), else they could move ours away and put their own in its place;
 //! - missing folders are created by us, already protected; an existing install
-//!   folder (fresh install) must be owned by SYSTEM/Administrators and hold only
-//!   our files, which are deleted so every exe is written new;
+//!   folder (fresh install) must already be admin-only like the folders above
+//!   and hold only our files, which are deleted so every exe is written new (our
+//!   own previous install is an update and is re-locked instead);
 //! - then owner = Administrators and a protected DACL ([`APP_DIR_SDDL`]), before
 //!   any exe is copied.
 use crate::paths::REG_NAME;
@@ -34,6 +36,23 @@ pub const DRIVE_FIXED: u32 = 3;
 pub const DRIVE_REMOTE: u32 = 4;
 
 pub const MSG_NOT_FIXED: &str = "이 위치에는 설치할 수 없습니다: 내 PC의 고정 드라이브를 선택하세요.";
+pub const MSG_EXTERNAL: &str = "외장 드라이브에는 설치할 수 없습니다. 내 PC 안의 드라이브를 선택하세요.";
+
+/// Whether a `STORAGE_BUS_TYPE` is a hot-plug bus (1394, USB, SD, MMC): such a
+/// drive may report itself as fixed but can be unplugged and swapped. Unknown
+/// (the query failed) counts as internal.
+pub fn external_bus(bus: Option<u32>) -> bool {
+    matches!(bus, Some(4 | 7 | 12 | 13))
+}
+
+/// Whether a drive letter's DOS device target (`QueryDosDeviceW("X:")`) is a
+/// real disk volume; `subst` letters (`\??\C:\...`) and redirectors are not.
+pub fn dos_target_ok(target: Option<&str>) -> bool {
+    target.is_some_and(|t| t.starts_with(r"\Device\HarddiskVolume"))
+}
+
+/// Flags that end a `/D=` path that has spaces.
+const FLAGS: [&str; 3] = ["--silent", "/S", "--uninstall"];
 
 /// The install folder for a folder the user picked (or gave with `/D=`).
 pub fn final_dir(picked: &Path) -> PathBuf {
@@ -48,7 +67,7 @@ pub fn final_dir(picked: &Path) -> PathBuf {
 }
 
 /// `/D=<path>` (NSIS style): the last argument; the path may contain spaces, so
-/// everything after `/D=` (the following arguments too) is the path.
+/// the following arguments are part of it too, up to a known flag.
 pub fn dir_argument(args: &[String]) -> Option<PathBuf> {
     let i = args
         .iter()
@@ -58,7 +77,7 @@ pub fn dir_argument(args: &[String]) -> Option<PathBuf> {
         return None;
     }
     let mut path = first.to_string();
-    for a in &args[i + 1..] {
+    for a in args[i + 1..].iter().take_while(|a| !FLAGS.iter().any(|f| f.eq_ignore_ascii_case(a))) {
         path.push(' ');
         path.push_str(a);
     }
@@ -111,6 +130,11 @@ pub fn normalize(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let mut out = root.clone();
     for c in comps {
         match c {
+            // '%' would be expanded by the cmd line that removes the folder
+            // after uninstall.
+            Component::Normal(n) if n.to_string_lossy().contains('%') => {
+                return Err(format!("설치 위치에 % 문자는 쓸 수 없습니다.\n\n{}", dir.display()));
+            }
             Component::Normal(n) => out.push(n),
             Component::CurDir => {}
             _ => return Err(not_full()),
@@ -140,13 +164,15 @@ pub trait InstallFs {
     fn drive_type(&mut self, root: &Path) -> u32;
     /// Whether the volume keeps ACLs (NTFS: `FILE_PERSISTENT_ACLS`).
     fn has_acls(&mut self, root: &Path) -> bool;
+    /// `QueryDosDeviceW` of the drive letter (`X:`).
+    fn dos_device(&mut self, root: &Path) -> Option<String>;
+    /// `STORAGE_BUS_TYPE` of the drive's device (`None`: could not be read).
+    fn bus_type(&mut self, root: &Path) -> Option<u32>;
     fn node(&mut self, path: &Path) -> io::Result<Node>;
-    /// Whether only SYSTEM/Administrators/TrustedInstaller can rename or delete
-    /// this existing folder, change its permissions, or delete its children
-    /// (`is_root`: a drive root, which cannot be renamed).
+    /// Whether this existing folder is owned by one of [`TRUSTED_SIDS`] and only
+    /// they can rename or delete it, change its permissions, or delete its
+    /// children (`is_root`: a drive root, which cannot be renamed).
     fn admin_only(&mut self, dir: &Path, is_root: bool) -> io::Result<bool>;
-    /// Whether the owner is SYSTEM or Administrators.
-    fn owner_trusted(&mut self, path: &Path) -> io::Result<bool>;
     fn entries(&mut self, dir: &Path) -> io::Result<Vec<String>>;
     /// Creates the folder with owner Administrators and [`APP_DIR_SDDL`];
     /// `AlreadyExists` if anything is at the path.
@@ -167,8 +193,11 @@ pub struct Plan {
 /// Whether a fresh install may go into `dir` (changes nothing).
 pub fn check(fs: &mut impl InstallFs, dir: &Path) -> Result<Plan, String> {
     let (root, dir) = normalize(dir)?;
-    if fs.drive_type(&root) != DRIVE_FIXED {
+    if fs.drive_type(&root) != DRIVE_FIXED || !dos_target_ok(fs.dos_device(&root).as_deref()) {
         return Err(format!("{MSG_NOT_FIXED}\n\n{}", dir.display()));
+    }
+    if external_bus(fs.bus_type(&root)) {
+        return Err(format!("{MSG_EXTERNAL}\n\n{}", dir.display()));
     }
     if !fs.has_acls(&root) {
         return Err(format!(
@@ -193,8 +222,11 @@ pub fn check(fs: &mut impl InstallFs, dir: &Path) -> Result<Plan, String> {
                 }
             }
             Node::Dir => {
-                if !fs.owner_trusted(p).map_err(|e| io_msg(p, e))? {
-                    return Err(unsafe_folder_msg(p));
+                // Its current permissions count, not just its owner: a handle a
+                // user opened before our lock keeps the rights it was granted.
+                // (Our own install is an update and never gets here.)
+                if !fs.admin_only(p, false).map_err(|e| io_msg(p, e))? {
+                    return Err(existing_dir_msg(p));
                 }
                 foreign_check(fs, p)?;
                 return Ok(Plan { create: vec![], exists: true });
@@ -210,7 +242,8 @@ fn foreign_check(fs: &mut impl InstallFs, dir: &Path) -> Result<Vec<String>, Str
     let foreign: Vec<&str> = names.iter().map(String::as_str).filter(|n| !is_ours(n)).collect();
     if !foreign.is_empty() {
         return Err(format!(
-            "설치 폴더에 다른 파일이 있습니다. 비어 있는 폴더나 새 위치를 선택하세요.\n\n{}\n({})",
+            "이미 있는 폴더에 다른 파일이 있어 설치할 수 없습니다: {}\n({})\n\n\
+             이 폴더를 지운 뒤 다시 고르거나, 다른 위치를 고르세요.",
             dir.display(),
             foreign.join(", ")
         ));
@@ -223,9 +256,19 @@ fn lock(fs: &mut impl InstallFs, dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("설치 폴더의 권한을 설정할 수 없습니다.\n\n{}\n{e}", dir.display()))
 }
 
-/// Refusal for a folder (on the path, or the install folder itself) that can be
-/// changed without administrator rights. Usually the user made it themselves, so
-/// it says why the place is unsafe, not who made it.
+/// Refusal for an existing install folder that we may not adopt (made by a user,
+/// or changeable without administrator rights). Picking the drive again would
+/// lead to the same folder, so it says to delete it or pick another place.
+pub fn existing_dir_msg(p: &Path) -> String {
+    format!(
+        "이미 있는 폴더라 그대로는 설치할 수 없습니다: {}\n\n이 폴더를 지운 뒤 다시 고르거나, 다른 위치를 고르세요.",
+        p.display()
+    )
+}
+
+/// Refusal for a folder above the install folder that can be changed without
+/// administrator rights. Usually the user made it themselves, so it says why the
+/// place is unsafe, not who made it.
 pub fn unsafe_folder_msg(p: &Path) -> String {
     format!(
         "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 원격 서비스를 두기에 안전하지 않습니다.\n\n\
@@ -406,6 +449,12 @@ mod tests {
         );
         assert_eq!(dir_argument(&args(&[r#"/D="D:\My Apps""#])), Some(PathBuf::from(r"D:\My Apps")));
         assert_eq!(dir_argument(&args(&["/D=", "/S"])), None, "empty");
+        // A known flag after it is not part of the path.
+        assert_eq!(
+            dir_argument(&args(&[r"/D=D:\My", "Apps", "/S"])),
+            Some(PathBuf::from(r"D:\My Apps"))
+        );
+        assert_eq!(dir_argument(&args(&[r"/D=D:\Apps", "--SILENT"])), Some(PathBuf::from(r"D:\Apps")));
         assert_eq!(dir_argument(&args(&["/D="])), None);
         assert_eq!(dir_argument(&args(&["--uninstall"])), None);
     }
@@ -460,6 +509,7 @@ mod tests {
             r"D:\a\..\Remote",
             r"D:\",
             r"\Remote",
+            r"D:\100%\Remote",
         ] {
             assert!(normalize(Path::new(bad)).is_err(), "{bad}");
         }
@@ -612,6 +662,12 @@ mod tests {
         fn has_acls(&mut self, _: &Path) -> bool {
             true
         }
+        fn dos_device(&mut self, _: &Path) -> Option<String> {
+            Some(r"\Device\HarddiskVolume3".into())
+        }
+        fn bus_type(&mut self, _: &Path) -> Option<u32> {
+            None
+        }
         fn node(&mut self, path: &Path) -> io::Result<Node> {
             use std::os::windows::fs::MetadataExt;
             Ok(match std::fs::symlink_metadata(path) {
@@ -622,9 +678,6 @@ mod tests {
             })
         }
         fn admin_only(&mut self, _: &Path, _: bool) -> io::Result<bool> {
-            Ok(true)
-        }
-        fn owner_trusted(&mut self, _: &Path) -> io::Result<bool> {
             Ok(true)
         }
         fn entries(&mut self, dir: &Path) -> io::Result<Vec<String>> {
@@ -655,11 +708,19 @@ mod tests {
         log: Vec<String>,
         /// `create` fails with AlreadyExists (someone was faster).
         squat: bool,
+        dos: String,
+        bus: Option<u32>,
     }
 
     impl Fake {
         fn new() -> Fake {
-            let mut f = Fake { drive: DRIVE_FIXED, acls: true, ..Default::default() };
+            let mut f = Fake {
+                drive: DRIVE_FIXED,
+                acls: true,
+                dos: r"\Device\HarddiskVolume4".into(),
+                bus: Some(17),
+                ..Default::default()
+            };
             f.dir(r"D:\", true, true);
             f
         }
@@ -678,14 +739,17 @@ mod tests {
         fn has_acls(&mut self, _: &Path) -> bool {
             self.acls
         }
+        fn dos_device(&mut self, _: &Path) -> Option<String> {
+            Some(self.dos.clone())
+        }
+        fn bus_type(&mut self, _: &Path) -> Option<u32> {
+            self.bus
+        }
         fn node(&mut self, p: &Path) -> io::Result<Node> {
             Ok(self.get(p).0)
         }
         fn admin_only(&mut self, p: &Path, _: bool) -> io::Result<bool> {
             Ok(self.get(p).1)
-        }
-        fn owner_trusted(&mut self, p: &Path) -> io::Result<bool> {
-            Ok(self.get(p).2)
         }
         fn entries(&mut self, p: &Path) -> io::Result<Vec<String>> {
             Ok(self.get(p).3)
@@ -751,6 +815,59 @@ mod tests {
     }
 
     #[test]
+    fn existing_admin_folder_that_users_may_modify_is_refused() {
+        // Admin-owned D:\Remote inheriting the root's "Modify" for Authenticated
+        // Users: a handle opened before our lock keeps DELETE, so the folder could
+        // be renamed away after the copy and replaced. Never adopted.
+        let mut f = Fake::new();
+        f.dir(r"D:\Remote", false, true);
+        assert_eq!(check(&mut f, Path::new(r"D:\Remote")).unwrap_err(), existing_dir_msg(Path::new(r"D:\Remote")));
+        assert!(prepare(&mut f, Path::new(r"D:\Remote"), true).is_err());
+        assert!(f.log.is_empty(), "{:?}", f.log);
+        // Our own previous install (found via InstallLocation/ImagePath) is an
+        // update: re-locked, not refused.
+        prepare(&mut f, Path::new(r"D:\Remote"), false).unwrap();
+        assert_eq!(f.log, [r"lock D:\Remote"]);
+    }
+
+    #[test]
+    fn existing_dir_text_is_pinned() {
+        assert_eq!(
+            existing_dir_msg(Path::new(r"D:\Remote")),
+            "이미 있는 폴더라 그대로는 설치할 수 없습니다: D:\\Remote\n\n이 폴더를 지운 뒤 다시 고르거나, 다른 위치를 고르세요."
+        );
+    }
+
+    #[test]
+    fn external_drives_are_refused() {
+        // STORAGE_BUS_TYPE: 1394 = 4, USB = 7, SD = 12, MMC = 13.
+        for bus in [4, 7, 12, 13] {
+            assert!(external_bus(Some(bus)), "{bus}");
+        }
+        // SCSI, ATA, RAID, SAS, SATA, NVMe, Spaces, unknown / unreadable.
+        for bus in [0, 1, 3, 8, 10, 11, 16, 17] {
+            assert!(!external_bus(Some(bus)), "{bus}");
+        }
+        assert!(!external_bus(None));
+        let mut f = Fake { bus: Some(7), ..Fake::new() };
+        let e = check(&mut f, Path::new(r"D:\Remote")).unwrap_err();
+        assert!(e.starts_with(MSG_EXTERNAL), "{e}");
+    }
+
+    #[test]
+    fn subst_letters_are_refused() {
+        assert!(dos_target_ok(Some(r"\Device\HarddiskVolume3")));
+        assert!(!dos_target_ok(Some(r"\??\C:\Users\kim\stuff")), "subst");
+        assert!(!dos_target_ok(Some(r"\Device\LanmanRedirector\;Z:0\server\share")));
+        assert!(!dos_target_ok(Some(r"\Device\Mup\server")));
+        assert!(!dos_target_ok(Some("")));
+        assert!(!dos_target_ok(None));
+        let mut f = Fake { dos: r"\??\C:\Users\kim".into(), ..Fake::new() };
+        let e = check(&mut f, Path::new(r"D:\Remote")).unwrap_err();
+        assert!(e.starts_with(MSG_NOT_FIXED), "{e}");
+    }
+
+    #[test]
     fn unsafe_folder_text_is_pinned() {
         assert_eq!(
             unsafe_folder_msg(Path::new(r"D:\Games")),
@@ -770,7 +887,7 @@ mod tests {
         let mut f = Fake::new();
         f.dir(r"D:\Remote", false, false);
         let e = check(&mut f, Path::new(r"D:\Remote")).unwrap_err();
-        assert_eq!(e, unsafe_folder_msg(Path::new(r"D:\Remote")));
+        assert_eq!(e, existing_dir_msg(Path::new(r"D:\Remote")));
         assert!(prepare(&mut f, Path::new(r"D:\Remote"), true).is_err());
         assert!(f.log.is_empty(), "{:?}", f.log);
     }

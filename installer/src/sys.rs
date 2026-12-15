@@ -17,7 +17,15 @@ use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, WELL_KNOWN_SID_TYPE,
 };
-use windows::Win32::Storage::FileSystem::{CreateDirectoryW, GetDriveTypeW, GetVolumeInformationW};
+use windows::Win32::Storage::FileSystem::{
+    CreateDirectoryW, CreateFileW, GetDriveTypeW, GetVolumeInformationW, QueryDosDeviceW, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_PROPERTY_QUERY,
+};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -670,8 +678,56 @@ impl InstallFs for RealInstallFs {
         Ok(owner_ok && !installdir::grants_untrusted(dacl.as_deref(), installdir::dangerous_rights(is_root)))
     }
 
-    fn owner_trusted(&mut self, path: &Path) -> io::Result<bool> {
-        owner_trusted(path)
+    fn dos_device(&mut self, root: &Path) -> Option<String> {
+        let letter: String = root.to_string_lossy().chars().take(2).collect(); // "D:"
+        let mut buf = [0u16; 1024];
+        let n = unsafe { QueryDosDeviceW(&HSTRING::from(letter), Some(&mut buf)) } as usize;
+        // The result is a list of NUL-terminated strings; the first is the target.
+        let first = buf[..n].split(|c| *c == 0).next()?;
+        (n > 0).then(|| String::from_utf16_lossy(first))
+    }
+
+    fn bus_type(&mut self, root: &Path) -> Option<u32> {
+        let letter: String = root.to_string_lossy().chars().take(2).collect();
+        let volume = HSTRING::from(format!(r"\\.\{letter}"));
+        unsafe {
+            // No access rights needed to ask for the device descriptor.
+            let h = CreateFileW(
+                &volume,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+            .ok()?;
+            let query = STORAGE_PROPERTY_QUERY {
+                PropertyId: StorageDeviceProperty,
+                QueryType: PropertyStandardQuery,
+                AdditionalParameters: [0],
+            };
+            // u64s: aligned for the descriptor read below.
+            let mut out = [0u64; 128];
+            let mut got = 0u32;
+            let r = DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some(&query as *const _ as *const _),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(out.as_mut_ptr().cast()),
+                std::mem::size_of_val(&out) as u32,
+                Some(&mut got),
+                None,
+            );
+            let _ = CloseHandle(h);
+            r.ok()?;
+            if (got as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+                return None;
+            }
+            let desc = &*(out.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
+            Some(desc.BusType.0 as u32)
+        }
     }
 
     fn entries(&mut self, dir: &Path) -> io::Result<Vec<String>> {
@@ -705,6 +761,11 @@ mod tests {
         let mut fs = RealInstallFs;
         assert_eq!(fs.drive_type(&root), installdir::DRIVE_FIXED);
         assert!(fs.has_acls(&root));
+        let target = fs.dos_device(&root);
+        assert!(installdir::dos_target_ok(target.as_deref()), "{target:?}");
+        let bus = fs.bus_type(&root);
+        assert!(bus.is_some(), "bus type readable unelevated");
+        assert!(!installdir::external_bus(bus), "{bus:?}");
         assert!(fs.admin_only(&root, true).unwrap(), "{}", root.display());
         assert!(fs.admin_only(&pf, false).unwrap(), "{}", pf.display());
         let plan = installdir::check(&mut fs, &pf.join("RemoteInstallDirTest-none")).unwrap();
