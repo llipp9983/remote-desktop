@@ -227,9 +227,15 @@ mod tests {
     #[test]
     fn stop_handle_is_decimal() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "716"])), Some(716));
+        assert_eq!(
+            stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "716"])),
+            Some(716)
+        );
         assert_eq!(stop_handle_arg(&args(&["remote", "--agent"])), None);
-        assert_eq!(stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "x"])), None);
+        assert_eq!(
+            stop_handle_arg(&args(&["remote", "--agent", "--stop-handle", "x"])),
+            None
+        );
     }
 
     #[test]

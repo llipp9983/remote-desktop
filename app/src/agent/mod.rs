@@ -17,28 +17,30 @@ use uuid::Uuid;
 
 /// How long sessions get to say `Bye` when the agent is told to stop.
 const STOP_GRACE: Duration = Duration::from_millis(1500);
+/// Pause before signaling is reconnected after the listener ended.
+const RELISTEN_DELAY: Duration = Duration::from_secs(5);
 
 /// Runs the agent until `stop_handle` (an event inherited from the service) is
 /// signaled; without one, until the process is killed. Returns the exit code.
 pub fn run(stop_handle: Option<isize>) -> i32 {
     let (dir, overridden) = datadir::machine_data_dir();
     let secured = if overridden {
-        Ok(())
+        Ok(None)
     } else {
         datadir::secure_dir(&dir)
     };
     crate::logfile::init(&dir, "agent.log");
-    if let Err(e) = secured {
-        log!("agent: cannot secure {}: {e}", dir.display());
-        return 1;
-    }
-    let store = match Store::open(&dir) {
-        Ok(s) => s,
+    match secured {
+        Ok(Some(aside)) => log!(
+            "agent: data folder had an untrusted owner; moved aside to {}",
+            aside.display()
+        ),
+        Ok(None) => {}
         Err(e) => {
-            log!("agent: cannot open store {}: {e}", dir.display());
+            log!("agent: cannot secure {}: {e}", dir.display());
             return 1;
         }
-    };
+    }
     log!(
         "agent: started, data dir {}{}",
         dir.display(),
@@ -55,7 +57,7 @@ pub fn run(stop_handle: Option<isize>) -> i32 {
             return 1;
         }
     };
-    let code = rt.block_on(agent_main(store, stop_handle));
+    let code = rt.block_on(agent_main(&dir, stop_handle));
     rt.shutdown_timeout(Duration::from_millis(500));
     log!("agent: exit {code}");
     code
@@ -70,7 +72,7 @@ fn console_session() -> Option<u32> {
     }
 }
 
-async fn agent_main(store: Store, stop_handle: Option<isize>) -> i32 {
+async fn agent_main(dir: &std::path::Path, stop_handle: Option<isize>) -> i32 {
     let (pipe, dev_pipe) = pipe_name();
     let (server, mut cmds) = match ControlServer::bind(&pipe, Arc::new(console_session)) {
         Ok(x) => x,
@@ -87,6 +89,14 @@ async fn agent_main(store: Store, stop_handle: Option<isize>) -> i32 {
         "agent: serving {pipe}{}",
         if dev_pipe { " (REMOTE_PIPE_NAME)" } else { "" }
     );
+    // Opened only after the pipe guard: a second agent never touches the store.
+    let store = match Store::open(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            log!("agent: cannot open store {}: {e}", dir.display());
+            return 1;
+        }
+    };
     let server = Arc::new(server);
     let store = Arc::new(Mutex::new(store));
     let hosts = Arc::new(Mutex::new(HostRegistry::default()));
@@ -112,7 +122,7 @@ async fn agent_main(store: Store, stop_handle: Option<isize>) -> i32 {
         ..base
     };
 
-    let (code_tx, code_rx) = mpsc::unbounded_channel();
+    let (code_tx, mut code_rx) = mpsc::unbounded_channel();
     let approver = Arc::new(PipeApprover {
         server: server.clone(),
         store: store.clone(),
@@ -120,17 +130,31 @@ async fn agent_main(store: Store, stop_handle: Option<isize>) -> i32 {
     let net_task = {
         let (side, publish, net) = (side.clone(), publish.clone(), net.clone());
         tokio::spawn(async move {
-            let signal = hostside::connect_signal(|state| {
-                match &state {
-                    NetState::Ready => log!("net: signaling ready"),
-                    NetState::Offline(e) => log!("net: signaling unavailable: {e}"),
-                    NetState::Starting => {}
-                }
-                *net.lock().unwrap() = state;
+            loop {
+                let signal = hostside::connect_signal(|state| {
+                    match &state {
+                        NetState::Ready => log!("net: signaling ready"),
+                        NetState::Offline(e) => log!("net: signaling unavailable: {e}"),
+                        NetState::Starting => {}
+                    }
+                    *net.lock().unwrap() = state;
+                    publish();
+                })
+                .await;
+                let approver = approver.clone();
+                hostside::serve(
+                    side.clone(),
+                    signal,
+                    approver,
+                    LinkConfig::default(),
+                    &mut code_rx,
+                )
+                .await;
+                log!("host: stopped listening (signaling ended); reconnecting");
+                *net.lock().unwrap() = NetState::Starting;
                 publish();
-            })
-            .await;
-            hostside::serve(side, signal, approver, LinkConfig::default(), code_rx).await;
+                tokio::time::sleep(RELISTEN_DELAY).await;
+            }
         })
     };
 
@@ -272,7 +296,10 @@ mod tests {
         apply(HostCommand::RegenerateCode, &side, &tx);
         let after = side.store.lock().unwrap().identity().code.display();
         assert_ne!(before, after);
-        assert_eq!(Store::open(dir.path()).unwrap().identity().code.display(), after);
+        assert_eq!(
+            Store::open(dir.path()).unwrap().identity().code.display(),
+            after
+        );
         assert_eq!(rx.try_recv(), Ok(()));
     }
 
@@ -286,7 +313,12 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         apply(HostCommand::RemoveTrusted(dev.device_id), &side, &tx);
         assert_eq!(stop.reason(), Some(ByeReason::NotTrusted));
-        assert!(side.store.lock().unwrap().find_trusted(&dev.device_id).is_none());
+        assert!(side
+            .store
+            .lock()
+            .unwrap()
+            .find_trusted(&dev.device_id)
+            .is_none());
     }
 
     #[test]

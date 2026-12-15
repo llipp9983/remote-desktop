@@ -431,7 +431,7 @@ async fn net_main(
     hosts: Arc<Mutex<HostRegistry>>,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
-    code_rx: mpsc::UnboundedReceiver<()>,
+    mut code_rx: mpsc::UnboundedReceiver<()>,
     probe_now: Arc<Notify>,
 ) {
     let cfg = LinkConfig::default();
@@ -470,7 +470,7 @@ async fn net_main(
         on_change,
         sas: false,
     };
-    hostside::serve(side, signal, approver, cfg, code_rx).await;
+    hostside::serve(side, signal, approver, cfg, &mut code_rx).await;
 }
 
 async fn probe_loop(

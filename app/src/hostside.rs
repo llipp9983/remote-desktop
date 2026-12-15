@@ -55,14 +55,15 @@ pub async fn connect_signal(report: impl Fn(NetState)) -> Arc<dyn Signal> {
     }
 }
 
-/// Listens for viewers until the signaling side ends: every admitted connection
-/// becomes a host session; `code_rx` says the code was regenerated.
+/// Listens for viewers until the signaling side ends (or `code_rx` closes): every
+/// admitted connection becomes a host session; `code_rx` says the code was
+/// regenerated. Borrowed so the agent can listen again after a reconnect.
 pub async fn serve(
     side: HostSide,
     signal: Arc<dyn Signal>,
     approver: Arc<dyn link::Approver>,
     cfg: LinkConfig,
-    mut code_rx: mpsc::UnboundedReceiver<()>,
+    code_rx: &mut mpsc::UnboundedReceiver<()>,
 ) {
     let mut host = link::host_listen(side.store.clone(), signal, approver, cfg).await;
     log!("host: listening");
@@ -222,7 +223,10 @@ pub(crate) mod tests {
         let st = status_of(&s, &h, &NetState::Ready, false);
         assert_eq!(st.code, s.identity().code.display());
         assert_eq!(
-            st.trusted.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            st.trusted
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
             ["노트북"]
         );
         assert_eq!(st.sessions.len(), 1);
