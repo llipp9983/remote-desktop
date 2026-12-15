@@ -7,7 +7,7 @@ pub mod inject;
 pub mod map;
 
 pub use follow::DesktopInjector;
-pub use hook::{should_forward, Decision, KeyState, KeyboardHook, Mods};
+pub use hook::{is_own_injection, should_forward, Decision, Hotkey, KeyState, KeyStats, KeyboardHook, Mods, INJECT_TAG};
 pub use inject::Injector;
 pub use map::{abs_to_sendinput, view_to_abs, Rect};
 

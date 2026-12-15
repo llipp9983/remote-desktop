@@ -12,7 +12,7 @@ use super::transfers::{label_of, Transfers};
 use crate::log;
 use crate::render;
 use eframe::egui;
-use input::KeyboardHook;
+use input::{Hotkey, KeyboardHook};
 use proto::{features, InputEvent, MonitorInfo, MouseBtn, StreamKind};
 use crate::clipsync::ClipBridge;
 use session::{EndReason, Streams, ViewerSession};
@@ -28,7 +28,79 @@ use xfer::{CancellationToken, Progress, PushError};
 /// Hover zone at the top centre of the window that reveals the bar.
 const BAR_ZONE_HEIGHT: f32 = 40.0;
 const BAR_ZONE_HALF_WIDTH: f32 = 220.0;
-const GAME_HINT: Duration = Duration::from_secs(2);
+/// How long the "how to get out" notice stays after entering game mode or fullscreen.
+const MODE_HINT: Duration = Duration::from_secs(3);
+pub const GAME_HINT_TEXT: &str = "게임 모드 — Ctrl+Alt+Shift+G로 해제";
+pub const FULLSCREEN_HINT_TEXT: &str = "전체화면 — Ctrl+Alt+Shift+F로 해제";
+/// Shortest time between two reinstalls of a keyboard hook that missed keys.
+const HOOK_REINSTALL_GAP: Duration = Duration::from_secs(2);
+
+/// Hotkey bits set by the hook thread, taken by the window's pass.
+const HK_GAME: u8 = 1;
+const HK_FULLSCREEN: u8 = 2;
+const HK_SAS: u8 = 4;
+
+fn hotkey_bit(h: Hotkey) -> u8 {
+    match h {
+        Hotkey::Game => HK_GAME,
+        Hotkey::Fullscreen => HK_FULLSCREEN,
+        Hotkey::SecureAttention => HK_SAS,
+    }
+}
+
+/// The viewer's hotkey an egui key press makes, if any: the same combinations
+/// as the hook's (used when they reach the window, i.e. the hook missed them).
+pub fn egui_hotkey(key: egui::Key, m: egui::Modifiers) -> Option<Hotkey> {
+    match key {
+        egui::Key::G if m.ctrl && m.alt && m.shift => Some(Hotkey::Game),
+        egui::Key::F if m.ctrl && m.alt && m.shift => Some(Hotkey::Fullscreen),
+        egui::Key::End if m.ctrl && m.alt => Some(Hotkey::SecureAttention),
+        _ => None,
+    }
+}
+
+/// Whether a key press that reached the window while keys go to the remote PC
+/// shows the hook missed it (the hook swallows every forwarded key except
+/// these, which stay local on purpose: Alt+Tab, Alt+Esc, Ctrl+Alt+Del).
+pub fn hook_missed(key: egui::Key) -> bool {
+    !matches!(key, egui::Key::Tab | egui::Key::Escape | egui::Key::Delete)
+}
+
+/// Installs the low-level keyboard hook: keys go to `tx`, hotkeys set bits in
+/// `hotkeys` and wake the window.
+fn install_hook(
+    tx: &std::sync::mpsc::Sender<InputEvent>,
+    mode: &Arc<AtomicU8>,
+    hotkeys: &Arc<AtomicU8>,
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+) -> Option<KeyboardHook> {
+    let (hk, hk_ctx) = (hotkeys.clone(), ctx.clone());
+    match KeyboardHook::install(
+        tx.clone(),
+        mode.clone(),
+        Box::new(move |h| {
+            hk.fetch_or(hotkey_bit(h), Ordering::SeqCst);
+            hk_ctx.request_repaint_of(viewport);
+        }),
+    ) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            log!("viewer: keyboard hook unavailable: {e}");
+            None
+        }
+    }
+}
+
+fn log_key_stats(hook: &KeyboardHook, why: &str) {
+    let st = hook.stats();
+    log!(
+        "viewer: keyboard {why}: {} key event(s) seen ({} from another program), {} sent",
+        st.seen.load(Ordering::Relaxed),
+        st.injected.load(Ordering::Relaxed),
+        st.forwarded.load(Ordering::Relaxed)
+    );
+}
 /// egui scrolls ~50 points per wheel notch for pixel deltas.
 const POINTS_PER_NOTCH: f32 = 50.0;
 const WHEEL_DELTA: f32 = 120.0;
@@ -190,11 +262,18 @@ struct Inner {
     /// Clipboard sync with the host (ends with the session or the window).
     clip: Option<ClipBridge>,
     hook: Option<KeyboardHook>,
+    /// The hook's sender (kept to reinstall a hook that stopped catching keys).
+    key_tx: Option<std::sync::mpsc::Sender<InputEvent>>,
     mode: Arc<AtomicU8>,
-    hotkey: Arc<AtomicBool>,
+    /// Mode of the previous pass (keys reaching the window count as missed only
+    /// when the hook already had them in the pass before).
+    prev_mode: u8,
+    hotkeys: Arc<AtomicU8>,
+    hook_reinstalled: Option<Instant>,
     fullscreen: bool,
     game: bool,
-    game_hint_until: Option<Instant>,
+    /// "How to get out" notice and until when it shows.
+    hint: Option<(&'static str, Instant)>,
     /// The bar's 화질 list or 파일 보내기 menu is open: keep the bar up (the list hangs below it) and
     /// send no mouse input to the remote until it closes.
     menu_open: bool,
@@ -248,7 +327,7 @@ impl SessionWindow {
 
         // Keyboard: hook -> forwarding thread -> session (no wait for a UI pass).
         let mode = Arc::new(AtomicU8::new(0));
-        let hotkey = Arc::new(AtomicBool::new(false));
+        let hotkeys = Arc::new(AtomicU8::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
         let weak: Weak<ViewerSession> = Arc::downgrade(&session);
         let _ = std::thread::Builder::new()
@@ -261,21 +340,7 @@ impl SessionWindow {
                     }
                 }
             });
-        let (hk, hk_ctx) = (hotkey.clone(), ctx.clone());
-        let hook = match KeyboardHook::install(
-            tx,
-            mode.clone(),
-            Box::new(move || {
-                hk.store(true, Ordering::SeqCst);
-                hk_ctx.request_repaint_of(viewport);
-            }),
-        ) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                log!("viewer: keyboard hook unavailable: {e}");
-                None
-            }
-        };
+        let hook = install_hook(&tx, &mode, &hotkeys, ctx, viewport);
         let (sent_tx, sent_rx) = mpsc::channel();
         let (picked_tx, picked_rx) = mpsc::channel();
         let inner = Inner {
@@ -294,11 +359,14 @@ impl SessionWindow {
             session: Some(session),
             clip,
             hook,
+            key_tx: Some(tx),
             mode,
-            hotkey,
+            prev_mode: 0,
+            hotkeys,
+            hook_reinstalled: None,
             fullscreen: false,
             game: false,
-            game_hint_until: None,
+            hint: None,
             menu_open: false,
             quality: Quality::Auto,
             rel_rest: egui::Vec2::ZERO,
@@ -360,7 +428,11 @@ impl Inner {
         self.release_held();
         self.mode.store(0, Ordering::SeqCst);
         drop(self.clip.take());
-        drop(self.hook.take()); // joins the hook thread; the forwarder then ends
+        if let Some(h) = self.hook.take() {
+            log_key_stats(&h, "at the end");
+            drop(h); // joins the hook thread; the forwarder then ends
+        }
+        self.key_tx = None;
         if let Some(s) = self.session.take() {
             if let Ok(s) = Arc::try_unwrap(s) {
                 s.close();
@@ -394,17 +466,85 @@ impl Inner {
         if on {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
-            self.game_hint_until = Some(Instant::now() + GAME_HINT);
+            self.hint = Some((GAME_HINT_TEXT, Instant::now() + MODE_HINT));
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
-            self.game_hint_until = None;
+            if self.hint.is_some_and(|(t, _)| t == GAME_HINT_TEXT) {
+                self.hint = None;
+            }
         }
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.fullscreen != on && on {
+            self.hint = Some((FULLSCREEN_HINT_TEXT, Instant::now() + MODE_HINT));
+        } else if !on && self.hint.is_some_and(|(t, _)| t == FULLSCREEN_HINT_TEXT) {
+            self.hint = None;
+        }
         self.fullscreen = on;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Acts on one of the viewer's hotkeys (from the hook, or from the window
+    /// when the hook missed it).
+    fn on_hotkey(&mut self, ctx: &egui::Context, h: Hotkey) {
+        match h {
+            Hotkey::Game => {
+                let on = !self.game;
+                self.set_game(ctx, on);
+            }
+            Hotkey::Fullscreen => {
+                let on = !self.fullscreen;
+                self.set_fullscreen(ctx, on);
+            }
+            Hotkey::SecureAttention => match &self.session {
+                Some(s) if s.host_caps() == Some(true) => s.send_secure_attention(),
+                _ => log!("viewer: Ctrl+Alt+End: the host cannot send Ctrl+Alt+Del"),
+            },
+        }
+    }
+
+    /// Keys that reached the window while the hook should have sent them to
+    /// the remote PC: act on the viewer's hotkeys among them, and reinstall a
+    /// hook that stopped catching keys (Windows drops a hook that was too slow).
+    fn check_hook(&mut self, ui: &egui::Ui, mode: u8) {
+        let presses: Vec<(egui::Key, egui::Modifiers)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+        let watching = mode >= 1 && self.prev_mode >= 1;
+        self.prev_mode = mode;
+        if !watching {
+            return;
+        }
+        let mut missed = false;
+        for (key, m) in presses {
+            if let Some(h) = egui_hotkey(key, m) {
+                self.on_hotkey(ui.ctx(), h);
+            } else if hook_missed(key) {
+                missed = true;
+            }
+        }
+        let due = self.hook_reinstalled.is_none_or(|t| t.elapsed() >= HOOK_REINSTALL_GAP);
+        if !missed || !due {
+            return;
+        }
+        self.hook_reinstalled = Some(Instant::now());
+        if let Some(old) = self.hook.take() {
+            log_key_stats(&old, "hook missed keys");
+        }
+        if let Some(tx) = &self.key_tx {
+            self.hook = install_hook(tx, &self.mode, &self.hotkeys, ui.ctx(), self.viewport);
+            if self.hook.is_some() {
+                log!("viewer: keyboard hook reinstalled");
+            }
+        }
     }
 
     /// Queues a send of `paths` (it starts when nothing else is sending).
@@ -617,8 +757,13 @@ impl Inner {
             self.set_game(&ctx, false);
         }
         self.poll_sends();
-        if self.hotkey.swap(false, Ordering::SeqCst) && ended.is_none() {
-            self.set_game(&ctx, !self.game);
+        let bits = self.hotkeys.swap(0, Ordering::SeqCst);
+        if ended.is_none() {
+            for h in [Hotkey::Game, Hotkey::Fullscreen, Hotkey::SecureAttention] {
+                if bits & hotkey_bit(h) != 0 {
+                    self.on_hotkey(&ctx, h);
+                }
+            }
         }
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
         let mode = match (focused && ended.is_none(), self.fullscreen || self.game) {
@@ -627,6 +772,7 @@ impl Inner {
             (true, true) => 2,
         };
         self.mode.store(mode, Ordering::SeqCst);
+        self.check_hook(ui, mode);
         if !focused && self.game {
             // Alt+Tab etc. away from game mode: give the cursor back.
             self.set_game(&ctx, false);
@@ -748,8 +894,8 @@ impl Inner {
             }
         }
 
-        // Game-mode hint, 2 s.
-        if let Some(until) = self.game_hint_until {
+        // How to leave game mode / fullscreen, a few seconds.
+        if let Some((text, until)) = self.hint {
             if Instant::now() < until {
                 let r = egui::Rect::from_center_size(full.center(), egui::vec2(420.0, 56.0));
                 ui.painter()
@@ -757,13 +903,13 @@ impl Inner {
                 ui.painter().text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
-                    "게임 모드 — Ctrl+Alt+Shift+G로 해제",
+                    text,
                     egui::FontId::proportional(18.0),
                     egui::Color32::WHITE,
                 );
                 ctx.request_repaint_after(until - Instant::now());
             } else {
-                self.game_hint_until = None;
+                self.hint = None;
             }
         }
 
@@ -1043,6 +1189,26 @@ fn map_button(b: egui::PointerButton) -> Option<MouseBtn> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_hotkeys_match_the_hook_ones() {
+        let cas = egui::Modifiers { ctrl: true, alt: true, shift: true, ..Default::default() };
+        let ca = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
+        assert_eq!(egui_hotkey(egui::Key::G, cas), Some(Hotkey::Game));
+        assert_eq!(egui_hotkey(egui::Key::F, cas), Some(Hotkey::Fullscreen));
+        assert_eq!(egui_hotkey(egui::Key::End, ca), Some(Hotkey::SecureAttention));
+        assert_eq!(egui_hotkey(egui::Key::G, ca), None);
+        assert_eq!(egui_hotkey(egui::Key::F, egui::Modifiers::default()), None);
+    }
+
+    #[test]
+    fn keys_kept_local_on_purpose_are_not_misses() {
+        assert!(hook_missed(egui::Key::A));
+        assert!(hook_missed(egui::Key::Enter));
+        assert!(!hook_missed(egui::Key::Tab));
+        assert!(!hook_missed(egui::Key::Escape));
+        assert!(!hook_missed(egui::Key::Delete));
+    }
+
     use super::*;
 
     #[test]
