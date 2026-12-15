@@ -93,7 +93,12 @@ pub fn run_child() -> i32 {
     let mode = Arc::new(AtomicU8::new(0));
     let (tx, rx) = mpsc::channel::<InputEvent>();
     let w = write.clone();
-    let hook = match KeyboardHook::install(tx, mode.clone(), Box::new(move |h| w(Rec::Hotkey(h)))) {
+    // `--kbd-hook <viewer pid>`: keys are taken only while the viewer is in front.
+    let owner = std::env::args()
+        .skip_while(|a| a != ARG)
+        .nth(1)
+        .and_then(|p| p.parse::<u32>().ok());
+    let hook = match KeyboardHook::install_for(tx, mode.clone(), Box::new(move |h| w(Rec::Hotkey(h))), owner) {
         Ok(h) => h,
         Err(_) => return 1,
     };
@@ -151,6 +156,7 @@ impl HookProcess {
         let exe = std::env::current_exe()?;
         let mut child = Command::new(exe)
             .arg(ARG)
+            .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

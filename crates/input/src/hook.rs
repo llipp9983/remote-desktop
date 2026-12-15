@@ -257,6 +257,9 @@ pub fn is_own_injection(flags: u32, extra_info: usize) -> bool {
 struct HookState {
     tx: Sender<InputEvent>,
     mode: Arc<AtomicU8>,
+    /// The viewer's process: keys are taken only while one of its windows is
+    /// in the foreground (see [`effective_mode`]).
+    owner: Option<u32>,
     keys: KeyState,
     on_hotkey: Box<dyn Fn(Hotkey) + Send + 'static>,
     stats: Arc<KeyStats>,
@@ -264,6 +267,31 @@ struct HookState {
 
 thread_local! {
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+}
+
+/// The mode the hook acts on. With an `owner`, 0 unless the foreground window
+/// is the owner's: the viewer tells its mode only when it redraws, which can
+/// come late after another window took the focus; meanwhile keys typed there
+/// would go to the remote PC and never reach that window.
+pub fn effective_mode(mode: u8, owner: Option<u32>, foreground: Option<u32>) -> u8 {
+    match owner {
+        Some(o) if foreground != Some(o) => 0,
+        _ => mode,
+    }
+}
+
+/// The process of the foreground window, if any.
+fn foreground_pid() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -282,7 +310,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         st.stats.injected.fetch_add(1, Ordering::Relaxed);
                     }
                     let ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
-                    let mode = st.mode.load(Ordering::Relaxed);
+                    let mode = effective_mode(st.mode.load(Ordering::Relaxed), st.owner, foreground_pid());
                     let d = st.keys.on_key(mode, kb.vkCode, kb.scanCode as u16, ext, down);
                     let mut ok = true;
                     for ev in d.forward {
@@ -325,13 +353,24 @@ impl KeyboardHook {
         mode: Arc<AtomicU8>,
         on_hotkey: Box<dyn Fn(Hotkey) + Send + 'static>,
     ) -> Result<KeyboardHook, InputError> {
+        Self::install_for(tx, mode, on_hotkey, None)
+    }
+
+    /// [`install`](Self::install), taking keys only while a window of process
+    /// `owner` is in the foreground (`None`: whatever the foreground).
+    pub fn install_for(
+        tx: Sender<InputEvent>,
+        mode: Arc<AtomicU8>,
+        on_hotkey: Box<dyn Fn(Hotkey) + Send + 'static>,
+        owner: Option<u32>,
+    ) -> Result<KeyboardHook, InputError> {
         let stats = Arc::new(KeyStats::default());
         let st = stats.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
         let thread = std::thread::Builder::new()
             .name("kbd-hook".into())
             .spawn(move || unsafe {
-                STATE.with(|s| *s.borrow_mut() = Some(HookState { tx, mode, keys: KeyState::default(), on_hotkey, stats: st }));
+                STATE.with(|s| *s.borrow_mut() = Some(HookState { tx, mode, owner, keys: KeyState::default(), on_hotkey, stats: st }));
                 // Force creation of this thread's message queue before signalling
                 // ready, so PostThreadMessageW from Drop can't fail.
                 let mut msg = MSG::default();
@@ -647,6 +686,15 @@ mod tests {
         // The real release reaches the remote; nothing stays held there.
         assert_eq!(k.on_key(1, VK_LSHIFT, 0x2A, false, false).forward, vec![key(0x2A, false)]);
         assert!(k.release_forwarded().is_empty());
+    }
+
+    #[test]
+    fn keys_are_taken_only_while_the_viewer_is_in_front() {
+        assert_eq!(effective_mode(1, Some(10), Some(10)), 1);
+        assert_eq!(effective_mode(2, Some(10), Some(10)), 2);
+        assert_eq!(effective_mode(1, Some(10), Some(11)), 0, "another program in front");
+        assert_eq!(effective_mode(2, Some(10), None), 0, "no foreground window");
+        assert_eq!(effective_mode(1, None, Some(11)), 1, "no owner: the mode as told");
     }
 
     #[test]
