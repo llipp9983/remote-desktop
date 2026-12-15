@@ -1,4 +1,4 @@
-//! The eframe app: main window plus one immediate viewport per viewer session.
+//! The eframe app: main window plus one deferred viewport per viewer session.
 pub mod home;
 pub mod session;
 
@@ -47,8 +47,7 @@ impl eframe::App for RemoteApp {
         }
         for new in std::mem::take(&mut self.state.new_sessions) {
             let id = self.state.next_id();
-            let w = SessionWindow::new(id, new.session, new.peer_id, new.name, ctx);
-            // A reconnect reuses the old window's place in the list.
+            // A reconnect reuses the old window (same OS window, same list slot).
             let target = match self.reconnecting {
                 Some((wid, attempt)) if attempt == new.attempt => {
                     self.reconnecting = None;
@@ -56,6 +55,8 @@ impl eframe::App for RemoteApp {
                 }
                 _ => None,
             };
+            let viewport = target.map(|i| self.windows[i].viewport);
+            let w = SessionWindow::new(id, viewport, new.session, new.peer_id, new.name, ctx);
             match target {
                 Some(i) => {
                     render::forget(&self.render_state, self.windows[i].id);

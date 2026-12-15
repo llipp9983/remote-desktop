@@ -1,6 +1,11 @@
-//! One viewer session = one OS window (immediate viewport, title = peer name):
+//! One viewer session = one OS window (deferred viewport, title = peer name):
 //! the letterboxed picture, the hover bar at the top centre, stats, mouse input
 //! from egui events, keyboard input from the low-level hook, and game mode.
+//!
+//! The window is a *deferred* viewport: it paints on its own (driven by the
+//! session's `on_frame` -> `request_repaint_of(viewport)`), independent of the
+//! main window's frame pacing (which eframe throttles while it is minimized).
+//! Its state lives in `Arc<Mutex<Inner>>`, shared with the viewport callback.
 use crate::log;
 use crate::render;
 use eframe::egui;
@@ -8,7 +13,7 @@ use input::KeyboardHook;
 use proto::{InputEvent, MouseBtn};
 use session::{EndReason, ViewerSession};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -62,9 +67,15 @@ pub enum WindowAction {
 
 pub struct SessionWindow {
     pub id: u64,
-    viewport: egui::ViewportId,
+    pub viewport: egui::ViewportId,
     pub peer_id: Uuid,
     pub name: String,
+    inner: Arc<Mutex<Inner>>,
+}
+
+/// Per-window state, shared with the deferred viewport callback.
+struct Inner {
+    id: u64,
     session: Option<Arc<ViewerSession>>,
     hook: Option<KeyboardHook>,
     mode: Arc<AtomicU8>,
@@ -80,20 +91,40 @@ pub struct SessionWindow {
     video_rect: Option<egui::Rect>,
     bar_rect: Option<egui::Rect>,
     first_frame_logged: bool,
+    /// Buttons pressed on the remote and not released yet.
+    held: Vec<MouseBtn>,
+    /// Set by the viewport callback, taken by the main window's pass.
+    action: WindowAction,
+    /// Debug: (window start, passes painted, new frames painted, last frame).
+    #[cfg(debug_assertions)]
+    paint_stats: (Instant, u32, u32, Option<Arc<media::Nv12Frame>>),
+    /// Debug: frames decoded (counted in `on_frame`).
+    #[cfg(debug_assertions)]
+    decoded: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl SessionWindow {
+    /// `viewport`: reuse an existing window (reconnect); `None` opens a new one.
     pub fn new(
         id: u64,
+        viewport: Option<egui::ViewportId>,
         session: ViewerSession,
         peer_id: Uuid,
         name: String,
         ctx: &egui::Context,
     ) -> SessionWindow {
-        let viewport = egui::ViewportId::from_hash_of(("session", id));
+        let viewport = viewport.unwrap_or_else(|| egui::ViewportId::from_hash_of(("session", id)));
         let session = Arc::new(session);
         let repaint_ctx = ctx.clone();
-        session.on_frame(Box::new(move || repaint_ctx.request_repaint_of(viewport)));
+        #[cfg(debug_assertions)]
+        let decoded = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        #[cfg(debug_assertions)]
+        let counter = decoded.clone();
+        session.on_frame(Box::new(move || {
+            #[cfg(debug_assertions)]
+            counter.fetch_add(1, Ordering::Relaxed);
+            repaint_ctx.request_repaint_of(viewport)
+        }));
 
         // Keyboard: hook -> forwarding thread -> session (no wait for a UI pass).
         let mode = Arc::new(AtomicU8::new(0));
@@ -125,11 +156,8 @@ impl SessionWindow {
                 None
             }
         };
-        SessionWindow {
+        let inner = Inner {
             id,
-            viewport,
-            peer_id,
-            name,
             session: Some(session),
             hook,
             mode,
@@ -143,17 +171,56 @@ impl SessionWindow {
             video_rect: None,
             bar_rect: None,
             first_frame_logged: false,
+            held: Vec::new(),
+            action: WindowAction::None,
+            #[cfg(debug_assertions)]
+            paint_stats: (Instant::now(), 0, 0, None),
+            #[cfg(debug_assertions)]
+            decoded,
+        };
+        SessionWindow {
+            id,
+            viewport,
+            peer_id,
+            name,
+            inner: Arc::new(Mutex::new(inner)),
         }
     }
 
-    /// Replaces the session after [다시 연결].
+    /// Replaces the session after [다시 연결] (same window).
     pub fn replace(&mut self, new: SessionWindow) {
         let old = std::mem::replace(self, new);
         old.shutdown();
     }
 
     /// Stops the hook and closes the session (says `Bye`).
-    pub fn shutdown(mut self) {
+    pub fn shutdown(self) {
+        self.inner.lock().unwrap().shutdown();
+    }
+
+    /// Registers the deferred viewport for this pass of the main window and
+    /// returns what the window asked for since the last pass.
+    pub fn show(&self, ctx: &egui::Context) -> WindowAction {
+        let builder = egui::ViewportBuilder::default()
+            .with_title(&self.name)
+            .with_inner_size([1280.0, 760.0])
+            .with_min_inner_size([320.0, 200.0]);
+        let inner = self.inner.clone();
+        ctx.show_viewport_deferred(self.viewport, builder, move |ui, _class| {
+            let mut g = inner.lock().unwrap();
+            let a = g.ui(ui);
+            if a != WindowAction::None {
+                g.action = a;
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+        std::mem::replace(&mut self.inner.lock().unwrap().action, WindowAction::None)
+    }
+}
+
+impl Inner {
+    fn shutdown(&mut self) {
+        self.release_held();
         self.mode.store(0, Ordering::SeqCst);
         drop(self.hook.take()); // joins the hook thread; the forwarder then ends
         if let Some(s) = self.session.take() {
@@ -167,12 +234,17 @@ impl SessionWindow {
         self.session.as_ref().and_then(|s| s.end_reason())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> WindowAction {
-        let builder = egui::ViewportBuilder::default()
-            .with_title(&self.name)
-            .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([320.0, 200.0]);
-        ctx.show_viewport_immediate(self.viewport, builder, |ui, _class| self.ui(ui))
+    /// Sends button-up for everything still held on the remote.
+    fn release_held(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        if let Some(s) = &self.session {
+            for button in held {
+                s.send_input(InputEvent::MouseButton {
+                    button,
+                    down: false,
+                });
+            }
+        }
     }
 
     fn set_game(&mut self, ctx: &egui::Context, on: bool) {
@@ -254,6 +326,38 @@ impl SessionWindow {
 
         if ended.is_none() && focused {
             self.forward_pointer(ui);
+        }
+        // Focus lost, session over, or a release we never saw (e.g. off-window):
+        // nothing may stay pressed on the remote.
+        if !self.held.is_empty()
+            && (!focused || ended.is_some() || !ui.input(|i| i.pointer.any_down()))
+        {
+            self.release_held();
+        }
+
+        #[cfg(debug_assertions)]
+        if let Some(f) = &frame {
+            let (start, passes, fresh, last) = &mut self.paint_stats;
+            *passes += 1;
+            if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, f)) {
+                *fresh += 1;
+                *last = Some(f.clone());
+            }
+            let el = start.elapsed();
+            if el >= Duration::from_secs(5) {
+                let secs = el.as_secs_f32();
+                let decoded = self.decoded.swap(0, Ordering::Relaxed);
+                log!(
+                    "viewer: over {:.1} s: decoded {:.1} fps, painted {:.1} new frames/s ({:.1} passes/s)",
+                    secs,
+                    decoded as f32 / secs,
+                    *fresh as f32 / secs,
+                    *passes as f32 / secs,
+                );
+                *start = Instant::now();
+                *passes = 0;
+                *fresh = 0;
+            }
         }
 
         // Hover bar: top centre 40 px reveals it; it stays while hovered.
@@ -435,6 +539,10 @@ impl SessionWindow {
                             button,
                             down: pressed,
                         });
+                        self.held.retain(|b| *b != button);
+                        if pressed {
+                            self.held.push(button);
+                        }
                     }
                 }
                 egui::Event::MouseWheel { unit, delta, .. } => {

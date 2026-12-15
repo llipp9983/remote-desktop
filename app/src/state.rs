@@ -58,6 +58,8 @@ pub struct NewSession {
 }
 
 /// Hidden command-line options for smoke tests (`--connect <CODE>`, `--connect-saved`).
+/// Debug builds only: release never constructs one.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub enum AutoConnect {
     Code(DeviceCode),
     /// The first saved peer.
@@ -106,8 +108,10 @@ pub struct AppState {
     pub online: HashMap<Uuid, bool>,
     pub new_sessions: Vec<NewSession>,
     /// Smoke-test hook: connect as soon as the network is ready.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     auto_connect: Option<AutoConnect>,
     next_id: u64,
+    shutting_down: bool,
 }
 
 fn send(tx: &Sender<AppEvent>, ctx: &egui::Context, ev: AppEvent) {
@@ -152,6 +156,7 @@ impl AppState {
             new_sessions: Vec::new(),
             auto_connect,
             next_id: 1,
+            shutting_down: false,
         }
     }
 
@@ -177,6 +182,7 @@ impl AppState {
                     );
                     self.net = Some((signal, cfg));
                     self.net_error = None;
+                    #[cfg(debug_assertions)]
                     match self.auto_connect.take() {
                         Some(AutoConnect::Code(code)) => {
                             log!("viewer: --connect {}", code.display());
@@ -203,7 +209,12 @@ impl AppState {
                     self.approvals.push_back(req);
                     new_approval = true;
                 }
-                AppEvent::HostStarted(info) => self.host_sessions.push(info),
+                AppEvent::HostStarted(info) => {
+                    if self.shutting_down {
+                        info.stop.cancel(); // started while the app is exiting
+                    }
+                    self.host_sessions.push(info);
+                }
                 AppEvent::HostEnded { id } => self.host_sessions.retain(|h| h.id != id),
                 AppEvent::WaitingApproval { attempt } => {
                     if let Some(c) = self.connecting.as_mut().filter(|c| c.attempt == attempt) {
@@ -382,6 +393,7 @@ impl AppState {
     /// App exit: ends host sessions (they say `Bye`) and gives them, and any viewer
     /// sessions just closed, a moment to deliver it before the runtime is dropped.
     pub fn shutdown(&mut self, viewers_closed: bool) {
+        self.shutting_down = true;
         for h in &self.host_sessions {
             h.stop.cancel();
         }

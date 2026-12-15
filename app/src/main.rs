@@ -35,7 +35,8 @@ fn data_dir() -> PathBuf {
 }
 
 /// Hidden smoke-test options: `--connect <CODE>` / `--connect-saved` (first saved
-/// peer) connect as soon as signaling is up.
+/// peer) connect as soon as signaling is up. Debug builds only.
+#[cfg(debug_assertions)]
 fn connect_arg() -> Option<state::AutoConnect> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--connect-saved") {
@@ -49,6 +50,11 @@ fn connect_arg() -> Option<state::AutoConnect> {
             None
         }
     }
+}
+
+#[cfg(not(debug_assertions))]
+fn connect_arg() -> Option<state::AutoConnect> {
+    None
 }
 
 fn set_dpi_awareness() {
