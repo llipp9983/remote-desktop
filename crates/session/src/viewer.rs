@@ -166,7 +166,8 @@ impl ViewerSession {
             .await
             .map_err(|e| lost(&e))?;
         // rmt/1 hosts cannot decode `Features` (it would end their session).
-        if features != 0 && link::protocol_version(&conn) >= 2 {
+        let own = if link::protocol_version(&conn) >= 2 { features } else { 0 };
+        if own != 0 {
             write_control(&mut send, &Control::Features { bits: features })
                 .await
                 .map_err(|e| lost(&e))?;
@@ -234,7 +235,10 @@ impl ViewerSession {
             shared.clone(),
             streams.clone(),
         ));
-        let side = AbortOnDrop(tokio::spawn(accept_loop(streams.clone(), handler)));
+        if let Some(h) = &handler {
+            h.on_session(streams.clone());
+        }
+        let side = AbortOnDrop(tokio::spawn(accept_loop(streams.clone(), own, handler)));
 
         Ok(ViewerSession { out: out_tx, shared, conn, streams, _side_streams: side })
     }
@@ -244,8 +248,8 @@ impl ViewerSession {
         self.streams.clone()
     }
 
-    /// The host's `Features` bits; `None` until they arrived (and forever from
-    /// rmt/1 hosts and rmt/2 hosts too old to send them).
+    /// The host's `Features` bits; `None` = nothing announced (yet): an rmt/1 or
+    /// older rmt/2 host, or a current host that accepts no side streams.
     pub fn peer_features(&self) -> Option<u32> {
         self.streams.peer_features()
     }

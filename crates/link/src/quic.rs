@@ -159,7 +159,10 @@ fn transport() -> Arc<TransportConfig> {
         .keep_alive_interval(Some(KEEP_ALIVE))
         .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER))
         .datagram_send_buffer_size(DATAGRAM_BUFFER)
-        .congestion_controller_factory(Arc::new(BbrConfig::default()));
+        .congestion_controller_factory(Arc::new(BbrConfig::default()))
+        // Control stream + a few side streams (files, clipboard); bounds what a
+        // peer can make the other side track.
+        .max_concurrent_bidi_streams(16u32.into());
     Arc::new(t)
 }
 

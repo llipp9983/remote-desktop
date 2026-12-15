@@ -35,10 +35,14 @@ impl InputSink for NullSink {
 
 type Got = (StreamKind, Vec<u8>, Streams);
 
-/// Reads each stream to its end and reports (kind, bytes, streams).
-struct Recording(mpsc::UnboundedSender<Got>);
+/// Reads each stream to its end and reports (kind, bytes, streams); reports the
+/// session's `Streams` from `on_session` on the second channel.
+struct Recording(mpsc::UnboundedSender<Got>, mpsc::UnboundedSender<Streams>);
 
 impl StreamHandler for Recording {
+    fn on_session(&self, streams: Streams) {
+        _ = self.1.send(streams);
+    }
     fn on_stream(&self, kind: StreamKind, _send: quinn::SendStream, mut recv: quinn::RecvStream, streams: Streams) {
         let tx = self.0.clone();
         tokio::spawn(async move {
@@ -49,8 +53,14 @@ impl StreamHandler for Recording {
 }
 
 fn recording() -> (Arc<dyn StreamHandler>, mpsc::UnboundedReceiver<Got>) {
+    let (h, rx, _) = recording_sessions();
+    (h, rx)
+}
+
+fn recording_sessions() -> (Arc<dyn StreamHandler>, mpsc::UnboundedReceiver<Got>, mpsc::UnboundedReceiver<Streams>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (Arc::new(Recording(tx)), rx)
+    let (stx, srx) = mpsc::unbounded_channel();
+    (Arc::new(Recording(tx, stx)), rx, srx)
 }
 
 fn spawn_host(
@@ -227,4 +237,60 @@ async fn old_rmt2_host_skips_viewer_features() {
     assert!(wait_until(Duration::from_secs(1), || viewer.stats().rtt_ms > 0.0).await);
     assert_eq!(viewer.peer_features(), None, "the old host announced nothing");
     assert_eq!(viewer.end_reason(), None);
+}
+
+/// A kind this side did not offer is stopped like an unknown tag, even with a
+/// handler (the peer ignored our `Features`).
+#[tokio::test(flavor = "multi_thread")]
+async fn kind_not_offered_is_stopped() {
+    let (host, viewer) = link::testutil::linked_pair().await;
+    let (handler, mut got) = recording();
+    let task = spawn_host(host, features::CLIP_TEXT, Some(handler));
+    let (mut ctl, mut ctl_recv) = viewer.conn.open_bi().await.unwrap();
+    write_control(&mut ctl, &Control::Hello { device_id: uuid::Uuid::nil(), name: String::new() })
+        .await
+        .unwrap();
+    assert!(matches!(read_msg(&mut ctl_recv).await, Control::VideoConfig { .. }));
+    assert_eq!(read_msg(&mut ctl_recv).await, Control::HostCaps { sas: false });
+    assert_eq!(read_msg(&mut ctl_recv).await, Control::Features { bits: features::CLIP_TEXT });
+
+    let (mut send, _recv) = viewer.conn.open_bi().await.unwrap();
+    send.write_all(&[StreamKind::Push.tag()]).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await.unwrap();
+    assert_eq!(stopped, Ok(Some(STREAM_UNKNOWN.into())));
+
+    // An offered kind still gets through.
+    let (mut send, _recv) = viewer.conn.open_bi().await.unwrap();
+    send.write_all(&[StreamKind::Clip.tag()]).await.unwrap();
+    send.finish().unwrap();
+    assert_eq!(next_got(&mut got).await.0, StreamKind::Clip);
+    assert!(got.try_recv().is_err(), "the Push stream must not reach the handler");
+    assert!(!task.is_finished());
+}
+
+/// Each side gets its `Streams` from `on_session` and can open a stream before
+/// the peer opened any (e.g. the host announcing a clipboard change).
+#[tokio::test(flavor = "multi_thread")]
+async fn on_session_lets_host_open_first() {
+    let (host, viewer_link) = link::testutil::linked_pair().await;
+    let (host_handler, _host_got, mut host_sessions) = recording_sessions();
+    let (viewer_handler, mut viewer_got, mut viewer_sessions) = recording_sessions();
+    let _task = spawn_host(host, features::ALL, Some(host_handler));
+    let _viewer = ViewerSession::start_with(viewer_link, features::CLIP_TEXT, Some(viewer_handler)).await.unwrap();
+    let viewer_streams = viewer_sessions.try_recv().expect("viewer on_session not called in start_with");
+    assert!(viewer_sessions.try_recv().is_err(), "on_session once");
+
+    let host_streams = tokio::time::timeout(Duration::from_secs(2), host_sessions.recv())
+        .await
+        .expect("host on_session not called")
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || host_streams.peer_features() == Some(features::CLIP_TEXT)).await);
+    let (mut send, _recv) = host_streams.open(StreamKind::Clip).await.unwrap();
+    send.write_all(b"copy").await.unwrap();
+    send.finish().unwrap();
+    let (kind, bytes, _) = next_got(&mut viewer_got).await;
+    assert_eq!((kind, bytes.as_slice()), (StreamKind::Clip, &b"copy"[..]));
+    assert!(host_streams.open(StreamKind::Push).await.is_err(), "viewer offered only CLIP_TEXT");
+    assert!(host_sessions.try_recv().is_err(), "on_session once");
+    assert!(wait_until(Duration::from_secs(2), || viewer_streams.peer_features() == Some(features::ALL)).await);
 }

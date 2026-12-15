@@ -22,6 +22,10 @@ pub const STREAM_UNKNOWN: u32 = 1;
 /// Handles side streams the peer opened. Called on the receive loop's task right
 /// after the tag was read: spawn the work, do not block.
 pub trait StreamHandler: Send + Sync + 'static {
+    /// Called once per session, as soon as its [`Streams`] exists (host: after
+    /// `Hello`; viewer: in `start_with`), so this side can open streams before
+    /// the peer opens any. The peer's features may not have arrived yet.
+    fn on_session(&self, _streams: Streams) {}
     fn on_stream(&self, kind: StreamKind, send: quinn::SendStream, recv: quinn::RecvStream, streams: Streams);
 }
 
@@ -38,8 +42,9 @@ impl Streams {
         Streams { conn, peer: Arc::default() }
     }
 
-    /// The peer's `Features` bits; `None` until they arrived (forever from rmt/1
-    /// peers and older rmt/2 ones).
+    /// The peer's `Features` bits; `None` = nothing announced (yet): an rmt/1 or
+    /// older rmt/2 peer, or a current peer that accepts no side streams (it sends
+    /// no `Features` for 0).
     pub fn peer_features(&self) -> Option<u32> {
         *self.peer.lock().unwrap()
     }
@@ -64,16 +69,21 @@ impl Streams {
 
 /// Accepts the peer's side streams until the connection closes. Each stream's
 /// tag is read on its own task (a slow peer cannot hold up the next stream).
-/// Unknown tags, a tag not sent within [`TAG_TIMEOUT`], or no `handler` stop the
-/// stream with [`STREAM_UNKNOWN`].
-pub(crate) async fn accept_loop(streams: Streams, handler: Option<Arc<dyn StreamHandler>>) {
+/// `own` = the features this side announced (0 if it sent no `Features`). An
+/// unknown tag, a kind outside `own`, a tag not sent within [`TAG_TIMEOUT`], or
+/// no `handler` stops the stream with [`STREAM_UNKNOWN`].
+pub(crate) async fn accept_loop(streams: Streams, own: u32, handler: Option<Arc<dyn StreamHandler>>) {
     let conn = streams.conn.clone();
     while let Ok((send, mut recv)) = conn.accept_bi().await {
         let (streams, handler) = (streams.clone(), handler.clone());
         tokio::spawn(async move {
             let mut tag = [0u8; 1];
             let kind = match tokio::time::timeout(TAG_TIMEOUT, recv.read_exact(&mut tag)).await {
-                Ok(Ok(())) => StreamKind::from_tag(tag[0]).ok_or_else(|| format!("unknown tag {:#04x}", tag[0])),
+                Ok(Ok(())) => match StreamKind::from_tag(tag[0]) {
+                    Some(k) if k.required_feature() & own != 0 => Ok(k),
+                    Some(k) => Err(format!("{k:?} was not offered")),
+                    None => Err(format!("unknown tag {:#04x}", tag[0])),
+                },
                 Ok(Err(e)) => Err(format!("no tag: {e}")),
                 Err(_) => Err("no tag in time".to_string()),
             };

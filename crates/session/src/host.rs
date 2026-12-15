@@ -142,9 +142,10 @@ pub struct HostOptions {
     /// viewers in `Control::Features` right after `HostCaps`. 0 (the default) =
     /// none, and no `Features` message is sent (the wire stays as before).
     pub features: u32,
-    /// Handles the side streams the viewer opens; also hands out the session's
-    /// [`Streams`] for opening streams towards the viewer. `None` = streams the
-    /// viewer opens are stopped.
+    /// Handles the side streams the viewer opens (only kinds in `features`), and
+    /// gets the session's [`Streams`] for opening streams towards the viewer from
+    /// [`StreamHandler::on_session`] (right after `Hello`) and with every stream.
+    /// `None` = streams the viewer opens are stopped.
     pub handler: Option<Arc<dyn StreamHandler>>,
     /// Test hook, see [`DatagramFilter`].
     #[doc(hidden)]
@@ -486,7 +487,11 @@ pub async fn run_host_with(
     // The control stream (the viewer's first) is taken: from here on every
     // stream the viewer opens is a side stream.
     let streams = Streams::new(conn.clone());
-    let _side_streams = AbortOnDrop(tokio::spawn(accept_loop(streams.clone(), handler)));
+    let own = if v2 { features } else { 0 };
+    if let Some(h) = &handler {
+        h.on_session(streams.clone());
+    }
+    let _side_streams = AbortOnDrop(tokio::spawn(accept_loop(streams.clone(), own, handler)));
     let monitors = monitors.filter(|_| v2);
     let mut current = source.current_display().unwrap_or_default();
     let mut list: Vec<MonitorInfo> = Vec::new();
