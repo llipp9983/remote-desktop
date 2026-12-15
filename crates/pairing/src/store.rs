@@ -38,11 +38,22 @@ pub struct TrustedDevice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
     pub device_id: Uuid,
+    /// The name the PC reported about itself when it was registered.
     pub name: String,
+    /// A name chosen on this PC only (never sent anywhere). Shown instead of `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     #[serde(with = "hex32")]
     pub fingerprint: [u8; 32],
     #[serde(with = "hex32")]
     pub pair_secret: [u8; 32],
+}
+
+impl Peer {
+    /// The name to show in this program: the local alias if set, else the PC's own name.
+    pub fn display_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,7 +86,9 @@ fn save_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
 
 fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
-        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| PairError::Corrupt),
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|_| PairError::Corrupt),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io(e)),
     }
@@ -99,7 +112,12 @@ impl Store {
         };
         let trusted = load_json(&dir.join("trusted.json"))?.unwrap_or_default();
         let peers = load_json(&dir.join("peers.json"))?.unwrap_or_default();
-        let s = Store { dir: dir.to_path_buf(), identity, trusted, peers };
+        let s = Store {
+            dir: dir.to_path_buf(),
+            identity,
+            trusted,
+            peers,
+        };
         s.save_identity()?; // persist a freshly created identity
         Ok(s)
     }
@@ -159,7 +177,11 @@ impl Store {
 
     pub fn upsert_peer(&mut self, p: Peer) -> Result<()> {
         match self.peers.iter_mut().find(|x| x.device_id == p.device_id) {
-            Some(x) => *x = p,
+            Some(x) => {
+                // Re-registering keeps the alias this user gave the PC.
+                let alias = p.alias.clone().or_else(|| x.alias.take());
+                *x = Peer { alias, ..p };
+            }
             None => self.peers.push(p),
         }
         self.save_peers()
@@ -167,7 +189,12 @@ impl Store {
 
     pub fn rename_peer(&mut self, id: &Uuid, name: &str) -> Result<()> {
         if let Some(p) = self.peers.iter_mut().find(|p| &p.device_id == id) {
-            p.name = name.to_string();
+            let name = name.trim();
+            p.alias = if name.is_empty() || name == p.name {
+                None
+            } else {
+                Some(name.chars().take(40).collect())
+            };
         }
         self.save_peers()
     }
@@ -238,7 +265,13 @@ mod tests {
     fn peers_upsert_rename_remove() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        let p = Peer { device_id: id, name: "A".into(), fingerprint: [1; 32], pair_secret: [2; 32] };
+        let p = Peer {
+            device_id: id,
+            name: "A".into(),
+            alias: None,
+            fingerprint: [1; 32],
+            pair_secret: [2; 32],
+        };
         {
             let mut s = Store::open(dir.path()).unwrap();
             s.upsert_peer(p.clone()).unwrap();
@@ -247,9 +280,56 @@ mod tests {
             s.rename_peer(&id, "B").unwrap();
         }
         let mut s = Store::open(dir.path()).unwrap();
-        assert_eq!(s.peers()[0].name, "B");
+        assert_eq!(s.peers()[0].display_name(), "B");
         assert_eq!(s.peers()[0].pair_secret, [2; 32]);
         s.remove_peer(&id).unwrap();
         assert!(Store::open(dir.path()).unwrap().peers().is_empty());
+    }
+
+    #[test]
+    fn alias_is_local_and_survives_re_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let p = Peer {
+            device_id: id,
+            name: "DESKTOP-1".into(),
+            alias: None,
+            fingerprint: [1; 32],
+            pair_secret: [2; 32],
+        };
+        let mut s = Store::open(dir.path()).unwrap();
+        s.upsert_peer(p.clone()).unwrap();
+        assert_eq!(s.peers()[0].display_name(), "DESKTOP-1");
+        s.rename_peer(&id, "  거실 PC ").unwrap();
+        assert_eq!(s.peers()[0].name, "DESKTOP-1");
+        assert_eq!(s.peers()[0].display_name(), "거실 PC");
+        // Pairing again with the code (host sends its own name) keeps the alias.
+        s.upsert_peer(Peer {
+            name: "DESKTOP-NEW".into(),
+            pair_secret: [3; 32],
+            ..p.clone()
+        })
+        .unwrap();
+        let s2 = Store::open(dir.path()).unwrap();
+        assert_eq!(s2.peers()[0].name, "DESKTOP-NEW");
+        assert_eq!(s2.peers()[0].display_name(), "거실 PC");
+        // Clearing the alias (empty) falls back to the PC's own name.
+        let mut s = s2;
+        s.rename_peer(&id, "   ").unwrap();
+        assert_eq!(s.peers()[0].alias, None);
+        assert_eq!(s.peers()[0].display_name(), "DESKTOP-NEW");
+    }
+
+    #[test]
+    fn old_peers_file_without_alias_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let json = format!(
+            "[{{\"device_id\":\"{id}\",\"name\":\"A\",\"fingerprint\":\"{f}\",\"pair_secret\":\"{f}\"}}]",
+            f = "01".repeat(32)
+        );
+        std::fs::write(dir.path().join("peers.json"), json).unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(s.peers()[0].display_name(), "A");
     }
 }

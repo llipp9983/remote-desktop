@@ -189,7 +189,7 @@ impl AppState {
                             let first = self.store.lock().unwrap().peers().first().cloned();
                             match first {
                                 Some(p) => {
-                                    log!("viewer: --connect-saved '{}'", p.name);
+                                    log!("viewer: --connect-saved '{}'", p.display_name());
                                     self.connect_saved(p);
                                 }
                                 None => log!("viewer: --connect-saved: no saved peers"),
@@ -276,7 +276,7 @@ impl AppState {
     }
 
     pub fn connect_saved(&mut self, peer: Peer) {
-        let name = peer.name.clone();
+        let name = peer.display_name().to_string();
         self.start_connect(Some(name), move |store, signal, cfg, _waiting| {
             Box::pin(async move { link::viewer_connect_saved(&store, signal, &peer, cfg).await })
         });
@@ -304,6 +304,7 @@ impl AppState {
         };
         let attempt = self.next_id();
         let (tx, ctx, store) = (self.tx.clone(), self.ctx.clone(), self.store.clone());
+        let store_names = store.clone();
         let task = self.rt.spawn(async move {
             let (wtx, wctx) = (tx.clone(), ctx.clone());
             let waiting: Box<dyn Fn() + Send + Sync> = Box::new(move || {
@@ -313,8 +314,17 @@ impl AppState {
             let result: Result<Link, ConnectError> = f(store, signal, cfg, waiting).await;
             let ev = match result {
                 Ok(link) => {
-                    let (peer_id, name) = (link.peer_id, link.peer_name.clone());
-                    log!("viewer: connected to '{name}' ({peer_id})");
+                    let peer_id = link.peer_id;
+                    log!("viewer: connected to '{}' ({peer_id})", link.peer_name);
+                    // Window title: the local alias if this user gave one.
+                    let name = store_names
+                        .lock()
+                        .unwrap()
+                        .peers()
+                        .iter()
+                        .find(|p| p.device_id == peer_id)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| link.peer_name.clone());
                     match ViewerSession::start(link).await {
                         Ok(session) => AppEvent::Connected {
                             attempt,

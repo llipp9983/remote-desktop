@@ -845,6 +845,7 @@ pub async fn viewer_connect_code(
     let peer = Peer {
         device_id: host_id,
         name: host_name.clone(),
+        alias: None,
         fingerprint: host_fp,
         pair_secret: keys.pair_secret,
     };

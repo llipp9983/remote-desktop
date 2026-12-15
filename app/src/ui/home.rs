@@ -113,6 +113,8 @@ impl HomeUi {
         ui.label("다른 컴퓨터에 연결");
         let busy = st.connecting.is_some();
         ui.horizontal(|ui| {
+            // Read Enter before the text box runs: it may consume the key event.
+            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
             let edit = ui.add_enabled(
                 !busy,
                 egui::TextEdit::singleline(&mut self.code_input)
@@ -120,7 +122,7 @@ impl HomeUi {
                     .desired_width(220.0)
                     .font(egui::TextStyle::Monospace),
             );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter = enter_pressed && (edit.lost_focus() || edit.has_focus());
             if busy {
                 let _ = ui.add_enabled(false, egui::Button::new("연결 중…"));
                 if ui.button("취소").clicked() {
@@ -161,8 +163,13 @@ impl HomeUi {
             for p in &peers {
                 let online = st.online.get(&p.device_id).copied().unwrap_or(false);
                 let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(180.0, 56.0), egui::Sense::click());
-                let visuals = ui.style().interact(&resp);
+                    ui.allocate_exact_size(egui::vec2(200.0, 56.0), egui::Sense::click());
+                // Pencil button on the right edge of the card: rename (this PC only).
+                let pencil_rect = egui::Rect::from_center_size(
+                    rect.right_center() - egui::vec2(20.0, 0.0),
+                    egui::vec2(26.0, 26.0),
+                );
+                let visuals = *ui.style().interact(&resp);
                 ui.painter().rect(
                     rect,
                     6.0,
@@ -177,28 +184,56 @@ impl HomeUi {
                     egui::Color32::from_gray(60)
                 };
                 ui.painter().circle_filled(dot, 6.0, colour);
-                ui.painter().text(
-                    dot + egui::vec2(16.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    &p.name,
+                let text_rect = egui::Rect::from_min_max(
+                    egui::pos2(dot.x + 16.0, rect.top()),
+                    egui::pos2(pencil_rect.left() - 4.0, rect.bottom()),
+                );
+                let galley = ui.painter().layout(
+                    p.display_name().to_string(),
                     egui::FontId::proportional(15.0),
                     visuals.text_color(),
+                    text_rect.width(),
                 );
+                let galley_pos = egui::pos2(
+                    text_rect.left(),
+                    text_rect.center().y - galley.size().y / 2.0,
+                );
+                ui.painter().with_clip_rect(text_rect).galley(
+                    galley_pos,
+                    galley,
+                    visuals.text_color(),
+                );
+                // Interact without adding a widget to the layout, so cards stay aligned.
+                let pencil = ui
+                    .interact(
+                        pencil_rect,
+                        ui.scope_id().with(("rename", p.device_id)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("이름 바꾸기 (이 컴퓨터에서만)");
+                draw_pencil(ui.painter(), pencil_rect, &pencil, visuals.text_color());
+                if pencil.clicked() {
+                    self.rename = Some((p.device_id, p.display_name().to_string()));
+                }
                 let resp = resp.on_hover_text(if online {
-                    "켜져 있음 · 더블클릭으로 연결"
+                    "켜져 있음 · 클릭하면 연결"
                 } else {
-                    "꺼져 있음"
+                    "꺼져 있음 · 클릭하면 연결을 시도합니다"
                 });
-                if resp.double_clicked() {
+                if resp.clicked() && !pencil.hovered() {
                     connect = Some(p.clone());
                 }
                 resp.context_menu(|ui| {
+                    if ui.button("연결").clicked() {
+                        connect = Some(p.clone());
+                        ui.close();
+                    }
                     if ui.button("이름 바꾸기").clicked() {
-                        self.rename = Some((p.device_id, p.name.clone()));
+                        self.rename = Some((p.device_id, p.display_name().to_string()));
                         ui.close();
                     }
                     if ui.button("삭제").clicked() {
-                        self.delete_peer = Some((p.device_id, p.name.clone()));
+                        self.delete_peer = Some((p.device_id, p.display_name().to_string()));
                         ui.close();
                     }
                 });
@@ -256,10 +291,16 @@ impl HomeUi {
         if let Some((id, name)) = &mut self.rename {
             let (mut done, mut cancel) = (false, false);
             egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
-                ui.label("새 이름");
+                ui.label("이 컴퓨터에서 보일 이름");
+                ui.label(
+                    egui::RichText::new("상대 컴퓨터의 실제 이름은 바뀌지 않습니다. 비워 두면 원래 이름으로 돌아갑니다.")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let r = ui.text_edit_singleline(name);
                 r.request_focus();
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = enter_pressed && (r.lost_focus() || r.has_focus());
                 ui.horizontal(|ui| {
                     if ui.button("저장").clicked() || enter {
                         done = true;
@@ -269,7 +310,7 @@ impl HomeUi {
                     }
                 });
             });
-            if done && !name.trim().is_empty() {
+            if done {
                 let (id, name) = (*id, name.trim().to_string());
                 st.rename_peer(&id, &name);
                 self.rename = None;
@@ -372,4 +413,28 @@ mod tests {
             "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다.\n이미 등록된 기기를 대체합니다."
         );
     }
+}
+
+/// A small pencil icon (the malgun font has no ✏ glyph).
+fn draw_pencil(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    resp: &egui::Response,
+    colour: egui::Color32,
+) {
+    if resp.hovered() {
+        painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(25));
+    }
+    let c = rect.center();
+    let (a, b) = (c + egui::vec2(5.0, -5.0), c + egui::vec2(-3.0, 3.0));
+    painter.line_segment([a, b], egui::Stroke::new(3.0, colour));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            b + egui::vec2(-1.5, -1.5),
+            b + egui::vec2(1.5, 1.5),
+            c + egui::vec2(-6.0, 6.0),
+        ],
+        colour,
+        egui::Stroke::NONE,
+    ));
 }
