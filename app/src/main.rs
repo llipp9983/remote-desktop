@@ -2,6 +2,8 @@
 #![windows_subsystem = "windows"]
 
 mod approve;
+mod hosts;
+mod logfile;
 mod render;
 mod state;
 mod ui;
@@ -9,7 +11,8 @@ mod ui;
 use eframe::egui;
 use std::path::PathBuf;
 
-/// Timestamped line on stderr (visible when stderr is redirected; the exe has no console).
+/// Timestamped line to `<data dir>\remote.log` and stderr (visible when stderr is
+/// redirected; the exe has no console).
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => {{
@@ -17,7 +20,12 @@ macro_rules! log {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() % 100_000_000)
             .unwrap_or(0);
-        eprintln!("[{:>5}.{:03}] {}", t / 1000 % 100_000, t % 1000, format_args!($($t)*));
+        $crate::logfile::write(&format!(
+            "[{:>5}.{:03}] {}",
+            t / 1000 % 100_000,
+            t % 1000,
+            format_args!($($t)*)
+        ));
     }};
 }
 
@@ -57,6 +65,23 @@ fn connect_arg() -> Option<state::AutoConnect> {
     None
 }
 
+/// A blocking error box (the exe has no console, so this is the only way a startup
+/// failure reaches the user).
+fn error_box(text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, caption) = (wide(text), wide("원격"));
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn set_dpi_awareness() {
     // The embedded manifest already declares PerMonitorV2; this is a fallback
     // (fails harmlessly with ACCESS_DENIED when the manifest applied).
@@ -89,18 +114,19 @@ fn install_fonts(ctx: &egui::Context) {
 fn main() -> eframe::Result {
     set_dpi_awareness();
     let dir = data_dir();
+    logfile::init(&dir);
     let store = match pairing::Store::open(&dir) {
         Ok(s) => s,
         Err(e) => {
             log!("store: cannot open {}: {e}", dir.display());
+            error_box(&format!(
+                "데이터 폴더를 열 수 없어 프로그램을 시작할 수 없습니다.\n\n{}\n{e}",
+                dir.display()
+            ));
             std::process::exit(1);
         }
     };
-    log!(
-        "remote: data dir {}, code {}",
-        dir.display(),
-        store.identity().code.display()
-    );
+    log!("remote: started, data dir {}", dir.display());
     let auto_connect = connect_arg();
 
     let options = eframe::NativeOptions {
@@ -111,7 +137,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    eframe::run_native(
+    let r = eframe::run_native(
         "remote",
         options,
         Box::new(move |cc| {
@@ -129,5 +155,10 @@ fn main() -> eframe::Result {
             let state = state::AppState::new(store, cc.egui_ctx.clone(), auto_connect);
             Ok(Box::new(ui::RemoteApp::new(state, rs)) as Box<dyn eframe::App>)
         }),
-    )
+    );
+    if let Err(e) = &r {
+        log!("remote: window failed: {e}");
+        error_box(&format!("화면을 시작할 수 없습니다.\n\n{e}"));
+    }
+    r
 }

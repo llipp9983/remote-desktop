@@ -21,7 +21,7 @@ async-trait.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 egui-wgpu = "0.38"
 bytemuck = "1"
-windows = { version = "0.101", features = ["Win32_UI_HiDpi", "Win32_Foundation"] }
+windows = { version = "0.101", features = ["Win32_UI_HiDpi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 embed-resource = "3"

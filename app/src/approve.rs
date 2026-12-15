@@ -27,6 +27,8 @@ impl link::Approver for UiApprover {
         let (reply, rx) = oneshot::channel();
         let req = ApprovalRequest {
             name: peer_name.to_string(),
+            peer_id,
+            replaces: false, // filled in by the UI thread from the store
             deadline: Instant::now() + link::APPROVAL_TIMEOUT,
             reply,
         };

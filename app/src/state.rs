@@ -2,12 +2,14 @@
 //! it spawns work on the tokio runtime and receives results as [`AppEvent`]s
 //! (drained once per UI pass in [`AppState::poll`]).
 use crate::approve::UiApprover;
+use crate::hosts::{Admit, HostRegistry};
 use crate::log;
 use eframe::egui;
 use link::{ConnectError, Link, LinkConfig};
 use pairing::{Peer, Store};
+use proto::ByeReason;
 use proto::DeviceCode;
-use session::{CancellationToken, DesktopSource, FrameSource, ViewerSession};
+use session::{DesktopSource, FrameSource, HostStop, ViewerSession};
 use signal::{default_brokers, MqttSignal, Signal};
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
@@ -28,15 +30,11 @@ const HOST_KBPS: u32 = 20_000;
 /// A first-registration request waiting for the user's answer.
 pub struct ApprovalRequest {
     pub name: String,
+    pub peer_id: Uuid,
+    /// The device id is already registered (approving replaces that entry).
+    pub replaces: bool,
     pub deadline: Instant,
     pub reply: oneshot::Sender<bool>,
-}
-
-/// Someone is controlling this PC.
-pub struct HostSessionInfo {
-    pub id: u64,
-    pub name: String,
-    pub stop: CancellationToken,
 }
 
 /// A connection attempt in progress (code or saved peer).
@@ -73,10 +71,8 @@ pub enum AppEvent {
     },
     SignalError(String),
     Approval(ApprovalRequest),
-    HostStarted(HostSessionInfo),
-    HostEnded {
-        id: u64,
-    },
+    /// A host session started or ended (the banner reads [`AppState::hosts`]).
+    HostsChanged,
     WaitingApproval {
         attempt: u64,
     },
@@ -102,7 +98,8 @@ pub struct AppState {
     code_changed: mpsc::UnboundedSender<()>,
     probe_now: Arc<Notify>,
     pub approvals: VecDeque<ApprovalRequest>,
-    pub host_sessions: Vec<HostSessionInfo>,
+    /// Sessions in which someone controls this PC (shared with the network task).
+    pub hosts: Arc<Mutex<HostRegistry>>,
     pub connecting: Option<Connecting>,
     pub connect_error: Option<String>,
     pub online: HashMap<Uuid, bool>,
@@ -111,7 +108,6 @@ pub struct AppState {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     auto_connect: Option<AutoConnect>,
     next_id: u64,
-    shutting_down: bool,
 }
 
 fn send(tx: &Sender<AppEvent>, ctx: &egui::Context, ev: AppEvent) {
@@ -131,8 +127,10 @@ impl AppState {
         let (tx, rx) = std::sync::mpsc::channel();
         let (code_changed, code_rx) = mpsc::unbounded_channel();
         let probe_now = Arc::new(Notify::new());
+        let hosts = Arc::new(Mutex::new(HostRegistry::default()));
         rt.spawn(net_main(
             store.clone(),
+            hosts.clone(),
             tx.clone(),
             ctx.clone(),
             code_rx,
@@ -149,14 +147,13 @@ impl AppState {
             code_changed,
             probe_now,
             approvals: VecDeque::new(),
-            host_sessions: Vec::new(),
+            hosts,
             connecting: None,
             connect_error: None,
             online: HashMap::new(),
             new_sessions: Vec::new(),
             auto_connect,
             next_id: 1,
-            shutting_down: false,
         }
     }
 
@@ -185,7 +182,7 @@ impl AppState {
                     #[cfg(debug_assertions)]
                     match self.auto_connect.take() {
                         Some(AutoConnect::Code(code)) => {
-                            log!("viewer: --connect {}", code.display());
+                            log!("viewer: --connect (code given)");
                             self.connect_code(code);
                         }
                         Some(AutoConnect::Saved) => {
@@ -205,17 +202,17 @@ impl AppState {
                     log!("net: signaling unavailable: {e}");
                     self.net_error = Some(e);
                 }
-                AppEvent::Approval(req) => {
+                AppEvent::Approval(mut req) => {
+                    req.replaces = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .find_trusted(&req.peer_id)
+                        .is_some();
                     self.approvals.push_back(req);
                     new_approval = true;
                 }
-                AppEvent::HostStarted(info) => {
-                    if self.shutting_down {
-                        info.stop.cancel(); // started while the app is exiting
-                    }
-                    self.host_sessions.push(info);
-                }
-                AppEvent::HostEnded { id } => self.host_sessions.retain(|h| h.id != id),
+                AppEvent::HostsChanged => {}
                 AppEvent::WaitingApproval { attempt } => {
                     if let Some(c) = self.connecting.as_mut().filter(|c| c.attempt == attempt) {
                         c.waiting_approval = true;
@@ -384,21 +381,26 @@ impl AppState {
         self.online.remove(id);
     }
 
+    /// The device can no longer connect, and its live sessions end at once.
     pub fn remove_trusted(&mut self, id: &Uuid) {
-        if let Err(e) = self.store.lock().unwrap().remove_trusted(id) {
-            log!("store: remove trusted: {e}");
+        match crate::hosts::remove_trusted(&self.store, &self.hosts, id) {
+            Ok(0) => log!("host: removed trusted device {id}"),
+            Ok(n) => log!("host: removed trusted device {id}; ended {n} live session(s)"),
+            Err(e) => log!("store: remove trusted: {e}"),
         }
+    }
+
+    /// (id, viewer name) of every session controlling this PC.
+    pub fn host_sessions(&self) -> Vec<(u64, String)> {
+        self.hosts.lock().unwrap().list()
     }
 
     /// App exit: ends host sessions (they say `Bye`) and gives them, and any viewer
     /// sessions just closed, a moment to deliver it before the runtime is dropped.
     pub fn shutdown(&mut self, viewers_closed: bool) {
-        self.shutting_down = true;
-        for h in &self.host_sessions {
-            h.stop.cancel();
-        }
+        self.hosts.lock().unwrap().close();
         let until = Instant::now() + Duration::from_millis(1500);
-        while !self.host_sessions.is_empty() && Instant::now() < until {
+        while !self.hosts.lock().unwrap().is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
             self.poll();
         }
@@ -408,30 +410,24 @@ impl AppState {
     }
 
     pub fn disconnect_host(&mut self, id: u64) {
-        if let Some(h) = self.host_sessions.iter().find(|h| h.id == id) {
-            h.stop.cancel();
-        }
+        self.hosts.lock().unwrap().stop(id);
     }
 }
 
 type ConnectFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Link, ConnectError>> + Send>>;
 
-/// Startup: resolve STUN (blocking DNS, off the async workers), connect to the
-/// MQTT brokers (retrying), then host forever and probe peers every 10 s.
+/// Startup: connect to the MQTT brokers (retrying), then host forever and probe
+/// peers every 10 s. STUN names are resolved per session by `link`.
 async fn net_main(
     store: Arc<Mutex<Store>>,
+    hosts: Arc<Mutex<HostRegistry>>,
     tx: Sender<AppEvent>,
     ctx: egui::Context,
     mut code_rx: mpsc::UnboundedReceiver<()>,
     probe_now: Arc<Notify>,
 ) {
-    let cfg = tokio::task::spawn_blocking(LinkConfig::default)
-        .await
-        .unwrap_or_else(|_| LinkConfig {
-            stun_servers: Vec::new(),
-            connect_timeout: Duration::from_secs(10),
-        });
+    let cfg = LinkConfig::default();
     let signal: Arc<dyn Signal> = loop {
         match MqttSignal::connect(&default_brokers()).await {
             Ok(s) => break s,
@@ -462,18 +458,11 @@ async fn net_main(
         ctx: ctx.clone(),
     });
     let mut host = link::host_listen(store.clone(), signal, approver, cfg).await;
-    {
-        let s = store.lock().unwrap();
-        log!("host: listening, code {}", s.identity().code.display());
-    }
-    let mut next_host_id = 0u64;
+    log!("host: listening");
     loop {
         tokio::select! {
             l = host.incoming().recv() => match l {
-                Some(l) => {
-                    next_host_id += 1;
-                    tokio::spawn(host_session(l, next_host_id, tx.clone(), ctx.clone()));
-                }
+                Some(l) => admit_host_session(l, &store, &hosts, &tx, &ctx),
                 None => return,
             },
             c = code_rx.recv() => match c {
@@ -484,10 +473,65 @@ async fn net_main(
     }
 }
 
-/// One incoming connection: capture display 0 and inject the viewer's input
+/// Decides whether an incoming connection gets a session: the device must still be
+/// trusted (it may have been removed while connecting), one session per device (a
+/// reconnect replaces the old one), at most [`crate::hosts::MAX_HOST_SESSIONS`].
+fn admit_host_session(
+    link: Link,
+    store: &Mutex<Store>,
+    hosts: &Arc<Mutex<HostRegistry>>,
+    tx: &Sender<AppEvent>,
+    ctx: &egui::Context,
+) {
+    let (peer, name) = (link.peer_id, link.peer_name.clone());
+    if store.lock().unwrap().find_trusted(&peer).is_none() {
+        log!("host: '{name}' ({peer}) is no longer trusted; refused");
+        tokio::spawn(session::reject(link, ByeReason::NotTrusted));
+        return;
+    }
+    let admitted = hosts.lock().unwrap().admit(peer, &name);
+    match admitted {
+        Admit::Accepted { id, stop } => {
+            send(tx, ctx, AppEvent::HostsChanged);
+            tokio::spawn(host_session(
+                link,
+                id,
+                stop,
+                hosts.clone(),
+                tx.clone(),
+                ctx.clone(),
+            ));
+        }
+        Admit::Full => {
+            log!(
+                "host: '{name}' ({peer}) refused: already {} viewers",
+                crate::hosts::MAX_HOST_SESSIONS
+            );
+            tokio::spawn(session::reject(link, ByeReason::Error));
+        }
+        Admit::Closed => {
+            tokio::spawn(session::reject(link, ByeReason::User));
+        }
+    }
+}
+
+/// One admitted connection: capture display 0 and inject the viewer's input
 /// until either side ends it.
-async fn host_session(link: Link, id: u64, tx: Sender<AppEvent>, ctx: egui::Context) {
+async fn host_session(
+    link: Link,
+    id: u64,
+    stop: HostStop,
+    hosts: Arc<Mutex<HostRegistry>>,
+    tx: Sender<AppEvent>,
+    ctx: egui::Context,
+) {
     log!("host: '{}' ({}) connected", link.peer_name, link.peer_id);
+    host_session_inner(link, stop).await;
+    hosts.lock().unwrap().finish(id);
+    send(&tx, &ctx, AppEvent::HostsChanged);
+}
+
+async fn host_session_inner(link: Link, stop: HostStop) {
     let src = tokio::task::spawn_blocking(|| DesktopSource::new(0, HOST_FPS, HOST_KBPS)).await;
     let src = match src {
         Ok(Ok(s)) => s,
@@ -511,23 +555,15 @@ async fn host_session(link: Link, id: u64, tx: Sender<AppEvent>, ctx: egui::Cont
         h: src.size().1 as i32,
     });
     let injector = input::Injector::new(rect);
-    let stop = CancellationToken::new();
     let name = link.peer_name.clone();
-    send(
-        &tx,
-        &ctx,
-        AppEvent::HostStarted(HostSessionInfo {
-            id,
-            name: name.clone(),
-            stop: stop.clone(),
-        }),
-    );
-    let r = session::run_host(link, Box::new(src), Box::new(injector), stop).await;
+    let r = session::run_host(link, Box::new(src), Box::new(injector), stop.clone()).await;
     match r {
+        Ok(()) if stop.reason() == Some(ByeReason::NotTrusted) => {
+            log!("host: session with '{name}' ended (device removed)")
+        }
         Ok(()) => log!("host: session with '{name}' ended"),
         Err(e) => log!("host: session with '{name}' failed: {e}"),
     }
-    send(&tx, &ctx, AppEvent::HostEnded { id });
 }
 
 async fn probe_loop(

@@ -73,9 +73,14 @@ impl HostStop {
         self.token.cancelled().await
     }
 
-    /// The reason given to `cancel_with` (`User` if cancelled through the token).
-    fn reason(&self) -> ByeReason {
-        self.reason.lock().unwrap().unwrap_or(ByeReason::User)
+    /// The reason given to `cancel`/`cancel_with`, if any (cancelling through the
+    /// token alone means `User`).
+    pub fn reason(&self) -> Option<ByeReason> {
+        *self.reason.lock().unwrap()
+    }
+
+    fn bye_reason(&self) -> ByeReason {
+        self.reason().unwrap_or(ByeReason::User)
     }
 }
 
@@ -388,7 +393,7 @@ pub async fn run_host_filtered(
     let (mut send, mut recv) = tokio::select! {
         r = hello => r.map_err(|_| SessionError::Connection("viewer sent no Hello".into()))??,
         _ = stop.cancelled() => {
-            conn.close(close_code(Some(stop.reason()), true).into(), b"bye");
+            conn.close(close_code(Some(stop.bye_reason()), true).into(), b"bye");
             guard.sink.release_all();
             guard.finish().await;
             return Ok(());
@@ -435,7 +440,7 @@ pub async fn run_host_filtered(
     // `Some(reason)` = we end the session and tell the viewer why.
     let (result, bye): (Result<()>, Option<ByeReason>) = loop {
         tokio::select! {
-            _ = stop.cancelled() => break (Ok(()), Some(stop.reason())),
+            _ = stop.cancelled() => break (Ok(()), Some(stop.bye_reason())),
             ev = ev_rx.recv() => match ev {
                 Some(HostEvent::Frame(f)) => {
                     if !gate.admit(f.keyframe) {

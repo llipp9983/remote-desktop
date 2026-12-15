@@ -15,11 +15,26 @@ pub struct HomeUi {
     confirm_regen: bool,
     rename: Option<(Uuid, String)>,
     delete_peer: Option<(Uuid, String)>,
+    delete_trusted: Option<(Uuid, String)>,
     copied_at: Option<Instant>,
 }
 
-pub fn approval_text(name: &str) -> String {
-    format!("'{name}'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다.")
+pub const REMOVE_TRUSTED_WARNING: &str =
+    "이 기기는 더 이상 이 컴퓨터에 접속할 수 없습니다. 삭제할까요?";
+pub const REPLACES_WARNING: &str = "이미 등록된 기기를 대체합니다.";
+
+/// First-registration request. `name` comes from the other device (link has already
+/// stripped control characters and capped it); `replaces` = that device id is
+/// already registered here.
+pub fn approval_text(name: &str, replaces: bool) -> String {
+    let mut t = format!(
+        "새 기기 '{name}'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다."
+    );
+    if replaces {
+        t.push('\n');
+        t.push_str(REPLACES_WARNING);
+    }
+    t
 }
 
 impl HomeUi {
@@ -45,20 +60,17 @@ impl HomeUi {
 
     fn banner(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
         let mut stop = None;
-        for h in &st.host_sessions {
+        for (id, name) in st.host_sessions() {
             egui::Frame::group(ui.style())
                 .fill(egui::Color32::from_rgb(255, 244, 214))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "지금 '{}'이(가) 이 컴퓨터에 접속 중",
-                                h.name
-                            ))
-                            .color(egui::Color32::from_rgb(90, 60, 0)),
+                            egui::RichText::new(format!("지금 '{name}'이(가) 이 컴퓨터에 접속 중"))
+                                .color(egui::Color32::from_rgb(90, 60, 0)),
                         );
                         if ui.button("끊기").clicked() {
-                            stop = Some(h.id);
+                            stop = Some(id);
                         }
                     });
                 });
@@ -199,7 +211,6 @@ impl HomeUi {
 
     fn trusted_list(&mut self, ui: &mut egui::Ui, st: &mut AppState) {
         let trusted = st.store.lock().unwrap().trusted().to_vec();
-        let mut remove = None;
         egui::CollapsingHeader::new(format!(
             "이 컴퓨터를 조작할 수 있는 기기 ({})",
             trusted.len()
@@ -213,14 +224,11 @@ impl HomeUi {
                 ui.horizontal(|ui| {
                     ui.label(&t.name);
                     if ui.small_button("삭제").clicked() {
-                        remove = Some(t.device_id);
+                        self.delete_trusted = Some((t.device_id, t.name.clone()));
                     }
                 });
             }
         });
-        if let Some(id) = remove {
-            st.remove_trusted(&id);
-        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, st: &mut AppState) {
@@ -293,6 +301,28 @@ impl HomeUi {
             }
         }
 
+        if let Some((id, name)) = self.delete_trusted.clone() {
+            let mut close = false;
+            egui::Modal::new(egui::Id::unique("delete-trusted")).show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                ui.label(egui::RichText::new(&name).strong());
+                ui.label(REMOVE_TRUSTED_WARNING);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("삭제").clicked() {
+                        st.remove_trusted(&id);
+                        close = true;
+                    }
+                    if ui.button("취소").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.delete_trusted = None;
+            }
+        }
+
         // One-time approval (first registration), 60 s countdown.
         if let Some(req) = st.approvals.front() {
             let left = req
@@ -300,7 +330,7 @@ impl HomeUi {
                 .saturating_duration_since(Instant::now())
                 .as_secs_f32()
                 .ceil() as u32;
-            let text = approval_text(&req.name);
+            let text = approval_text(&req.name, req.replaces);
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("approve")).show(ctx, |ui| {
                 ui.set_max_width(380.0);
@@ -334,8 +364,12 @@ mod tests {
     #[test]
     fn approval_text_is_verbatim() {
         assert_eq!(
-            approval_text("거실 PC"),
-            "'거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다."
+            approval_text("거실 PC", false),
+            "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다."
+        );
+        assert_eq!(
+            approval_text("거실 PC", true),
+            "새 기기 '거실 PC'이(가) 이 컴퓨터를 원격 조작하려고 합니다. 허용하면 앞으로는 묻지 않고 바로 접속됩니다.\n이미 등록된 기기를 대체합니다."
         );
     }
 }
