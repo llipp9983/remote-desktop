@@ -27,6 +27,10 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`: not started by the SCM.
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
+/// Service-specific exit code: the machine data folder could not be secured.
+const EXIT_DATA_DIR: u32 = 1;
+/// Service-specific exit code: the job object for the agent could not be made.
+const EXIT_JOB: u32 = 2;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -62,29 +66,37 @@ pub fn run() -> i32 {
 /// a user would be moved aside only after the service had logged into it. The
 /// agent's later `secure_dir` then finds a trusted owner and only reapplies the
 /// same DACL, so nothing is moved while `service.log` is open.
-fn init_log() {
+///
+/// A folder that cannot be secured is fatal: the agent would refuse it too
+/// (`agent::run` exits 1), and nothing could be logged there. The service then
+/// stops at once with [`EXIT_DATA_DIR`] as its service-specific exit code, which
+/// the SCM records in the System event log (event 7024) — the one persistent
+/// place left, since logging anywhere else would mean a folder without the
+/// machine ACL.
+fn init_log() -> Result<(), String> {
     let (dir, overridden) = datadir::machine_data_dir();
     if overridden {
-        return; // opened in `run`
+        return Ok(()); // opened in `run`
     }
-    let secured = datadir::secure_dir(&dir);
-    if secured.is_ok() {
-        crate::logfile::init(&dir, "service.log");
-    }
-    match secured {
-        Ok(Some(aside)) => log!(
-            "service: data folder had an untrusted owner; moved aside to {}",
-            aside.display()
-        ),
-        Ok(None) => {}
-        Err(e) => log!("service: cannot secure {}: {e}", dir.display()),
+    match datadir::secure_dir(&dir) {
+        Ok(aside) => {
+            crate::logfile::init(&dir, "service.log");
+            if let Some(aside) = aside {
+                log!(
+                    "service: data folder had an untrusted owner; moved aside to {}",
+                    aside.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("cannot secure {}: {e}", dir.display())),
     }
 }
 
 fn service_main(_args: Vec<OsString>) {
-    init_log();
+    let setup = init_log();
     log!("service: started");
-    if let Err(e) = serve() {
+    if let Err(e) = serve(setup) {
         log!("service: {e}");
     }
     log!("service: stopped");
@@ -131,7 +143,18 @@ struct Running {
     generation: u64,
 }
 
-fn serve() -> windows_service::Result<()> {
+/// Reports `Stopped` with a service-specific exit code (start-up failure).
+fn stop_failed(
+    scm: &service_control_handler::ServiceStatusHandle,
+    code: u32,
+) -> windows_service::Result<()> {
+    scm.set_service_status(ServiceStatus {
+        exit_code: ServiceExitCode::ServiceSpecific(code),
+        ..status(ServiceState::Stopped, Duration::ZERO)
+    })
+}
+
+fn serve(setup: Result<(), String>) -> windows_service::Result<()> {
     let (tx, rx) = mpsc::channel::<Event>();
     let handler = {
         let tx = tx.clone();
@@ -153,6 +176,19 @@ fn serve() -> windows_service::Result<()> {
         }
     };
     let scm = service_control_handler::register(control::SERVICE_NAME, handler)?;
+    if let Err(e) = setup {
+        log!("service: {e}; stopping (exit code {EXIT_DATA_DIR})");
+        return stop_failed(&scm, EXIT_DATA_DIR);
+    }
+    // Held until this function returns, i.e. after the last agent was stopped
+    // (with its full grace); see `spawn::Job`.
+    let job = match spawn::Job::new() {
+        Ok(j) => j,
+        Err(e) => {
+            log!("service: job object: {e}; stopping (exit code {EXIT_JOB})");
+            return stop_failed(&scm, EXIT_JOB);
+        }
+    };
     scm.set_service_status(status(ServiceState::Running, Duration::ZERO))?;
 
     let mut sup = Supervisor::new();
@@ -201,7 +237,7 @@ fn serve() -> windows_service::Result<()> {
         match cmd {
             Cmd::Start(session) => {
                 generation += 1;
-                match spawn::start_agent(session) {
+                match spawn::start_agent(session, &job) {
                     Ok(agent) => {
                         log!("service: agent started in session {session}");
                         let tx = tx.clone();
@@ -246,5 +282,6 @@ fn serve() -> windows_service::Result<()> {
         let _ = spawn::stop_agent(r.agent, grace);
     }
     scm.set_service_status(status(ServiceState::Stopped, Duration::ZERO))?;
+    drop(job);
     Ok(())
 }

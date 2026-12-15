@@ -16,13 +16,17 @@ use windows::Win32::Security::{
     TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::JobObjects::{
+    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, SetEvent,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
+    CreateEventW, CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
+    GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
+    SetEvent, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW,
 };
 
 /// Exit code given to an agent that ignored the stop event.
@@ -114,11 +118,135 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// A job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, created once per
+/// service process (not inheritable). Every agent is started inside it. The
+/// service holds the only handle, so when the service process dies for any
+/// reason (crash, `taskkill /F`, failure-recovery restart) the system closes
+/// it and kills the agent: no orphan keeps holding the pipe while every UI
+/// refuses it (its parent would be a dead service). A normal stop never closes
+/// the job before [`stop_agent`] has returned.
+pub struct Job(HANDLE);
+
+impl Job {
+    pub fn new() -> windows::core::Result<Job> {
+        unsafe {
+            let job = Job(CreateJobObjectW(None, None)?);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+            Ok(job)
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// One process start: [`start_agent`] (with the session token) and the tests
+/// (without one) share this path.
+struct Launch<'a> {
+    /// `None`: `CreateProcessW` with the caller's own token.
+    token: Option<HANDLE>,
+    exe: &'a std::path::Path,
+    /// Appended to the quoted exe path.
+    args: &'a str,
+    /// The only handles the child inherits (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+    inherit: &'a [HANDLE],
+    env: Option<*const core::ffi::c_void>,
+    desktop: Option<&'a str>,
+    /// Joined at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), so the child never
+    /// runs outside it.
+    job: &'a Job,
+}
+
+/// Creates the process; returns its handle (the thread handle is closed).
+fn launch(l: &Launch) -> windows::core::Result<HANDLE> {
+    unsafe {
+        let mut attrs = AttrList::new(if l.inherit.is_empty() { 1 } else { 2 })?;
+        let jobs = [l.job.0];
+        UpdateProcThreadAttribute(
+            attrs.ptr(),
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            Some(jobs.as_ptr().cast()),
+            std::mem::size_of_val(&jobs),
+            None,
+            None,
+        )?;
+        if !l.inherit.is_empty() {
+            UpdateProcThreadAttribute(
+                attrs.ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(l.inherit.as_ptr().cast()),
+                std::mem::size_of_val(l.inherit),
+                None,
+                None,
+            )?;
+        }
+        let app = HSTRING::from(l.exe.as_os_str());
+        let mut cmd = wide(&format!("\"{}\" {}", l.exe.display(), l.args));
+        let mut desktop = l.desktop.map(wide);
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        if let Some(d) = desktop.as_mut() {
+            si.StartupInfo.lpDesktop = PWSTR(d.as_mut_ptr());
+        }
+        si.lpAttributeList = attrs.ptr();
+        let mut flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+        if l.env.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let inherit = !l.inherit.is_empty();
+        let mut pi = PROCESS_INFORMATION::default();
+        match l.token {
+            // The service process is the agent's parent: see the module doc (trust model).
+            Some(token) => CreateProcessAsUserW(
+                Some(token),
+                &app,
+                Some(PWSTR(cmd.as_mut_ptr())),
+                None,
+                None,
+                inherit,
+                flags,
+                l.env,
+                None,
+                &si.StartupInfo,
+                &mut pi,
+            )?,
+            None => CreateProcessW(
+                &app,
+                Some(PWSTR(cmd.as_mut_ptr())),
+                None,
+                None,
+                inherit,
+                flags,
+                l.env,
+                None,
+                &si.StartupInfo,
+                &mut pi,
+            )?,
+        }
+        let _ = CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    }
+}
+
 /// Starts `"<this exe>" --agent --stop-handle <n>` in `session` as LocalSystem on
-/// `winsta0\default`. `<n>` is an unnamed manual-reset event, inherited by the
-/// agent only (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): no other inheritable handle
-/// of the service leaks into it.
-pub fn start_agent(session: u32) -> windows::core::Result<Agent> {
+/// `winsta0\default`, inside `job`. `<n>` is an unnamed manual-reset event,
+/// inherited by the agent only (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): no other
+/// inheritable handle of the service leaks into it.
+pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
     let exe = std::env::current_exe().map_err(windows::core::Error::from)?;
     unsafe {
         let mut own = HANDLE::default();
@@ -166,47 +294,18 @@ pub fn start_agent(session: u32) -> windows::core::Result<Agent> {
         CreateEnvironmentBlock(&mut env, Some(token.0), false)?;
         let env = EnvBlock(env);
 
-        let mut attrs = AttrList::new(1)?;
-        let inherited = [event.0];
-        UpdateProcThreadAttribute(
-            attrs.ptr(),
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            Some(inherited.as_ptr().cast()),
-            std::mem::size_of_val(&inherited),
-            None,
-            None,
-        )?;
-
-        let app = HSTRING::from(exe.as_os_str());
-        let mut cmd = wide(&format!(
-            "\"{}\" --agent --stop-handle {}",
-            exe.display(),
-            event.0 .0 as isize
-        ));
-        let mut desktop = wide("winsta0\\default");
-        let mut si = STARTUPINFOEXW::default();
-        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        si.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
-        si.lpAttributeList = attrs.ptr();
-        let mut pi = PROCESS_INFORMATION::default();
-        // The service process is the agent's parent: see the module doc (trust model).
-        CreateProcessAsUserW(
-            Some(token.0),
-            &app,
-            Some(PWSTR(cmd.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-            Some(env.0),
-            None,
-            &si.StartupInfo,
-            &mut pi,
-        )?;
-        let _ = CloseHandle(pi.hThread);
+        let args = format!("--agent --stop-handle {}", event.0 .0 as isize);
+        let process = launch(&Launch {
+            token: Some(token.0),
+            exe: &exe,
+            args: &args,
+            inherit: &[event.0],
+            env: Some(env.0),
+            desktop: Some("winsta0\\default"),
+            job,
+        })?;
         Ok(Agent {
-            process: pi.hProcess,
+            process,
             stop_event: event.release(),
             session,
         })
@@ -338,10 +437,64 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// `PING.EXE -n 30 127.0.0.1` started by [`launch`] into `job` (no token, no
+    /// inherited handles): the same attribute-list path as the agent.
+    fn ping_in(job: &Job) -> HANDLE {
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let exe = std::path::PathBuf::from(sys).join(r"System32\PING.EXE");
+        launch(&Launch {
+            token: None,
+            exe: &exe,
+            args: "-n 30 127.0.0.1",
+            inherit: &[],
+            env: None,
+            desktop: None,
+            job,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn closing_the_job_kills_its_processes() {
+        let job = Job::new().unwrap();
+        let process = Owned(ping_in(&job));
+        assert_ne!(
+            unsafe { WaitForSingleObject(process.0, 300) },
+            WAIT_OBJECT_0,
+            "ping ended on its own"
+        );
+        drop(job); // what the system does when the service process dies
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.0, 2000) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
+    fn a_held_job_does_not_kill_during_the_grace() {
+        let job = Job::new().unwrap();
+        let process = ping_in(&job);
+        let stop_event = unsafe { CreateEventW(None, true, false, None).unwrap() };
+        let agent = Agent {
+            process,
+            stop_event,
+            session: 1,
+        };
+        let started = std::time::Instant::now();
+        // Ping ignores the event: it lives through the whole grace, then is killed.
+        assert_eq!(
+            stop_agent(agent, Duration::from_millis(500)),
+            Some(KILLED_EXIT_CODE)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        drop(job);
+    }
+
     #[test]
     fn unprivileged_start_fails_cleanly() {
         // Tests never run as LocalSystem: without SeTcbPrivilege, setting the
         // token's session fails, and every handle opened so far is closed.
-        assert!(start_agent(1).is_err());
+        let job = Job::new().unwrap();
+        assert!(start_agent(1, &job).is_err());
     }
 }
