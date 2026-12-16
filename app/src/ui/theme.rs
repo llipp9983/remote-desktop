@@ -266,3 +266,25 @@ fn speaker(p: &egui::Painter, c: egui::Pos2, muted: bool, colour: Color32) {
 pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.global_style()).inner_margin(Margin::same(22))
 }
+
+/// A pushpin toggle: upright and blue when on, tilted and grey when off.
+pub fn pin_toggle(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 6.0, ACCENT_TINT);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 6.0, egui::Color32::from_black_alpha(14));
+    }
+    let colour = if on { ACCENT } else { MUTED };
+    let c = rect.center();
+    // Drawn upright around the centre, then turned 45 degrees when off.
+    let (sin, cos) = if on { (0.0f32, 1.0f32) } else { (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2) };
+    let at = |x: f32, y: f32| c + egui::vec2(x * cos - y * sin, x * sin + y * cos);
+    let head = vec![at(-3.5, -7.0), at(3.5, -7.0), at(3.0, -1.5), at(5.5, 1.5), at(-5.5, 1.5), at(-3.0, -1.5)];
+    p.add(egui::Shape::convex_polygon(head, colour, egui::Stroke::NONE));
+    p.line_segment([at(0.0, 1.5), at(0.0, 7.5)], egui::Stroke::new(1.6, colour));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "상단 메뉴 고정"));
+    resp
+}

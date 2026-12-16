@@ -16,8 +16,11 @@ const DONE: Color32 = Color32::from_rgb(0x1F, 0x9D, 0x61);
 const PENDING: Color32 = Color32::from_rgb(0xC5, 0xCA, 0xD2);
 const DANGER: Color32 = Color32::from_rgb(0xC2, 0x3A, 0x32);
 
-const WORDMARK: &[u8] = include_bytes!("../../app/assets/wordmark.rgba");
-const WORDMARK_SIZE: &str = include_str!("../../app/assets/wordmark.txt");
+const LOGO128: &[u8] = include_bytes!("../../app/assets/logo128.rgba");
+/// The ONVIA navy of the wordmark, and the left column's tint.
+const NAVY: Color32 = Color32::from_rgb(0x00, 0x1C, 0x5B);
+const BRAND_BG: Color32 = Color32::from_rgb(0xE8, 0xEF, 0xFC);
+const BRAND_WIDTH: f32 = 176.0;
 const ICON64: &[u8] = include_bytes!("../../app/assets/icon64.rgba");
 
 pub const INSTALL_STEPS: [&str; 4] = [
@@ -78,7 +81,7 @@ struct App {
     dir_error: Option<String>,
     delete_data: bool,
     launch_after: bool,
-    wordmark: Option<(egui::TextureHandle, egui::Vec2)>,
+    logo: Option<egui::TextureHandle>,
     started: Instant,
     close_at: Option<Instant>,
 }
@@ -94,7 +97,7 @@ pub fn run(mode: Mode, version: &str, actions: Arc<dyn Actions>) -> Result<(), S
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_icon(Arc::new(icon))
-            .with_inner_size([560.0, 440.0])
+            .with_inner_size([660.0, 440.0])
             .with_resizable(false)
             .with_maximize_button(false),
         ..Default::default()
@@ -122,7 +125,7 @@ pub fn run(mode: Mode, version: &str, actions: Arc<dyn Actions>) -> Result<(), S
                 dir_error: None,
                 delete_data: false,
                 launch_after: true,
-                wordmark: None,
+                logo: None,
                 started: Instant::now(),
                 close_at: None,
             };
@@ -249,18 +252,33 @@ impl App {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        let (tex, size) = self
-            .wordmark
+    /// The left column: the ONVIA mark, name and version.
+    fn brand(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let tex = self
+            .logo
             .get_or_insert_with(|| {
-                let mut it = WORDMARK_SIZE.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(1));
-                let (w, h) = (it.next().unwrap_or(1), it.next().unwrap_or(1));
-                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], WORDMARK);
-                let tex = ui.ctx().load_texture("wordmark", img, egui::TextureOptions::LINEAR);
-                (tex, egui::vec2(w as f32, h as f32) / 2.0)
+                let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], LOGO128);
+                ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR)
             })
             .clone();
-        ui.add(egui::Image::new(&tex).fit_to_exact_size(size * 0.85));
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, BRAND_BG);
+        let mark = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 92.0), egui::vec2(88.0, 88.0));
+        p.image(tex.id(), mark, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        p.text(
+            egui::pos2(rect.center().x, mark.bottom() + 14.0),
+            egui::Align2::CENTER_TOP,
+            "ONVIA",
+            FontId::new(24.0, bold()),
+            NAVY,
+        );
+        p.text(
+            egui::pos2(rect.center().x, rect.bottom() - 22.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("버전 {}", self.version),
+            FontId::proportional(12.0),
+            MUTED,
+        );
     }
 
     fn title(ui: &mut egui::Ui, text: &str) {
@@ -275,7 +293,7 @@ impl App {
                 ui.add_space(10.0);
                 for line in [
                     "컴퓨터가 켜지면 자동으로 실행되어, 로그인 화면에서도 연결을 받습니다.",
-                    "로그인하면 화면 오른쪽 아래 알림 영역에 ONVIA 아이콘이 생깁니다.",
+                    "로그인하면 알림 영역에 ONVIA 아이콘이 생깁니다.",
                     "시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.",
                 ] {
                     bullet(ui, line);
@@ -454,10 +472,13 @@ impl eframe::App for App {
         self.poll(&ctx);
         #[cfg(debug_assertions)]
         shot(&ctx);
-        egui::Frame::new().fill(GROUND).inner_margin(Margin::symmetric(32, 26)).show(ui, |ui| {
+        let full = ui.max_rect();
+        let (left, right) = full.split_left_right_at_x(full.left() + BRAND_WIDTH);
+        self.brand(ui, left);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(right));
+        let ui = &mut ui;
+        egui::Frame::new().fill(GROUND).inner_margin(Margin::symmetric(32, 30)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            self.header(ui);
-            ui.add_space(20.0);
             let verb = match self.mode {
                 Mode::Install { .. } => "설치",
                 Mode::Update { .. } => "업데이트",

@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "remote-setup"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "embed-resource",

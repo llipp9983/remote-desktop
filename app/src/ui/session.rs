@@ -40,6 +40,8 @@ const FPS_CHOICES: [u32; 6] = [30, 60, 90, 120, 144, 240];
 static LAST_FPS: AtomicU32 = AtomicU32::new(60);
 static LAST_VOLUME: AtomicU32 = AtomicU32::new(crate::sound::DEFAULT_VOLUME);
 static LAST_MUTED: AtomicBool = AtomicBool::new(false);
+/// The top bar stays shown (pin on the bar's left); carries over to new sessions.
+static BAR_PINNED: AtomicBool = AtomicBool::new(false);
 
 /// Shortest time between two restarts of a keyboard hook process that ended.
 const HOOK_REINSTALL_GAP: Duration = Duration::from_secs(2);
@@ -903,7 +905,8 @@ impl Inner {
         let on_bar =
             hover.is_some_and(|p| self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)));
         let preview = cfg!(feature = "ui-preview") && std::env::var_os("REMOTE_UI_SHOT").is_some();
-        if ended.is_none() && !self.game && (in_zone || on_bar || self.menu_open || preview) {
+        let pinned = BAR_PINNED.load(Ordering::Relaxed);
+        if ended.is_none() && !self.game && (pinned || in_zone || on_bar || self.menu_open || preview) {
             self.bar_rect = Some(self.top_bar(&ctx, full));
         } else {
             self.bar_rect = None;
@@ -986,7 +989,7 @@ impl Inner {
         action
     }
 
-    /// The hover bar, in groups: [모니터 1|2] (two or more only) [전체화면]
+    /// The hover bar, in groups: [pin] | [모니터 1|2] (two or more only) [전체화면]
     /// [게임 모드] | [Ctrl+Alt+Del] [파일 보내기 ▾] | [화면 ▾] (화질, 프레임)
     /// [🔊 n%] | ms/fps [끊기]. Returns its rect.
     fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
@@ -1005,6 +1008,15 @@ impl Inner {
                             ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
                             let quiet = |t: &str| theme::ghost(egui::RichText::new(t.to_string()));
                             let mut open = false;
+
+                            let pinned = BAR_PINNED.load(Ordering::Relaxed);
+                            if theme::pin_toggle(ui, pinned)
+                                .on_hover_text(if pinned { "상단 메뉴 고정 풀기" } else { "상단 메뉴 고정" })
+                                .clicked()
+                            {
+                                BAR_PINNED.store(!pinned, Ordering::Relaxed);
+                            }
+                            ui.separator();
 
                             // View.
                             let monitors = self.session.as_ref().and_then(|s| s.monitors());
