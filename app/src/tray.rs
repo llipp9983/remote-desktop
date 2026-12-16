@@ -53,11 +53,32 @@ impl Tray {
         Some(Tray { hwnd, events })
     }
 
-    /// The balloon that says ONVIA keeps running here.
-    pub fn note_still_running(&self) {
+    /// The balloon that says ONVIA keeps running here. `hidden`: the icon is
+    /// behind the taskbar's ^ (the balloon says where, and how to keep it shown).
+    pub fn note_still_running(&self, hidden: bool) {
         unsafe {
-            let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_NOTE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_NOTE, WPARAM(hidden as usize), LPARAM(0));
         }
+    }
+
+    /// Whether Windows keeps the icon among the hidden icons (behind ^), as it
+    /// does with new icons by default. Only the person can move it out.
+    pub fn icon_hidden(&self) -> bool {
+        #[repr(C)]
+        struct Id {
+            size: u32,
+            hwnd: isize,
+            id: u32,
+            guid: windows::core::GUID,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn Shell_NotifyIconGetRect(id: *const Id, rect: *mut windows::Win32::Foundation::RECT) -> i32;
+        }
+        let id = Id { size: std::mem::size_of::<Id>() as u32, hwnd: self.hwnd, id: 1, guid: Default::default() };
+        let mut rect = Default::default();
+        // S_FALSE (1): the icon is in the overflow area; the rect is the ^ button.
+        unsafe { Shell_NotifyIconGetRect(&id, &mut rect) == 1 }
     }
 
     /// Takes the icon away now (before the process ends).
@@ -164,8 +185,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut d = data(hwnd);
             d.uFlags = NIF_INFO;
             d.dwInfoFlags = NIIF_INFO;
-            copy(&mut d.szInfoTitle, "ONVIA는 계속 실행 중입니다");
-            copy(&mut d.szInfo, "다른 컴퓨터에서 계속 연결할 수 있습니다. 알림 영역의 ONVIA 아이콘을 누르면 창이 다시 열립니다.");
+            copy(&mut d.szInfoTitle, "ONVIA는 알림 영역에서 계속 실행됩니다");
+            copy(
+                &mut d.szInfo,
+                if wp.0 != 0 {
+                    "작업 표시줄 오른쪽 아래 ^ 를 누르면 ONVIA 아이콘이 있습니다. 그 아이콘을 시계 옆으로 끌어 두면 항상 보입니다."
+                } else {
+                    "다른 컴퓨터에서 계속 연결할 수 있습니다. 시계 옆 ONVIA 아이콘을 누르면 창이 다시 열립니다."
+                },
+            );
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
             LRESULT(0)
         }

@@ -82,9 +82,13 @@ impl RemoteApp {
         if close && !self.quitting {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
-            if !self.tray_noted {
+            // Where the window went: once a run, and every time while Windows
+            // keeps the icon behind ^ (where it is easy to miss).
+            let hidden = tray.icon_hidden();
+            log!("ui: [X]: hidden in the tray (icon {})", if hidden { "behind ^" } else { "shown" });
+            if hidden || !self.tray_noted {
                 self.tray_noted = true;
-                tray.note_still_running();
+                tray.note_still_running(hidden);
             }
         }
     }
