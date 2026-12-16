@@ -28,6 +28,8 @@ enum Tab {
 #[derive(Default)]
 pub struct HomeUi {
     logo: Option<egui::TextureHandle>,
+    /// Since when service mode waits for the agent (for "not answering").
+    waiting_since: Option<Instant>,
     tab: Tab,
     code_input: String,
     confirm_regen: bool,
@@ -84,6 +86,8 @@ impl HomeUi {
                             self.connect_box(ui, st);
                         }
                         Tab::ThisPc => {
+                            self.status(ui, st, &view);
+                            ui.add_space(18.0);
                             self.my_code(ui, &view);
                             ui.add_space(22.0);
                             self.access(ui, st, &view);
@@ -98,7 +102,7 @@ impl HomeUi {
         if let Some(e) = &st.service_error {
             ui.label(egui::RichText::new(e).color(theme::DANGER));
             ui.add_space(6.0);
-        } else if view.service == Some(ServiceState::Connecting) {
+        } else if view.service == Some(ServiceState::Connecting) && self.tab != Tab::ThisPc {
             ui.label(theme::muted("원격 서비스에 연결하는 중…"));
             ui.add_space(6.0);
         }
@@ -174,6 +178,42 @@ impl HomeUi {
                     }
                 });
             });
+    }
+
+    /// Whether this PC takes connections at the sign-in and lock screens.
+    fn status(&mut self, ui: &mut egui::Ui, st: &AppState, view: &HostView) {
+        let waiting = view.service == Some(ServiceState::Connecting);
+        match (waiting, self.waiting_since) {
+            (true, None) => self.waiting_since = Some(Instant::now()),
+            (false, Some(_)) => self.waiting_since = None,
+            _ => {}
+        }
+        let waited = self.waiting_since.map_or(Duration::ZERO, |t| t.elapsed());
+        if waiting && waited < SERVICE_SILENT_AFTER {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        let (level, title, note) = service_status(view.service, st.service_error.as_deref(), waited);
+        let dot = match level {
+            Level::Good => theme::LIVE,
+            Level::Partial => egui::Color32::from_rgb(0xD9, 0x8E, 0x04),
+            Level::Bad => theme::DANGER,
+        };
+        theme::list_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.5, dot);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(egui::RichText::new(title).family(theme::bold()));
+                            ui.add(egui::Label::new(theme::muted(note).small()).wrap());
+                        });
+                    });
+                });
+        });
     }
 
     fn my_code(&mut self, ui: &mut egui::Ui, view: &HostView) {
@@ -503,6 +543,43 @@ impl HomeUi {
     }
 }
 
+/// After this long waiting for the agent, service mode reads as "not answering".
+const SERVICE_SILENT_AFTER: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// Takes connections at the sign-in and lock screens too.
+    Good,
+    /// Takes connections only while someone is signed in (or not yet known).
+    Partial,
+    /// Takes no connections now.
+    Bad,
+}
+
+/// The [이 컴퓨터] status: (level, title, note). `service`: `None` = portable;
+/// `error`: the UI's service error, if any; `waited`: how long service mode
+/// has waited for the agent.
+fn service_status(service: Option<ServiceState>, error: Option<&str>, waited: Duration) -> (Level, &str, &str) {
+    const REINSTALL: &str = "계속 이러면 RemoteSetup.exe로 다시 설치하거나 PC를 다시 시작하세요.";
+    match (service, error) {
+        (_, Some(e)) => (Level::Bad, "원격 서비스에 문제가 있습니다", e),
+        (None, None) => (
+            Level::Partial,
+            "로그인한 동안에만 연결됩니다",
+            "로그인 화면·잠금 화면에서도 연결을 받으려면 RemoteSetup.exe로 설치하세요.",
+        ),
+        (Some(ServiceState::Connected), None) => (
+            Level::Good,
+            "로그인 화면에서도 연결됩니다",
+            "원격 서비스가 켜져 있습니다. PC가 켜지면 자동으로 시작되고, 잠금·로그인 화면에서도 연결을 받습니다.",
+        ),
+        (Some(ServiceState::Connecting), None) if waited < SERVICE_SILENT_AFTER => {
+            (Level::Partial, "원격 서비스를 확인하는 중…", "잠시만 기다리세요.")
+        }
+        (Some(ServiceState::Connecting), None) => (Level::Bad, "원격 서비스가 응답하지 않습니다", REINSTALL),
+    }
+}
+
 /// One list row: 16 px side margins, at least 48 px tall, content centred.
 fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
     egui::Frame::new()
@@ -520,6 +597,20 @@ fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::Inne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_says_whether_the_sign_in_screen_takes_connections() {
+        let s = |svc, err, secs| service_status(svc, err, Duration::from_secs(secs)).0;
+        assert_eq!(s(Some(ServiceState::Connected), None, 0), Level::Good);
+        assert_eq!(s(None, None, 0), Level::Partial);
+        assert_eq!(s(Some(ServiceState::Connecting), None, 3), Level::Partial);
+        assert_eq!(s(Some(ServiceState::Connecting), None, 20), Level::Bad);
+        assert_eq!(s(Some(ServiceState::Connected), Some("버전이 다릅니다"), 0), Level::Bad);
+        assert_eq!(
+            service_status(Some(ServiceState::Connected), Some("버전이 다릅니다"), Duration::ZERO).2,
+            "버전이 다릅니다"
+        );
+    }
 
     #[test]
     fn approval_text_is_verbatim() {

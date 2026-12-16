@@ -29,8 +29,6 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 /// Service-specific exit code: the machine data folder could not be secured.
 const EXIT_DATA_DIR: u32 = 1;
-/// Service-specific exit code: the job object for the agent could not be made.
-const EXIT_JOB: u32 = 2;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -181,15 +179,6 @@ fn serve(setup: Result<(), String>) -> windows_service::Result<()> {
         log!("service: {e}; stopping (exit code {EXIT_DATA_DIR})");
         return stop_failed(&scm, EXIT_DATA_DIR);
     }
-    // Held until this function returns, i.e. after the last agent was stopped
-    // (with its full grace); see `spawn::Job`.
-    let job = match spawn::Job::new() {
-        Ok(j) => j,
-        Err(e) => {
-            log!("service: job object: {e}; stopping (exit code {EXIT_JOB})");
-            return stop_failed(&scm, EXIT_JOB);
-        }
-    };
     scm.set_service_status(status(ServiceState::Running, Duration::ZERO))?;
 
     let mut sup = Supervisor::new();
@@ -238,7 +227,7 @@ fn serve(setup: Result<(), String>) -> windows_service::Result<()> {
         match cmd {
             Cmd::Start(session) => {
                 generation += 1;
-                match spawn::start_agent(session, &job) {
+                match spawn::start_agent(session) {
                     Ok(agent) => {
                         log!("service: agent started in session {session}");
                         let tx = tx.clone();
@@ -289,6 +278,5 @@ fn serve(setup: Result<(), String>) -> windows_service::Result<()> {
         let _ = spawn::stop_agent(r.agent, grace);
     }
     scm.set_service_status(status(ServiceState::Stopped, Duration::ZERO))?;
-    drop(job);
     Ok(())
 }

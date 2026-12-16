@@ -42,6 +42,10 @@ pub struct Agent {
     /// from the service, not from a LocalSystem process in a user session.
     pub sas_event: HANDLE,
     pub session: u32,
+    /// This agent's own job (dropped last, after the handles above): Windows
+    /// keeps every process of a job in one session, so a job shared across
+    /// agents would refuse the agent of the next session (access denied).
+    _job: Job,
 }
 
 impl Drop for Agent {
@@ -122,13 +126,15 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// A job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, created once per
-/// service process (not inheritable). Every agent is started inside it. The
-/// service holds the only handle, so when the service process dies for any
-/// reason (crash, `taskkill /F`, failure-recovery restart) the system closes
-/// it and kills the agent: no orphan keeps holding the pipe while every UI
-/// refuses it (its parent would be a dead service). A normal stop never closes
-/// the job before [`stop_agent`] has returned.
+/// A job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (not inheritable).
+/// Each agent gets a new one ([`start_agent`]): all processes of a job must be
+/// in one session, and the next agent may run in another (sign-out makes a new
+/// sign-in session). The service holds the only handle (in [`Agent`]), so when
+/// the service process dies for any reason (crash, `taskkill /F`,
+/// failure-recovery restart) the system closes it and kills the agent: no
+/// orphan keeps holding the pipe while every UI refuses it (its parent would be
+/// a dead service). A normal stop never closes the job before [`stop_agent`]
+/// has returned.
 pub struct Job(HANDLE);
 
 // SAFETY: a job object handle is a kernel handle, usable from any thread; it
@@ -252,11 +258,12 @@ fn launch(l: &Launch) -> windows::core::Result<HANDLE> {
 }
 
 /// Starts `"<this exe>" --agent --stop-handle <n> --sas-handle <m>` in `session` as LocalSystem on
-/// `winsta0\default`, inside `job`. `<n>` is an unnamed manual-reset event (stop),
+/// `winsta0\default`, inside a new job of its own. `<n>` is an unnamed manual-reset event (stop),
 /// `<m>` an auto-reset one (Ctrl+Alt+Del, see [`on_sas`]); both inherited by the agent only (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): no other
 /// inheritable handle of the service leaks into it.
-pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
+pub fn start_agent(session: u32) -> windows::core::Result<Agent> {
     let exe = std::env::current_exe().map_err(windows::core::Error::from)?;
+    let job = Job::new()?;
     unsafe {
         let mut own = HANDLE::default();
         OpenProcessToken(
@@ -316,13 +323,14 @@ pub fn start_agent(session: u32, job: &Job) -> windows::core::Result<Agent> {
             inherit: &[event.0, sas.0],
             env: Some(env.0),
             desktop: Some("winsta0\\default"),
-            job,
+            job: &job,
         })?;
         Ok(Agent {
             process,
             stop_event: event.release(),
             sas_event: sas.release(),
             session,
+            _job: job,
         })
     }
 }
@@ -663,6 +671,7 @@ mod tests {
                 stop_event,
                 sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
                 session: 1,
+                _job: Job::new().unwrap(),
             },
             child,
         )
@@ -729,6 +738,7 @@ mod tests {
             stop_event: unsafe { CreateEventW(None, true, false, None).unwrap() },
             sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
             session: 1,
+            _job: job,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         on_sas(&agent, move || tx.send(()).unwrap()).unwrap();
@@ -754,6 +764,7 @@ mod tests {
             stop_event,
             sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
             session: 1,
+            _job: job,
         };
         let started = std::time::Instant::now();
         // Ping ignores the event: it lives through the whole grace, then is killed.
@@ -762,7 +773,36 @@ mod tests {
             Some(KILLED_EXIT_CODE)
         );
         assert!(started.elapsed() >= Duration::from_millis(500));
-        drop(job);
+    }
+
+    /// Each agent owns its job (Windows keeps a job's processes in one session,
+    /// so the next session's agent needs a new one): dropping the agent closes
+    /// that job and ends the process, and another agent's job is untouched.
+    #[test]
+    fn each_agent_has_its_own_job_and_dropping_it_ends_the_process() {
+        let agent_of = |job: Job| Agent {
+            process: ping_in(&job),
+            stop_event: unsafe { CreateEventW(None, true, false, None).unwrap() },
+            sas_event: unsafe { CreateEventW(None, false, false, None).unwrap() },
+            session: 1,
+            _job: job,
+        };
+        let watch = |a: &Agent| {
+            let mut d = HANDLE::default();
+            unsafe {
+                DuplicateHandle(GetCurrentProcess(), a.process, GetCurrentProcess(), &mut d, 0, false, DUPLICATE_SAME_ACCESS)
+                    .unwrap();
+            }
+            Owned(d)
+        };
+        let first = agent_of(Job::new().unwrap());
+        let second = agent_of(Job::new().unwrap());
+        let (p1, p2) = (watch(&first), watch(&second));
+        drop(first);
+        assert_eq!(unsafe { WaitForSingleObject(p1.0, 5000) }, WAIT_OBJECT_0, "dropped agent ends");
+        assert_ne!(unsafe { WaitForSingleObject(p2.0, 300) }, WAIT_OBJECT_0, "the other agent lives on");
+        drop(second);
+        assert_eq!(unsafe { WaitForSingleObject(p2.0, 5000) }, WAIT_OBJECT_0);
     }
 
     #[test]
@@ -797,7 +837,6 @@ mod tests {
     fn unprivileged_start_fails_cleanly() {
         // Tests never run as LocalSystem: without SeTcbPrivilege, setting the
         // token's session fails, and every handle opened so far is closed.
-        let job = Job::new().unwrap();
-        assert!(start_agent(1, &job).is_err());
+        assert!(start_agent(1).is_err());
     }
 }
