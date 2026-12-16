@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
@@ -24,13 +24,16 @@ audio = { path = "../crates/audio" }
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 uuid.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+png = "0.18"
 tokio = { workspace = true, features = ["net", "io-util"] }
 async-trait.workspace = true
 rand.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 egui-wgpu = "0.38"
 bytemuck = "1"
-windows = { version = "0.101", features = ["Win32_UI_HiDpi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Pipes"] }
+windows = { version = "0.101", features = ["Win32_UI_HiDpi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Pipes", "Win32_Networking_WinHttp"] }
 windows-service = "0.8"
 
 [features]

@@ -225,6 +225,11 @@ pub enum WindowAction {
     Reconnect,
 }
 
+/// The picture of the remote screen for the list of computers: a few seconds
+/// in (the screen has settled), then every half minute.
+const THUMB_FIRST: Duration = Duration::from_secs(4);
+const THUMB_EVERY: Duration = Duration::from_secs(30);
+
 pub struct SessionWindow {
     pub id: u64,
     pub viewport: egui::ViewportId,
@@ -294,6 +299,9 @@ struct Inner {
     video_rect: Option<egui::Rect>,
     bar_rect: Option<egui::Rect>,
     first_frame_logged: bool,
+    peer_id: Uuid,
+    /// When the next picture for the list of computers is due.
+    thumb_at: Instant,
     /// Buttons pressed on the remote and not released yet.
     held: Vec<MouseBtn>,
     /// Set by the viewport callback, taken by the main window's pass.
@@ -389,6 +397,8 @@ impl SessionWindow {
             video_rect: None,
             bar_rect: None,
             first_frame_logged: false,
+            peer_id,
+            thumb_at: Instant::now() + THUMB_FIRST,
             held: Vec::new(),
             action: WindowAction::None,
             #[cfg(debug_assertions)]
@@ -825,6 +835,11 @@ impl Inner {
                     f.height,
                     f.stride
                 );
+            }
+            if Instant::now() >= self.thumb_at {
+                self.thumb_at = Instant::now() + THUMB_EVERY;
+                let (f, id) = (f.clone(), self.peer_id);
+                std::thread::spawn(move || crate::thumbs::save(&crate::data_dir(), id, &f));
             }
             let rect = render::letterbox(full, f.width, f.height);
             self.video_rect = Some(rect);

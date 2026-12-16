@@ -27,6 +27,8 @@ enum Tab {
 
 #[derive(Default)]
 pub struct HomeUi {
+    updater: Option<super::updater::Updater>,
+    thumbs: std::collections::HashMap<Uuid, Thumb>,
     logo: Option<egui::TextureHandle>,
     wordmark: Option<(egui::TextureHandle, egui::Vec2)>,
     /// Since when service mode waits for the agent (for "not answering").
@@ -92,10 +94,35 @@ impl HomeUi {
                             self.my_code(ui, &view);
                             ui.add_space(22.0);
                             self.access(ui, st, &view);
+                            ui.add_space(14.0);
+                            self.updater().status_row(ui);
                         }
                     });
             });
         self.dialogs(&ctx, st);
+        self.updater().show(&ctx);
+    }
+
+    /// The last picture of `id`'s screen (re-read when its file changes).
+    fn thumb(&mut self, ctx: &egui::Context, id: Uuid) -> Option<egui::TextureHandle> {
+        let t = self.thumbs.entry(id).or_insert_with(|| Thumb { tex: None, modified: None, checked: None });
+        if t.checked.is_none_or(|c| c.elapsed() >= Duration::from_secs(2)) {
+            t.checked = Some(Instant::now());
+            let dir = crate::data_dir();
+            let modified = std::fs::metadata(crate::thumbs::path(&dir, id)).and_then(|m| m.modified()).ok();
+            if modified != t.modified {
+                t.modified = modified;
+                t.tex = crate::thumbs::load(&dir, id).map(|(w, h, px)| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+                    ctx.load_texture(format!("thumb-{id}"), img, egui::TextureOptions::LINEAR)
+                });
+            }
+        }
+        t.tex.clone()
+    }
+
+    fn updater(&mut self) -> &mut super::updater::Updater {
+        self.updater.get_or_insert_with(|| super::updater::Updater::new(crate::data_dir()))
     }
 
     /// Who is connected to this PC right now, and the service / network state.
@@ -375,9 +402,10 @@ impl HomeUi {
                     theme::row_line(ui);
                 }
                 let online = st.online.get(&p.device_id).copied().unwrap_or(false);
-                let r = row(ui, |ui| {
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.5, if online { theme::LIVE } else { theme::OFF });
+                let tex = self.thumb(ui.ctx(), p.device_id);
+                let r = row_h(ui, THUMB.y, |ui| {
+                    screen_thumb(ui, tex.as_ref(), online);
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new(p.display_name()).size(15.0));
@@ -418,7 +446,7 @@ impl HomeUi {
     fn dialogs(&mut self, ctx: &egui::Context, st: &mut AppState) {
         if self.confirm_regen {
             let mut close = false;
-            egui::Modal::new(egui::Id::unique("regen")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("regen")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
                 ui.set_max_width(360.0);
                 ui.label(REGEN_WARNING);
                 ui.add_space(10.0);
@@ -439,7 +467,7 @@ impl HomeUi {
 
         if let Some((id, name)) = &mut self.rename {
             let (mut done, mut cancel) = (false, false);
-            egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("rename")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
                 ui.label("이 컴퓨터에서 보일 이름");
                 ui.label(
                     egui::RichText::new("상대 컴퓨터의 실제 이름은 바뀌지 않습니다. 비워 두면 원래 이름으로 돌아갑니다.")
@@ -470,7 +498,7 @@ impl HomeUi {
 
         if let Some((id, name)) = self.delete_peer.clone() {
             let mut close = false;
-            egui::Modal::new(egui::Id::unique("delete-peer")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("delete-peer")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
                 ui.set_max_width(360.0);
                 ui.label(format!(
                     "'{name}'을(를) 목록에서 삭제할까요? 다시 연결하려면 코드가 필요합니다."
@@ -479,6 +507,8 @@ impl HomeUi {
                 ui.horizontal(|ui| {
                     if ui.button("삭제").clicked() {
                         st.remove_peer(&id);
+                        crate::thumbs::remove(&crate::data_dir(), id);
+                        self.thumbs.remove(&id);
                         close = true;
                     }
                     if ui.button("취소").clicked() {
@@ -493,7 +523,7 @@ impl HomeUi {
 
         if let Some((id, name)) = self.delete_trusted.clone() {
             let mut close = false;
-            egui::Modal::new(egui::Id::unique("delete-trusted")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("delete-trusted")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
                 ui.set_max_width(360.0);
                 ui.label(egui::RichText::new(&name).strong());
                 ui.label(REMOVE_TRUSTED_WARNING);
@@ -522,7 +552,7 @@ impl HomeUi {
                 .ceil() as u32;
             let text = approval_text(&req.name, req.replaces);
             let mut answer = None;
-            egui::Modal::new(egui::Id::unique("approve")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("approve")).frame(theme::dialog_frame(ctx)).show(ctx, |ui| {
                 ui.set_max_width(380.0);
                 ui.label(egui::RichText::new(text).size(15.0));
                 ui.add_space(8.0);
@@ -586,16 +616,63 @@ fn service_status(service: Option<ServiceState>, error: Option<&str>, waited: Du
 
 /// One list row: 16 px side margins, at least 48 px tall, content centred.
 fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    row_h(ui, 36.0, add)
+}
+
+fn row_h<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(16, 9))
         .show(ui, |ui| {
-            let size = egui::vec2(ui.available_width(), 36.0);
+            let size = egui::vec2(ui.available_width(), height);
             ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_size(size);
                 add(ui)
             })
             .inner
         })
+}
+
+struct Thumb {
+    tex: Option<egui::TextureHandle>,
+    modified: Option<std::time::SystemTime>,
+    checked: Option<Instant>,
+}
+
+/// Size of a screen picture in the list (16:9).
+const THUMB: egui::Vec2 = egui::vec2(80.0, 45.0);
+
+/// The last seen screen of a computer (or a plain screen shape before the first
+/// connection), with the on/off dot in its corner.
+fn screen_thumb(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, online: bool) {
+    let (rect, _) = ui.allocate_exact_size(THUMB, egui::Sense::hover());
+    let p = ui.painter();
+    let round = egui::CornerRadius::same(5);
+    match tex {
+        Some(t) => {
+            // Fill the box, cropping a screen of another shape.
+            let [w, h] = t.resolution();
+            let (iw, ih) = (w as f32, h as f32);
+            let scale = (THUMB.x / iw).max(THUMB.y / ih);
+            let (cw, ch) = (THUMB.x / (iw * scale), THUMB.y / (ih * scale));
+            let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), egui::vec2(cw, ch));
+            egui::Image::new(t).uv(uv).corner_radius(round).paint_at(ui, rect);
+            if !online {
+                p.rect_filled(rect, round, egui::Color32::from_white_alpha(90));
+            }
+        }
+        None => {
+            p.rect_filled(rect, round, egui::Color32::from_rgb(0xEC, 0xEE, 0xF2));
+            let screen = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 3.0), egui::vec2(26.0, 16.0));
+            let s = egui::Stroke::new(1.4, theme::OFF);
+            p.rect_stroke(screen, 2.0, s, egui::StrokeKind::Middle);
+            let base = screen.center_bottom() + egui::vec2(0.0, 5.0);
+            p.line_segment([base - egui::vec2(6.0, 0.0), base + egui::vec2(6.0, 0.0)], s);
+        }
+    }
+    p.rect_stroke(rect, round, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(18)), egui::StrokeKind::Inside);
+    let dot = rect.right_bottom() - egui::vec2(6.0, 6.0);
+    p.circle_filled(dot, 5.5, egui::Color32::WHITE);
+    p.circle_filled(dot, 4.0, if online { theme::LIVE } else { theme::OFF });
 }
 
 #[cfg(test)]

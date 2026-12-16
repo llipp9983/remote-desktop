@@ -17,6 +17,7 @@ pub const SERVICE_DESCRIPTION: &str =
 pub const DATA_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// The machine-wide install (phase 3).
+#[derive(Clone)]
 pub struct MachineLayout {
     /// `%ProgramFiles%\Remote` by default; the folder the user chose (`main.rs`).
     pub dir: PathBuf,
@@ -65,6 +66,7 @@ impl MachineLayout {
 
 /// Where the phase-1 per-user install lived (removed when moving to the
 /// machine-wide install), and the user's data folder (the viewer side keeps it).
+#[derive(Clone)]
 pub struct UserLayout {
     /// `%LOCALAPPDATA%\Programs\Remote`
     pub dir: PathBuf,

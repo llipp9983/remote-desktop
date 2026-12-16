@@ -261,3 +261,8 @@ fn speaker(p: &egui::Painter, c: egui::Pos2, muted: bool, colour: Color32) {
         }
     }
 }
+
+/// The frame of every dialog: white, rounded, 22 px inside.
+pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::window(&ctx.global_style()).inner_margin(Margin::same(22))
+}

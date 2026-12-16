@@ -17,7 +17,6 @@ pub const G_V: f32 = 0.532909;
 pub const B_U: f32 = 2.112402;
 
 /// CPU version of the shader's colour conversion (8-bit in, 8-bit out).
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn nv12_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
     let yf = (y as f32 / 255.0 - Y_OFFSET) * Y_SCALE;
     let uf = u as f32 / 255.0 - C_OFFSET;

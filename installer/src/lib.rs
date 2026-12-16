@@ -6,3 +6,4 @@ pub mod rollback;
 pub mod service;
 pub mod shell;
 pub mod sys;
+pub mod ui;

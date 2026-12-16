@@ -4,6 +4,7 @@ pub mod picker;
 pub mod session;
 pub mod theme;
 pub mod transfers;
+pub mod updater;
 
 use crate::log;
 use crate::render;
@@ -18,9 +19,15 @@ pub struct RemoteApp {
     render_state: egui_wgpu::RenderState,
     /// A window waiting for its [다시 연결]: (window id, connect attempt).
     reconnecting: Option<(u64, u64)>,
-    /// Started at sign-in: minimize once the window exists (a command sent before
-    /// the first frame is ignored).
+    /// Started at sign-in: go to the tray once the window exists (a command
+    /// sent before the first frame is ignored).
     start_minimized: bool,
+    /// The notification-area icon ([X] hides the window there).
+    tray: Option<crate::tray::Tray>,
+    /// The tray's balloon was shown (once per run).
+    tray_noted: bool,
+    /// [종료] from the tray: the next close really closes.
+    quitting: bool,
 }
 
 impl RemoteApp {
@@ -36,6 +43,49 @@ impl RemoteApp {
             windows: Vec::new(),
             render_state,
             reconnecting: None,
+            tray: None,
+            tray_noted: false,
+            quitting: false,
+        }
+    }
+}
+
+impl RemoteApp {
+    /// The tray icon's clicks, and [X] on the main window: hide it in the tray
+    /// (sessions and the host keep running). Without a tray icon [X] closes.
+    fn tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() && ctx.cumulative_frame_nr() == 0 {
+            let c = ctx.clone();
+            self.tray = crate::tray::Tray::start(move || c.request_repaint());
+        }
+        let Some(tray) = &self.tray else { return };
+        while let Ok(e) = tray.events.try_recv() {
+            match e {
+                crate::tray::Event::Show => {
+                    for cmd in [
+                        egui::ViewportCommand::Visible(true),
+                        egui::ViewportCommand::Minimized(false),
+                        egui::ViewportCommand::Focus,
+                    ] {
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
+                    }
+                }
+                crate::tray::Event::Quit => {
+                    log!("ui: quit from the tray");
+                    self.quitting = true;
+                    tray.remove();
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            }
+        }
+        let close = ctx.input_for(egui::ViewportId::ROOT, |i| i.viewport().close_requested());
+        if close && !self.quitting {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
+            if !self.tray_noted {
+                self.tray_noted = true;
+                tray.note_still_running();
+            }
         }
     }
 }
@@ -44,16 +94,19 @@ impl eframe::App for RemoteApp {
     /// Runs even while the main window is minimized: an approval request brings it
     /// to the front.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tray(ctx);
         if self.start_minimized {
             // eframe shows the window after its first paint, which would undo an
             // earlier minimize: wait a few frames (repainting until then).
             if ctx.cumulative_frame_nr() >= 3 {
                 self.start_minimized = false;
-                crate::log!("ui: started at sign-in; minimizing");
-                ctx.send_viewport_cmd_to(
-                    egui::ViewportId::ROOT,
-                    egui::ViewportCommand::Minimized(true),
-                );
+                if self.tray.is_some() {
+                    crate::log!("ui: started at sign-in; in the tray");
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
+                } else {
+                    crate::log!("ui: started at sign-in; minimizing");
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
+                }
             } else {
                 ctx.request_repaint();
             }

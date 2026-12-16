@@ -19,6 +19,9 @@ mod sas;
 mod service;
 mod state;
 mod ui;
+mod thumbs;
+mod tray;
+mod update;
 mod userside;
 
 use eframe::egui;
@@ -44,7 +47,7 @@ macro_rules! log {
 
 
 /// `%APPDATA%\Remote\`, or `REMOTE_DATA_DIR` if set.
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("REMOTE_DATA_DIR") {
         return PathBuf::from(d);
     }

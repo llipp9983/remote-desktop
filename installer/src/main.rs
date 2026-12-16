@@ -1,4 +1,4 @@
-//! `RemoteSetup.exe`: installs 원격 for the whole computer (asks for administrator
+//! `RemoteSetup.exe`: installs ONVIA for the whole computer (asks for administrator
 //! rights: the manifest says `requireAdministrator`).
 //!
 //! - asks where to install (default `%ProgramFiles%\Remote`; another folder
@@ -17,16 +17,21 @@
 //! - removes the phase-1 per-user install of this account, once all of the above
 //!   worked.
 //!
+//! A window (`ui`) asks the questions and shows the progress. `--from-app`
+//! (ONVIA's update window): the update starts at once, ONVIA starts again after
+//! and the window closes itself.
+//!
 //! `--uninstall` removes all of that (and, if the user says so, the data folders).
-//! `--silent` (`/S`) skips every question (install: starts the UI only if it was
+//! `--silent` (`/S`) shows nothing and skips every question (install: starts the UI only if it was
 //! running; uninstall: keeps data). `/D=<folder>` (last argument, NSIS style)
 //! sets the install folder of a fresh install (silent or as the suggestion).
 #![windows_subsystem = "windows"]
 
 use remote_pkg::paths::{self, MachineLayout, UserLayout};
-use remote_pkg::sys::{Answer, RealInstallFs};
-use remote_pkg::{installdir, migrate, rollback, service, shell, sys};
-use std::path::Path;
+use remote_pkg::sys::RealInstallFs;
+use remote_pkg::{installdir, migrate, rollback, service, shell, sys, ui};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// The release `remote.exe` this installer carries.
@@ -41,6 +46,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let silent = args.iter().any(|a| a == "--silent" || a == "/S");
+    let from_app = args.iter().any(|a| a == "--from-app");
     let layouts = MachineLayout::current().and_then(|m| UserLayout::current_user().map(|u| (m, u)));
     let (mut machine, user) = match layouts {
         Ok(l) => l,
@@ -54,50 +60,111 @@ fn main() {
     let (dir, found) = installdir::existing_location(sys::install_location(), service::command(), &default_dir);
     machine.dir = dir;
     let installed = found || machine.app_exe().exists();
-    let result = if args.iter().any(|a| a == "--uninstall") {
-        uninstall(&machine, &user, silent)
+    let uninstalling = args.iter().any(|a| a == "--uninstall");
+    let browse_from = default_dir.parent().unwrap_or(&default_dir).to_path_buf();
+
+    if silent {
+        let result = if uninstalling {
+            uninstall_steps(&machine, &user, false, &|_| {}).map(|(_, self_delete)| self_delete)
+        } else {
+            install_silent(&mut machine, &user, installed, installdir::dir_argument(&args)).map(|_| None)
+        };
+        match result {
+            Ok(Some(me)) => sys::delete_after_exit(&me, &machine.dir),
+            Ok(None) => {}
+            Err(_) => std::process::exit(1),
+        }
+        return;
+    }
+
+    let mode = if uninstalling {
+        ui::Mode::Uninstall { has_data: machine.data_dir.exists() || user.data_dir.exists() }
+    } else if installed || service::exists() {
+        ui::Mode::Update { from_app }
     } else {
-        let browse_from = default_dir.parent().unwrap_or(&default_dir).to_path_buf();
-        install(&mut machine, &user, silent, installed, installdir::dir_argument(&args), &browse_from)
+        let suggested = installdir::dir_argument(&args).map(|d| installdir::final_dir(&d)).unwrap_or_else(|| machine.dir.clone());
+        ui::Mode::Install { dir: suggested, browse_from }
     };
-    if let Err(e) = result {
-        sys::error(&e, silent);
+    let actions = std::sync::Arc::new(Real { m: machine.clone(), u: user, self_delete: Mutex::new(None) });
+    if let Err(e) = ui::run(mode, VERSION, actions.clone()) {
+        sys::error(&e, false);
         std::process::exit(1);
+    }
+    // The installed uninstall.exe cannot delete itself while it runs: a hidden
+    // helper removes it and the (then empty) folder a moment after we exit.
+    let me = actions.self_delete.lock().unwrap().take();
+    if let Some(me) = me {
+        sys::delete_after_exit(&me, &machine.dir);
     }
 }
 
-fn install(
-    m: &mut MachineLayout,
-    u: &UserLayout,
-    silent: bool,
-    installed: bool,
-    dir_arg: Option<std::path::PathBuf>,
-    browse_from: &Path,
-) -> Result<(), String> {
-    let updating = installed || service::exists();
-    let old_user = migrate::per_user_install_present(u);
-    if !silent {
-        let question = paths::install_question(VERSION, updating, old_user);
-        if !sys::ask(&question) {
-            return Ok(());
-        }
+/// The window's work, on the real machine.
+struct Real {
+    m: MachineLayout,
+    u: UserLayout,
+    self_delete: Mutex<Option<PathBuf>>,
+}
+
+impl ui::Actions for Real {
+    fn pick_folder(&self, from: &Path) -> Result<Option<PathBuf>, String> {
+        sys::pick_folder(from)
     }
+    fn check_dir(&self, picked: &Path) -> Result<PathBuf, String> {
+        let candidate = installdir::final_dir(picked);
+        installdir::check(&mut RealInstallFs, &candidate)?;
+        Ok(candidate)
+    }
+    fn install(&self, dir: Option<PathBuf>, step: &dyn Fn(usize)) -> Result<(), String> {
+        let mut m = self.m.clone();
+        let updating = dir.is_none();
+        if let Some(d) = dir {
+            m.dir = installdir::normalize(&d)?.1;
+            // A location that cannot be made safe is refused before anything changes.
+            installdir::check(&mut RealInstallFs, &m.dir)?;
+        }
+        let was_running = install_steps(&m, &self.u, updating, step)?;
+        if was_running {
+            // It was running before (or ONVIA started this update): bring it back.
+            relaunch(&m, "--autostart");
+        }
+        Ok(())
+    }
+    fn uninstall(&self, delete_data: bool, step: &dyn Fn(usize)) -> Result<Vec<String>, String> {
+        let (problems, self_delete) = uninstall_steps(&self.m, &self.u, delete_data, step)?;
+        *self.self_delete.lock().unwrap() = self_delete;
+        Ok(problems)
+    }
+    fn launch_app(&self) -> Result<(), String> {
+        shell::launch_unelevated(&self.m.app_exe(), "", &self.m.dir)
+    }
+}
+
+fn relaunch(m: &MachineLayout, args: &str) {
+    if let Err(e) = shell::launch_unelevated(&m.app_exe(), args, &m.dir) {
+        sys::error(&format!("{e}\n\n시작 메뉴의 [ONVIA]로 실행하세요."), true);
+    }
+}
+
+/// `/S`: no window, no question. A fresh install goes to `/D=` or the default.
+fn install_silent(m: &mut MachineLayout, u: &UserLayout, installed: bool, dir_arg: Option<PathBuf>) -> Result<(), String> {
+    let updating = installed || service::exists();
     if !updating {
         let suggested = dir_arg.map(|d| installdir::final_dir(&d)).unwrap_or_else(|| m.dir.clone());
-        let chosen = if silent {
-            suggested
-        } else {
-            match choose_dir(suggested, browse_from)? {
-                Some(d) => d,
-                None => return Ok(()), // cancelled: nothing changed
-            }
-        };
-        m.dir = installdir::normalize(&chosen)?.1;
-        // A location that cannot be made safe is refused before anything changes.
+        m.dir = installdir::normalize(&suggested)?.1;
         installdir::check(&mut RealInstallFs, &m.dir)?;
     }
-    let m: &MachineLayout = m;
+    if install_steps(m, u, updating, &|_| {})? {
+        relaunch(m, "--autostart");
+    }
+    Ok(())
+}
 
+/// Stops what runs from the files about to be replaced, installs, and rolls a
+/// failure back. Steps (see `ui::INSTALL_STEPS`): 0 close, 1 files, 2 service,
+/// 3 sign-in entry and shortcuts. `Ok(true)`: ONVIA was running before.
+fn install_steps(m: &MachineLayout, u: &UserLayout, updating: bool, step: &dyn Fn(usize)) -> Result<bool, String> {
+    let old_user = migrate::per_user_install_present(u);
+    step(0);
     // Stop everything running from the files about to be replaced: the service
     // (it ends its agent), then the UI in every session.
     if updating {
@@ -107,10 +174,9 @@ fn install(
     // The phase-1 app (and the host it runs) ends now; its registration and files
     // go only after the machine install worked, so a failure leaves it usable.
     let old_ui_was_running = old_user && sys::close_running(&u.app_exe()) > 0;
-    let was_running = machine_ui_was_running || old_ui_was_running;
 
     let mut prepared = false;
-    if let Err(e) = install_machine(m, u, !updating, &mut prepared) {
+    if let Err(e) = install_machine(m, u, !updating, &mut prepared, step) {
         if updating {
             // Bring the previous version back (or whichever exe is in place now).
             let _ = service::start();
@@ -139,57 +205,21 @@ fn install(
     if old_user {
         migrate::remove_per_user_install(u);
     }
-
-    let launch = if was_running {
-        Some("--autostart") // it was running before: bring it back, as at sign-in
-    } else if !silent && !updating && sys::ask("설치가 끝났습니다. 지금 ONVIA를 실행할까요?") {
-        Some("")
-    } else {
-        None
-    };
-    if let Some(args) = launch {
-        if let Err(e) = shell::launch_unelevated(&m.app_exe(), args, &m.dir) {
-            sys::error(&format!("{e}\n\n시작 메뉴의 [원격]으로 실행하세요."), silent);
-        }
-    }
-    Ok(())
-}
-
-/// Fresh install: the location question, until a usable folder is chosen. A
-/// refused folder (the suggested one or a picked one) opens the folder picker
-/// again. `Ok(None)`: the user cancelled (here or in the folder picker).
-fn choose_dir(mut dir: std::path::PathBuf, browse_from: &Path) -> Result<Option<std::path::PathBuf>, String> {
-    loop {
-        match sys::ask3(&paths::location_question(&dir)) {
-            Answer::Cancel => return Ok(None),
-            Answer::Yes => match installdir::check(&mut RealInstallFs, &dir) {
-                Ok(_) => return Ok(Some(dir)),
-                Err(e) => sys::error(&e, false),
-            },
-            Answer::No => {}
-        }
-        // The picker, again after every refusal, until a usable folder or cancel.
-        loop {
-            let Some(picked) = sys::pick_folder(browse_from)? else {
-                return Ok(None);
-            };
-            let candidate = installdir::final_dir(&picked);
-            match installdir::check(&mut RealInstallFs, &candidate) {
-                Ok(_) => {
-                    dir = candidate; // asked again, showing the final folder
-                    break;
-                }
-                Err(e) => sys::error(&e, false),
-            }
-        }
-    }
+    Ok(machine_ui_was_running || old_ui_was_running)
 }
 
 /// Install folder (secured before any exe lands in it), files, apps entry (right
 /// away, so whatever happens next can be uninstalled), data folder, policy,
 /// service, sign-in entry, shortcuts. `prepared`: the folder step worked (only
 /// then may a rollback delete files there).
-fn install_machine(m: &MachineLayout, u: &UserLayout, fresh: bool, prepared: &mut bool) -> Result<(), String> {
+fn install_machine(
+    m: &MachineLayout,
+    u: &UserLayout,
+    fresh: bool,
+    prepared: &mut bool,
+    step: &dyn Fn(usize),
+) -> Result<(), String> {
+    step(1);
     installdir::prepare(&mut RealInstallFs, &m.dir, fresh)?;
     *prepared = true;
     write_exe(&m.app_exe(), REMOTE_EXE)?;
@@ -206,10 +236,12 @@ fn install_machine(m: &MachineLayout, u: &UserLayout, fresh: bool, prepared: &mu
         .map_err(|e| fail("코드와 등록된 기기를 옮길 수 없습니다", &u.data_dir, e))?;
     setup_log(&m.data_dir, &moved, &migrated, u);
 
+    step(2);
     sys::set_sas_policy().map_err(|e| format!("Ctrl+Alt+Del 허용 정책을 설정할 수 없습니다.\n\n{e}"))?;
     service::install_or_update(&m.app_exe()).map_err(|e| format!("ONVIA 서비스를 등록할 수 없습니다.\n\n{e}"))?;
     service::start().map_err(|e| format!("ONVIA 서비스를 시작할 수 없습니다.\n\n{e}"))?;
 
+    step(3);
     sys::set_autostart(&paths::autostart_command(&m.app_exe()))
         .map_err(|e| format!("자동 실행을 등록할 수 없습니다.\n\n{e}"))?;
     for lnk in [&m.start_menu_lnk, &m.desktop_lnk] {
@@ -278,26 +310,23 @@ fn setup_log(data_dir: &Path, moved: &[std::path::PathBuf], migrated: &migrate::
     migrate::append_setup_log(data_dir, &lines, &mut |p: &Path| sys::own_by_admins(p));
 }
 
-fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String> {
-    if !silent && !sys::ask("ONVIA를 이 컴퓨터에서 제거할까요?") {
-        return Ok(());
-    }
-    let delete_data = !silent
-        && (m.data_dir.exists() || u.data_dir.exists())
-        && sys::ask_no_default(&format!(
-            "등록된 컴퓨터 목록과 이 컴퓨터의 코드도 지울까요?\n\n\
-             [아니요]를 누르면 다시 설치했을 때 그대로 쓸 수 있습니다.\n({})\n({})",
-            m.data_dir.display(),
-            u.data_dir.display()
-        ));
-
+/// Steps (see `ui::UNINSTALL_STEPS`): 0 service, 1 entries, 2 files. Returns
+/// what could not be removed, and this exe when it must be deleted after exit.
+fn uninstall_steps(
+    m: &MachineLayout,
+    u: &UserLayout,
+    delete_data: bool,
+    step: &dyn Fn(usize),
+) -> Result<(Vec<String>, Option<PathBuf>), String> {
     let mut problems = Vec::new();
+    step(0);
     if let Err(e) = service::stop(STOP_TIMEOUT) {
         problems.push(e);
     }
     if let Err(e) = service::delete() {
         problems.push(e);
     }
+    step(1);
     sys::close_running(&m.app_exe());
     sys::remove_autostart();
     let _ = std::fs::remove_file(&m.start_menu_lnk);
@@ -313,22 +342,12 @@ fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), Stri
     }
 
     // Only our files, and the folder if that left it empty (never the folder
-    // above, never anyone else's files). This exe may be the installed
-    // uninstall.exe, which cannot delete itself while it runs: a hidden helper
-    // removes it and the (then empty) folder a moment after we exit.
+    // above, never anyone else's files).
+    step(2);
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     installdir::remove_our_files(&m.dir, Some(&me));
-    if same_file(&me, &m.uninstaller()) {
-        sys::delete_after_exit(&me, &m.dir);
-    }
-    if !silent {
-        if problems.is_empty() {
-            sys::info("ONVIA를 제거했습니다.");
-        } else {
-            sys::info(&format!("ONVIA를 제거했지만 일부는 지우지 못했습니다.\n\n{}", problems.join("\n")));
-        }
-    }
-    Ok(())
+    let self_delete = same_file(&me, &m.uninstaller()).then_some(me);
+    Ok((problems, self_delete))
 }
 
 /// Writes `bytes` to `path` via a temporary file, so a failed write never leaves a
