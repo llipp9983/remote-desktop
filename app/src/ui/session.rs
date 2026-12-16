@@ -172,6 +172,41 @@ pub fn monitor_buttons(m: Option<&(Vec<MonitorInfo>, String)>) -> Vec<(String, S
         .collect()
 }
 
+/// `buttons` in the order the person dragged them into (devices not in
+/// `order`, e.g. a monitor plugged in since, keep their place after the rest).
+pub fn in_order(mut buttons: Vec<(String, String, bool)>, order: &[String]) -> Vec<(String, String, bool)> {
+    buttons.sort_by_key(|b| order.iter().position(|d| *d == b.1).unwrap_or(usize::MAX));
+    buttons
+}
+
+/// Where the dragged button (now at `from`) goes when the pointer is at `x`:
+/// past the middle of a neighbour, it takes that neighbour's place.
+pub fn drop_index(centers: &[f32], from: usize, x: f32) -> usize {
+    centers.iter().enumerate().filter(|&(i, &c)| i != from && c < x).count()
+}
+
+fn monitor_order_file(dir: &std::path::Path) -> PathBuf {
+    dir.join("monitor-order.json")
+}
+
+pub fn load_monitor_order(dir: &std::path::Path, peer: Uuid) -> Vec<String> {
+    std::fs::read_to_string(monitor_order_file(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(&s).ok())
+        .and_then(|mut m| m.remove(&peer.to_string()))
+        .unwrap_or_default()
+}
+
+pub fn save_monitor_order(dir: &std::path::Path, peer: Uuid, order: &[String]) {
+    let file = monitor_order_file(dir);
+    let mut m: std::collections::HashMap<String, Vec<String>> =
+        std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    m.insert(peer.to_string(), order.to_vec());
+    if let Ok(json) = serde_json::to_string_pretty(&m) {
+        let _ = std::fs::write(file, json);
+    }
+}
+
 /// Tooltip of the disabled [파일 보내기 ▾] and what a refused drop says.
 pub const UPDATE_NEEDED: &str = "상대 컴퓨터의 ONVIA를 새 버전으로 업데이트해야 파일을 보낼 수 있습니다";
 /// Shown over the picture while files are dragged over the window.
@@ -301,6 +336,10 @@ struct Inner {
     video_rect: Option<egui::Rect>,
     bar_rect: Option<egui::Rect>,
     first_frame_logged: bool,
+    /// The monitor buttons' order for this computer (device names), set by dragging.
+    monitor_order: Vec<String>,
+    /// The monitor button being dragged.
+    monitor_drag: Option<String>,
     peer_id: Uuid,
     /// When the next picture for the list of computers is due.
     thumb_at: Instant,
@@ -399,6 +438,8 @@ impl SessionWindow {
             video_rect: None,
             bar_rect: None,
             first_frame_logged: false,
+            monitor_order: load_monitor_order(&crate::data_dir(), peer_id),
+            monitor_drag: None,
             peer_id,
             thumb_at: Instant::now() + THUMB_FIRST,
             held: Vec::new(),
@@ -992,6 +1033,29 @@ impl Inner {
     /// The hover bar, in groups: [pin] | [모니터 1|2] (two or more only) [전체화면]
     /// [게임 모드] | [Ctrl+Alt+Del] [파일 보내기 ▾] | [화면 ▾] (화질, 프레임)
     /// [🔊 n%] | ms/fps [끊기]. Returns its rect.
+    /// While a monitor button is dragged: moves it to where the pointer is;
+    /// on release, keeps the order for this computer.
+    fn drag_monitor(&mut self, ui: &egui::Ui, buttons: &[(String, String, bool)], centers: &[f32]) {
+        let Some(dragged) = self.monitor_drag.clone() else { return };
+        let devices: Vec<String> = buttons.iter().map(|b| b.1.clone()).collect();
+        if let (Some(from), Some(x)) = (
+            devices.iter().position(|d| *d == dragged),
+            ui.input(|i| i.pointer.hover_pos()).map(|p| p.x),
+        ) {
+            let to = drop_index(centers, from, x);
+            if to != from {
+                let mut order = devices.clone();
+                let d = order.remove(from);
+                order.insert(to, d);
+                self.monitor_order = order;
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.monitor_drag = None;
+            save_monitor_order(&crate::data_dir(), self.peer_id, &self.monitor_order);
+        }
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
         let mut disconnect = false;
         let mut pick = None;
@@ -1020,14 +1084,26 @@ impl Inner {
 
                             // View.
                             let monitors = self.session.as_ref().and_then(|s| s.monitors());
-                            let buttons = monitor_buttons(monitors.as_ref());
+                            let buttons = in_order(monitor_buttons(monitors.as_ref()), &self.monitor_order);
+                            let mut centers = Vec::with_capacity(buttons.len());
                             for (label, device, shown) in &buttons {
-                                if ui.selectable_label(*shown, label).clicked() && !*shown {
+                                let r = ui
+                                    .selectable_label(*shown, label)
+                                    .interact(egui::Sense::drag())
+                                    .on_hover_text("끌어서 왼쪽, 오른쪽으로 옮길 수 있습니다");
+                                if r.drag_started() {
+                                    self.monitor_drag = Some(device.clone());
+                                }
+                                if self.monitor_drag.as_deref() == Some(device.as_str()) {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                } else if r.clicked() && !*shown {
                                     if let Some(s) = &self.session {
                                         s.select_monitor(device);
                                     }
                                 }
+                                centers.push(r.rect.center().x);
                             }
+                            self.drag_monitor(ui, &buttons, &centers);
                             if !buttons.is_empty() {
                                 ui.separator();
                             }
@@ -1398,6 +1474,40 @@ mod tests {
                 ("모니터 2 (주)".into(), primary.device.clone(), true)
             ]
         );
+    }
+
+    #[test]
+    fn monitor_buttons_follow_the_dragged_order() {
+        let b = |d: &str| (d.to_string(), d.to_string(), false);
+        let names = |v: Vec<(String, String, bool)>| v.into_iter().map(|x| x.1).collect::<Vec<_>>();
+        let all = vec![b("A"), b("B"), b("C")];
+        assert_eq!(names(in_order(all.clone(), &[])), ["A", "B", "C"]);
+        assert_eq!(names(in_order(all.clone(), &["C".into(), "A".into()])), ["C", "A", "B"]);
+        // A monitor no longer there is ignored.
+        assert_eq!(names(in_order(all, &["Z".into(), "B".into()])), ["B", "A", "C"]);
+    }
+
+    #[test]
+    fn a_dragged_button_takes_a_neighbours_place_past_its_middle() {
+        let centers = [50.0, 150.0, 250.0];
+        assert_eq!(drop_index(&centers, 0, 60.0), 0);
+        assert_eq!(drop_index(&centers, 0, 149.0), 0);
+        assert_eq!(drop_index(&centers, 0, 151.0), 1);
+        assert_eq!(drop_index(&centers, 0, 400.0), 2);
+        assert_eq!(drop_index(&centers, 2, 10.0), 0);
+        assert_eq!(drop_index(&centers, 2, 140.0), 1);
+        assert_eq!(drop_index(&centers, 2, 200.0), 2);
+    }
+
+    #[test]
+    fn the_order_is_kept_per_computer() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(load_monitor_order(d.path(), a).is_empty());
+        save_monitor_order(d.path(), a, &["X".into(), "Y".into()]);
+        save_monitor_order(d.path(), b, &["Q".into()]);
+        assert_eq!(load_monitor_order(d.path(), a), ["X", "Y"]);
+        assert_eq!(load_monitor_order(d.path(), b), ["Q"]);
     }
 
     #[test]
