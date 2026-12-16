@@ -50,6 +50,55 @@ impl RemoteApp {
     }
 }
 
+/// Notices a main thread that stopped (no pass for a while) and logs what it
+/// was doing: a hang leaves a trace even though nothing else gets logged.
+pub(crate) mod watchdog {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, Once};
+    use std::time::{Duration, Instant};
+
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static BEAT_MS: AtomicU64 = AtomicU64::new(0);
+    static PHASE: Mutex<&'static str> = Mutex::new("starting");
+    const STUCK_AFTER: Duration = Duration::from_secs(5);
+
+    fn now_ms() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    /// Called at every pass of the main window (which ticks at least every
+    /// second, shown or hidden); starts the watching thread once.
+    pub fn beat(ctx: &eframe::egui::Context, what: &'static str) {
+        BEAT_MS.store(now_ms(), Ordering::Relaxed);
+        phase(what);
+        ctx.request_repaint_after(Duration::from_secs(1));
+        static RUN: Once = Once::new();
+        RUN.call_once(|| {
+            let _ = std::thread::Builder::new().name("ui-watchdog".into()).spawn(|| {
+                let mut reported = false;
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let quiet = now_ms().saturating_sub(BEAT_MS.load(Ordering::Relaxed));
+                    if quiet >= STUCK_AFTER.as_millis() as u64 {
+                        if !reported {
+                            reported = true;
+                            let p = *PHASE.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::log!("ui: the window has not updated for {:.0} s (last: {p})", quiet as f64 / 1000.0);
+                        }
+                    } else if reported {
+                        reported = false;
+                        crate::log!("ui: the window updates again");
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn phase(what: &'static str) {
+        *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = what;
+    }
+}
+
 impl RemoteApp {
     /// The tray icon's clicks, and [X] on the main window: hide it in the tray
     /// (sessions and the host keep running). Without a tray icon [X] closes.
@@ -98,6 +147,12 @@ impl eframe::App for RemoteApp {
     /// Runs even while the main window is minimized: an approval request brings it
     /// to the front.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        watchdog::beat(ctx, "main window");
+        #[cfg(debug_assertions)]
+        if std::env::var_os("REMOTE_STALL_TEST").is_some() && ctx.input(|i| i.time) > 6.0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| std::thread::sleep(std::time::Duration::from_secs(8))); // the watchdog must notice
+        }
         self.tray(ctx);
         if self.start_minimized {
             // eframe shows the window after its first paint, which would undo an
@@ -174,15 +229,18 @@ impl eframe::App for RemoteApp {
         }
         #[cfg(all(debug_assertions, not(feature = "ui-preview")))]
         shot::step(ui.ctx(), &mut self.home);
+        watchdog::phase("main window");
         self.home.show(ui, &mut self.state);
         let ctx = ui.ctx().clone();
         let mut i = 0;
         while i < self.windows.len() {
+            watchdog::phase("session window pass");
             match self.windows[i].show(&ctx) {
                 WindowAction::None => i += 1,
                 WindowAction::Close => {
                     let w = self.windows.remove(i);
                     log!("viewer: window for '{}' closed", w.name);
+                    watchdog::phase("closing a session");
                     render::forget(&self.render_state, w.id);
                     w.shutdown();
                 }

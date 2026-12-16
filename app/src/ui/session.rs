@@ -504,16 +504,22 @@ impl SessionWindow {
 
 impl Inner {
     fn shutdown(&mut self) {
+        use super::watchdog::phase;
+        phase("closing a session: file sends");
         self.transfers.cancel_all();
         self.pending.clear();
+        phase("closing a session: held keys");
         self.release_held();
+        phase("closing a session: clipboard");
         drop(self.clip.take());
         if let Some(mut h) = self.hook.take() {
+            phase("closing a session: keyboard hook");
             h.set_mode(0);
             log_key_stats(&mut h, "at the end");
             drop(h); // ends the hook process; the forwarder then ends
         }
         self.key_tx = None;
+        phase("closing a session: connection");
         if let Some(s) = self.session.take() {
             if let Ok(s) = Arc::try_unwrap(s) {
                 s.close();
@@ -862,6 +868,7 @@ impl Inner {
             // Gone at once: the connection closes now and the window hides,
             // whatever the main window is doing (it drops the window next).
             log!("viewer: [X] on the window of {}", self.peer_id);
+            super::watchdog::phase("closing a session ([X])");
             self.shutdown();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return WindowAction::Close;
