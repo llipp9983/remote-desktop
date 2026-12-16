@@ -186,6 +186,17 @@ impl eframe::App for RemoteApp {
                     render::forget(&self.render_state, w.id);
                     w.shutdown();
                 }
+                WindowAction::CheckUpdate => {
+                    self.home.check_updates(&ctx);
+                    for cmd in [
+                        egui::ViewportCommand::Visible(true),
+                        egui::ViewportCommand::Minimized(false),
+                        egui::ViewportCommand::Focus,
+                    ] {
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
+                    }
+                    i += 1;
+                }
                 WindowAction::Reconnect => {
                     let w = &self.windows[i];
                     match self.state.peer(&w.peer_id) {

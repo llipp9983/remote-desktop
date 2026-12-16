@@ -121,6 +121,13 @@ impl HomeUi {
         t.tex.clone()
     }
 
+    /// 도움말 → 업데이트 확인 in a session window: check now (the result shows here).
+    pub fn check_updates(&mut self, ctx: &egui::Context) {
+        let u = self.updater();
+        u.forget_later();
+        u.check_now(ctx, true);
+    }
+
     fn updater(&mut self) -> &mut super::updater::Updater {
         self.updater.get_or_insert_with(|| super::updater::Updater::new(crate::data_dir()))
     }

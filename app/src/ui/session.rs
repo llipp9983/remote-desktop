@@ -40,8 +40,8 @@ const FPS_CHOICES: [u32; 6] = [30, 60, 90, 120, 144, 240];
 static LAST_FPS: AtomicU32 = AtomicU32::new(60);
 static LAST_VOLUME: AtomicU32 = AtomicU32::new(crate::sound::DEFAULT_VOLUME);
 static LAST_MUTED: AtomicBool = AtomicBool::new(false);
-/// The top bar stays shown (pin on the bar's left); carries over to new sessions.
-static BAR_PINNED: AtomicBool = AtomicBool::new(false);
+/// Height of the menu bar across the top of the window.
+const BAR_HEIGHT: f32 = 34.0;
 
 /// Shortest time between two restarts of a keyboard hook process that ended.
 const HOOK_REINSTALL_GAP: Duration = Duration::from_secs(2);
@@ -260,6 +260,8 @@ pub enum WindowAction {
     None,
     Close,
     Reconnect,
+    /// 도움말 → 업데이트 확인: check now, in the main window.
+    CheckUpdate,
 }
 
 /// The picture of the remote screen for the list of computers: a few seconds
@@ -867,6 +869,14 @@ impl Inner {
         }
 
         let full = ui.max_rect();
+        // In a window the menu bar sits above the picture; in fullscreen and
+        // game mode the picture takes it all (the bar appears over it on hover).
+        let docked = !self.fullscreen && !self.game;
+        let area = if docked {
+            egui::Rect::from_min_max(full.min + egui::vec2(0.0, BAR_HEIGHT), full.max)
+        } else {
+            full
+        };
         ui.painter().rect_filled(full, 0.0, egui::Color32::BLACK);
         let frame = self.session.as_ref().and_then(|s| s.latest_frame());
         if let Some(f) = &frame {
@@ -884,7 +894,7 @@ impl Inner {
                 let (f, id) = (f.clone(), self.peer_id);
                 std::thread::spawn(move || crate::thumbs::save(&crate::data_dir(), id, &f));
             }
-            let rect = render::letterbox(full, f.width, f.height);
+            let rect = render::letterbox(area, f.width, f.height);
             self.video_rect = Some(rect);
             ui.painter().add(render::VideoCallback::paint_callback(
                 rect,
@@ -893,7 +903,7 @@ impl Inner {
             ));
         } else if ended.is_none() {
             ui.painter().text(
-                full.center(),
+                area.center(),
                 egui::Align2::CENTER_CENTER,
                 "화면을 받는 중…",
                 egui::FontId::proportional(18.0),
@@ -937,7 +947,7 @@ impl Inner {
             }
         }
 
-        // Hover bar: top centre 40 px reveals it; it stays while hovered.
+        // Fullscreen: the top centre 40 px reveals the bar; it stays while hovered.
         let hover = ui.input(|i| i.pointer.hover_pos());
         let in_zone = hover.is_some_and(|p| {
             p.y - full.top() <= BAR_ZONE_HEIGHT
@@ -946,9 +956,11 @@ impl Inner {
         let on_bar =
             hover.is_some_and(|p| self.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)));
         let preview = cfg!(feature = "ui-preview") && std::env::var_os("REMOTE_UI_SHOT").is_some();
-        let pinned = BAR_PINNED.load(Ordering::Relaxed);
-        if ended.is_none() && !self.game && (pinned || in_zone || on_bar || self.menu_open || preview) {
+        if docked || (ended.is_none() && !self.game && (in_zone || on_bar || self.menu_open || preview)) {
             self.bar_rect = Some(self.top_bar(&ctx, full));
+            if self.action == WindowAction::CheckUpdate {
+                action = std::mem::replace(&mut self.action, WindowAction::None);
+            }
         } else {
             self.bar_rect = None;
             self.menu_open = false;
@@ -1030,9 +1042,6 @@ impl Inner {
         action
     }
 
-    /// The hover bar, in groups: [pin] | [모니터 1|2] (two or more only) [전체화면]
-    /// [게임 모드] | [Ctrl+Alt+Del] [파일 보내기 ▾] | [화면 ▾] (화질, 프레임)
-    /// [🔊 n%] | ms/fps [끊기]. Returns its rect.
     /// While a monitor button is dragged: moves it to where the pointer is;
     /// on release, keeps the order for this computer.
     fn drag_monitor(&mut self, ui: &egui::Ui, buttons: &[(String, String, bool)], centers: &[f32]) {
@@ -1056,35 +1065,188 @@ impl Inner {
         }
     }
 
+    /// The menu bar: [파일] [보기] [제어] [소리] [도움말] | [모니터 1] [모니터 2]
+    /// (two or more, draggable) ... ms/fps [끊기]. Across the top of the window
+    /// (above the picture, or over it in fullscreen). Returns its rect.
     fn top_bar(&mut self, ctx: &egui::Context, full: egui::Rect) -> egui::Rect {
         let mut disconnect = false;
         let mut pick = None;
         let resp = egui::Area::new(egui::Id::unique(("bar", self.id)))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 6.0))
-            .constrain_to(full)
+            .fixed_pos(full.min)
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(egui::Margin::symmetric(6, 0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
-                            let quiet = |t: &str| theme::ghost(egui::RichText::new(t.to_string()));
+                        let size = egui::vec2(full.width() - 12.0, BAR_HEIGHT - 1.0);
+                        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_size(size);
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                            // Flat menu names, as in other programs' menu bars.
+                            let w = &mut ui.visuals_mut().widgets;
+                            w.inactive.bg_stroke = egui::Stroke::NONE;
+                            w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                            w.hovered.bg_stroke = egui::Stroke::NONE;
+                            w.open.bg_stroke = egui::Stroke::NONE;
+                            w.open.weak_bg_fill = theme::ACCENT_TINT;
                             let mut open = false;
+                            let caps = self.session.as_ref().and_then(|s| s.host_caps());
 
-                            let pinned = BAR_PINNED.load(Ordering::Relaxed);
-                            if theme::pin_toggle(ui, pinned)
-                                .on_hover_text(if pinned { "상단 메뉴 고정 풀기" } else { "상단 메뉴 고정" })
-                                .clicked()
-                            {
-                                BAR_PINNED.store(!pinned, Ordering::Relaxed);
+                            // 파일
+                            let (send_ok, send_tip) = match &self.session {
+                                Some(s) => send_button(s.peer_features_pending(), s.peer_features()),
+                                None => send_enabled(None),
+                            };
+                            open |= ui
+                                .menu_button("파일", |ui| {
+                                    ui.set_min_width(180.0);
+                                    let files = ui.add_enabled(send_ok, egui::Button::new("파일 보내기…"));
+                                    let folders = ui.add_enabled(send_ok, egui::Button::new("폴더 보내기…"));
+                                    if let Some(tip) = send_tip {
+                                        files.clone().on_disabled_hover_text(tip);
+                                        folders.clone().on_disabled_hover_text(tip);
+                                    }
+                                    if files.clicked() {
+                                        pick = Some(PickKind::Files);
+                                        ui.close();
+                                    }
+                                    if folders.clicked() {
+                                        pick = Some(PickKind::Folders);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(egui::RichText::new("연결 끊기").color(theme::DANGER)).clicked() {
+                                        disconnect = true;
+                                        ui.close();
+                                    }
+                                })
+                                .inner
+                                .is_some();
+
+                            // 보기
+                            let before = (self.quality, self.fps);
+                            let fps_ok = self
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.peer_features())
+                                .is_some_and(|b| b & features::SET_FPS != 0);
+                            open |= ui
+                                .menu_button("보기", |ui| {
+                                    ui.set_min_width(200.0);
+                                    let mut fs = self.fullscreen;
+                                    if ui.checkbox(&mut fs, "전체화면").clicked() {
+                                        self.set_fullscreen(ctx, fs);
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button("게임 모드")
+                                        .on_hover_text("마우스를 원격 화면에 가둡니다. 풀려면 Ctrl+Alt+Shift+G")
+                                        .clicked()
+                                    {
+                                        self.set_game(ctx, true);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    ui.label(theme::muted("화질").small());
+                                    for q in [Quality::Sharp, Quality::Auto, Quality::Fast] {
+                                        ui.radio_value(&mut self.quality, q, q.label());
+                                    }
+                                    ui.separator();
+                                    ui.label(theme::muted("초당 프레임").small());
+                                    ui.add_enabled_ui(fps_ok, |ui| {
+                                        for f in FPS_CHOICES {
+                                            ui.radio_value(&mut self.fps, f, format!("{f} fps"));
+                                        }
+                                    })
+                                    .response
+                                    .on_disabled_hover_text("원격 PC의 프로그램을 새 버전으로 설치하면 바꿀 수 있습니다.");
+                                    if fps_ok {
+                                        ui.label(theme::muted("원격 PC 모니터의 주사율보다\n높게는 나오지 않습니다.").small());
+                                    }
+                                })
+                                .inner
+                                .is_some();
+                            if (self.quality, self.fps) != before {
+                                if let Some(s) = &self.session {
+                                    if self.quality != before.0 {
+                                        s.set_bitrate(self.quality.kbps());
+                                    }
+                                    if self.fps != before.1 {
+                                        LAST_FPS.store(self.fps, Ordering::Relaxed);
+                                        s.set_fps(self.fps);
+                                    }
+                                }
                             }
-                            ui.separator();
 
-                            // View.
+                            // 제어
+                            open |= ui
+                                .menu_button("제어", |ui| {
+                                    ui.set_min_width(200.0);
+                                    let (enabled, tip) = sas_button(caps);
+                                    let mut sas = ui.add_enabled(enabled, egui::Button::new("Ctrl+Alt+Del 보내기"));
+                                    if let Some(tip) = tip {
+                                        sas = sas.on_disabled_hover_text(tip);
+                                    }
+                                    if sas.clicked() {
+                                        if let Some(s) = &self.session {
+                                            s.send_secure_attention();
+                                        }
+                                        ui.close();
+                                    }
+                                })
+                                .inner
+                                .is_some();
+
+                            // 소리
+                            open |= ui
+                                .menu_button("소리", |ui| {
+                                    ui.set_min_width(220.0);
+                                    let muted = self.sound.muted();
+                                    let mut on = !muted;
+                                    ui.horizontal(|ui| {
+                                        ui.label("원격 PC 소리");
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if theme::switch(ui, &mut on).changed() {
+                                                self.sound.set_muted(!on);
+                                                LAST_MUTED.store(!on, Ordering::Relaxed);
+                                            }
+                                        });
+                                    });
+                                    let mut vol = self.sound.volume();
+                                    let slider = ui.add_enabled(on, egui::Slider::new(&mut vol, 0..=200).suffix("%"));
+                                    if slider.changed() {
+                                        self.sound.set_volume(vol);
+                                        LAST_VOLUME.store(vol, Ordering::Relaxed);
+                                    }
+                                    if !self.sound.active() {
+                                        ui.label(theme::muted("원격 PC에서 소리가 나면 들립니다.").small());
+                                    }
+                                })
+                                .inner
+                                .is_some();
+
+                            // 도움말
+                            open |= ui
+                                .menu_button("도움말", |ui| {
+                                    ui.set_min_width(180.0);
+                                    if ui.button("업데이트 확인").clicked() {
+                                        self.action = WindowAction::CheckUpdate;
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    ui.label(theme::muted(format!("ONVIA {}", crate::update::CURRENT)).small());
+                                })
+                                .inner
+                                .is_some();
+
+                            // Monitors: click to show, drag to arrange.
                             let monitors = self.session.as_ref().and_then(|s| s.monitors());
                             let buttons = in_order(monitor_buttons(monitors.as_ref()), &self.monitor_order);
+                            if !buttons.is_empty() {
+                                ui.separator();
+                            }
                             let mut centers = Vec::with_capacity(buttons.len());
                             for (label, device, shown) in &buttons {
                                 let r = ui
@@ -1104,147 +1266,27 @@ impl Inner {
                                 centers.push(r.rect.center().x);
                             }
                             self.drag_monitor(ui, &buttons, &centers);
-                            if !buttons.is_empty() {
-                                ui.separator();
-                            }
-                            let fs = if self.fullscreen { "창으로" } else { "전체화면" };
-                            if ui.add(quiet(fs)).clicked() {
-                                let on = !self.fullscreen;
-                                self.set_fullscreen(ctx, on);
-                            }
-                            if ui
-                                .add(quiet("게임 모드"))
-                                .on_hover_text("마우스를 원격 화면에 가둡니다. 풀려면 Ctrl+Alt+Shift+G")
-                                .clicked()
-                            {
-                                self.set_game(ctx, true);
-                            }
-                            ui.separator();
 
-                            // Control.
-                            let caps = self.session.as_ref().and_then(|s| s.host_caps());
-                            let (enabled, tip) = sas_button(caps);
-                            let mut sas = ui.add_enabled(enabled, quiet("Ctrl+Alt+Del"));
-                            if let Some(tip) = tip {
-                                sas = sas.on_disabled_hover_text(tip);
-                            }
-                            if sas.clicked() {
+                            // State and the way out, on the right.
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(theme::ghost(egui::RichText::new("끊기").color(theme::DANGER)))
+                                    .on_hover_text("연결을 끊고 창을 닫습니다")
+                                    .clicked()
+                                {
+                                    disconnect = true;
+                                }
                                 if let Some(s) = &self.session {
-                                    s.send_secure_attention();
-                                }
-                            }
-                            let (send_ok, send_tip) = match &self.session {
-                                Some(s) => send_button(s.peer_features_pending(), s.peer_features()),
-                                None => send_enabled(None),
-                            };
-                            let send = ui.add_enabled_ui(send_ok, |ui| {
-                                theme::dropdown(ui, None, "파일 보내기", |ui| {
-                                    if ui.button("파일…").clicked() {
-                                        pick = Some(PickKind::Files);
-                                        ui.close();
-                                    }
-                                    if ui.button("폴더…").clicked() {
-                                        pick = Some(PickKind::Folders);
-                                        ui.close();
-                                    }
-                                })
-                            });
-                            let (send_button, send_menu) = send.inner;
-                            open |= send_menu.is_some();
-                            if let Some(tip) = send_tip {
-                                send_button.on_disabled_hover_text(tip);
-                            }
-                            ui.separator();
-
-                            // Picture and sound.
-                            let before = (self.quality, self.fps);
-                            let fps_ok = self
-                                .session
-                                .as_ref()
-                                .and_then(|s| s.peer_features())
-                                .is_some_and(|b| b & features::SET_FPS != 0);
-                            let (_, screen) = theme::dropdown(ui, None, "화면", |ui| {
-                                ui.set_min_width(170.0);
-                                ui.label(theme::muted("화질").small());
-                                for q in [Quality::Sharp, Quality::Auto, Quality::Fast] {
-                                    ui.selectable_value(&mut self.quality, q, q.label());
-                                }
-                                ui.separator();
-                                ui.label(theme::muted("초당 프레임").small());
-                                ui.add_enabled_ui(fps_ok, |ui| {
-                                    for f in FPS_CHOICES {
-                                        ui.selectable_value(&mut self.fps, f, format!("{f} fps"));
-                                    }
-                                })
-                                .response
-                                .on_disabled_hover_text("원격 PC의 프로그램을 새 버전으로 설치하면 바꿀 수 있습니다.");
-                                if fps_ok {
-                                    ui.label(
-                                        theme::muted("원격 PC 모니터의 주사율보다\n높게는 나오지 않습니다.").small(),
-                                    );
+                                    let st = s.stats();
+                                    ui.label(theme::muted(format!("{:.0}ms  {:.0}fps", st.rtt_ms, st.fps)).small())
+                                        .on_hover_text("응답 시간과 초당 받은 화면 수");
                                 }
                             });
-                            open |= screen.is_some();
-                            if (self.quality, self.fps) != before {
-                                if let Some(s) = &self.session {
-                                    if self.quality != before.0 {
-                                        s.set_bitrate(self.quality.kbps());
-                                    }
-                                    if self.fps != before.1 {
-                                        LAST_FPS.store(self.fps, Ordering::Relaxed);
-                                        s.set_fps(self.fps);
-                                    }
-                                }
-                            }
-                            let muted = self.sound.muted();
-                            let label = if muted {
-                                "꺼짐".to_string()
-                            } else {
-                                format!("{}%", self.sound.volume())
-                            };
-                            let (_, sound) = theme::dropdown(ui, Some(theme::Icon::Speaker { muted }), &label, |ui| {
-                                ui.set_min_width(220.0);
-                                let mut on = !muted;
-                                ui.horizontal(|ui| {
-                                    ui.label("원격 PC 소리");
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if theme::switch(ui, &mut on).changed() {
-                                            self.sound.set_muted(!on);
-                                            LAST_MUTED.store(!on, Ordering::Relaxed);
-                                        }
-                                    });
-                                });
-                                let mut vol = self.sound.volume();
-                                let slider = ui.add_enabled(
-                                    on,
-                                    egui::Slider::new(&mut vol, 0..=200).suffix("%"),
-                                );
-                                if slider.changed() {
-                                    self.sound.set_volume(vol);
-                                    LAST_VOLUME.store(vol, Ordering::Relaxed);
-                                }
-                                if !self.sound.active() {
-                                    ui.label(theme::muted("원격 PC에서 소리가 나면 들립니다.").small());
-                                }
-                            });
-                            open |= sound.is_some();
-                            ui.separator();
-
-                            // State and the way out.
-                            if let Some(s) = &self.session {
-                                let st = s.stats();
-                                ui.label(theme::muted(format!("{:.0}ms  {:.0}fps", st.rtt_ms, st.fps)).small())
-                                    .on_hover_text("응답 시간과 초당 받은 화면 수");
-                            }
-                            if ui.add(theme::ghost(egui::RichText::new("끊기").color(theme::DANGER)))
-                                .on_hover_text("연결을 끊고 창을 닫습니다")
-                                .clicked()
-                            {
-                                disconnect = true;
-                            }
                             self.menu_open = open;
                         });
                     });
+                let r = ui.min_rect();
+                ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::LINE));
             });
         if disconnect {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

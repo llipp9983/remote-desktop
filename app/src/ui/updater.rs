@@ -66,6 +66,11 @@ impl Updater {
         *self.phase.lock().unwrap() = p;
     }
 
+    /// A check asked for by hand shows the window again after [나중에].
+    pub fn forget_later(&mut self) {
+        self.later = None;
+    }
+
     pub fn check_now(&mut self, ctx: &egui::Context, by_hand: bool) {
         if matches!(self.phase(), Phase::Checking { .. } | Phase::Downloading(_) | Phase::Installing) {
             return;

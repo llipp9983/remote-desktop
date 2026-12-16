@@ -202,89 +202,8 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// Small drawn icons (the fonts lack ▾ and 🔊).
-#[derive(Clone, Copy)]
-pub enum Icon {
-    Speaker { muted: bool },
-}
-
-/// A button that opens a menu below it: optional leading icon, label, a drawn
-/// chevron. The menu stays open while it is clicked inside. Returns the
-/// button and, while open, what `add` returned.
-pub fn dropdown<R>(
-    ui: &mut egui::Ui,
-    lead: Option<Icon>,
-    text: &str,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> (egui::Response, Option<R>) {
-    // Spaces keep room for the drawn icons (a space is about 4 px).
-    let label = format!("{}{text}    ", if lead.is_some() { "     " } else { "" });
-    let resp = ui.add(egui::Button::new(label));
-    let colour = ui.style().interact(&resp).fg_stroke.color;
-    let pad = ui.spacing().button_padding.x;
-    let p = ui.painter();
-    let c = egui::pos2(resp.rect.right() - pad - 4.0, resp.rect.center().y + 1.0);
-    p.line(
-        vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(0.0, 1.5), c + egui::vec2(4.0, -2.5)],
-        Stroke::new(1.5, colour),
-    );
-    if let Some(Icon::Speaker { muted }) = lead {
-        let c = egui::pos2(resp.rect.left() + pad + 7.0, resp.rect.center().y);
-        speaker(p, c, muted, colour);
-    }
-    let menu = egui::Popup::menu(&resp)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(add);
-    (resp, menu.map(|m| m.inner))
-}
-
-fn speaker(p: &egui::Painter, c: egui::Pos2, muted: bool, colour: Color32) {
-    let at = |x: f32, y: f32| c + egui::vec2(x, y);
-    p.add(egui::Shape::convex_polygon(
-        vec![at(-7.0, -2.5), at(-4.0, -2.5), at(0.0, -6.0), at(0.0, 6.0), at(-4.0, 2.5), at(-7.0, 2.5)],
-        colour,
-        Stroke::NONE,
-    ));
-    let s = Stroke::new(1.4, colour);
-    if muted {
-        p.line_segment([at(3.0, -3.0), at(8.0, 2.0)], s);
-        p.line_segment([at(3.0, 2.0), at(8.0, -3.0)], s);
-    } else {
-        for r in [3.5_f32, 6.5] {
-            let pts = (0..=8)
-                .map(|i| {
-                    let a = (-50.0 + 12.5 * i as f32).to_radians();
-                    at(r * a.cos(), r * a.sin())
-                })
-                .collect();
-            p.line(pts, s);
-        }
-    }
-}
-
 /// The frame of every dialog: white, rounded, 22 px inside.
 pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.global_style()).inner_margin(Margin::same(22))
 }
 
-/// A pushpin toggle: upright and blue when on, tilted and grey when off.
-pub fn pin_toggle(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let p = ui.painter();
-    if on {
-        p.rect_filled(rect, 6.0, ACCENT_TINT);
-    } else if resp.hovered() {
-        p.rect_filled(rect, 6.0, egui::Color32::from_black_alpha(14));
-    }
-    let colour = if on { ACCENT } else { MUTED };
-    let c = rect.center();
-    // Drawn upright around the centre, then turned 45 degrees when off.
-    let (sin, cos) = if on { (0.0f32, 1.0f32) } else { (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2) };
-    let at = |x: f32, y: f32| c + egui::vec2(x * cos - y * sin, x * sin + y * cos);
-    let head = vec![at(-3.5, -7.0), at(3.5, -7.0), at(3.0, -1.5), at(5.5, 1.5), at(-5.5, 1.5), at(-3.0, -1.5)];
-    p.add(egui::Shape::convex_polygon(head, colour, egui::Stroke::NONE));
-    p.line_segment([at(0.0, 1.5), at(0.0, 7.5)], egui::Stroke::new(1.6, colour));
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "상단 메뉴 고정"));
-    resp
-}
