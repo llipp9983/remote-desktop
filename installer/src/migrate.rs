@@ -88,6 +88,9 @@ pub fn remove_per_user_install(u: &UserLayout) {
     }
     let _ = std::fs::remove_file(&u.start_menu_lnk);
     let _ = std::fs::remove_file(&u.desktop_lnk);
+    for old in u.old_lnks() {
+        let _ = std::fs::remove_file(old); // the phase-1 install was "원격"
+    }
     // The exe may stay locked for a moment after its process ended.
     for _ in 0..10 {
         if std::fs::remove_dir_all(&u.dir).is_ok() || !u.dir.exists() {

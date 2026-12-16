@@ -83,7 +83,7 @@ fn error_box(text: &str) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (text, caption) = (wide(text), wide("원격"));
+    let (text, caption) = (wide(text), wide("ONVIA"));
     unsafe {
         MessageBoxW(
             None,
@@ -122,7 +122,7 @@ fn single_instance(dir: &std::path::Path) -> bool {
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return true;
         }
-        if let Ok(w) = FindWindowW(None, &HSTRING::from("원격")) {
+        if let Ok(w) = FindWindowW(None, &HSTRING::from("ONVIA")) {
             let _ = ShowWindow(w, SW_RESTORE);
             let _ = SetForegroundWindow(w);
         }
@@ -248,7 +248,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("원격")
+            .with_title("ONVIA")
             .with_icon(ui::theme::window_icon())
             .with_inner_size([560.0, 640.0])
             .with_min_inner_size([420.0, 400.0]),

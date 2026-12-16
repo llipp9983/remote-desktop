@@ -101,7 +101,7 @@ fn install(
     // Stop everything running from the files about to be replaced: the service
     // (it ends its agent), then the UI in every session.
     if updating {
-        service::stop(STOP_TIMEOUT).map_err(|e| format!("원격 서비스를 멈출 수 없습니다.\n\n{e}"))?;
+        service::stop(STOP_TIMEOUT).map_err(|e| format!("ONVIA 서비스를 멈출 수 없습니다.\n\n{e}"))?;
     }
     let machine_ui_was_running = sys::close_running(&m.app_exe()) > 0;
     // The phase-1 app (and the host it runs) ends now; its registration and files
@@ -132,7 +132,7 @@ fn install(
             return Err(format!("{e}\n\n설치를 취소하고 원래대로 되돌렸습니다."));
         }
         return Err(format!(
-            "{e}\n\n설치를 다 되돌리지 못했습니다. 설정 → 앱에서 원격을 제거하세요.\n\n{}",
+            "{e}\n\n설치를 다 되돌리지 못했습니다. 설정 → 앱에서 ONVIA를 제거하세요.\n\n{}",
             problems.join("\n")
         ));
     }
@@ -142,7 +142,7 @@ fn install(
 
     let launch = if was_running {
         Some("--autostart") // it was running before: bring it back, as at sign-in
-    } else if !silent && !updating && sys::ask("설치가 끝났습니다. 지금 원격을 실행할까요?") {
+    } else if !silent && !updating && sys::ask("설치가 끝났습니다. 지금 ONVIA를 실행할까요?") {
         Some("")
     } else {
         None
@@ -207,13 +207,16 @@ fn install_machine(m: &MachineLayout, u: &UserLayout, fresh: bool, prepared: &mu
     setup_log(&m.data_dir, &moved, &migrated, u);
 
     sys::set_sas_policy().map_err(|e| format!("Ctrl+Alt+Del 허용 정책을 설정할 수 없습니다.\n\n{e}"))?;
-    service::install_or_update(&m.app_exe()).map_err(|e| format!("원격 서비스를 등록할 수 없습니다.\n\n{e}"))?;
-    service::start().map_err(|e| format!("원격 서비스를 시작할 수 없습니다.\n\n{e}"))?;
+    service::install_or_update(&m.app_exe()).map_err(|e| format!("ONVIA 서비스를 등록할 수 없습니다.\n\n{e}"))?;
+    service::start().map_err(|e| format!("ONVIA 서비스를 시작할 수 없습니다.\n\n{e}"))?;
 
     sys::set_autostart(&paths::autostart_command(&m.app_exe()))
         .map_err(|e| format!("자동 실행을 등록할 수 없습니다.\n\n{e}"))?;
     for lnk in [&m.start_menu_lnk, &m.desktop_lnk] {
         sys::shortcut(lnk, &m.app_exe(), &m.dir).map_err(|e| fail("바로 가기를 만들 수 없습니다", lnk, e))?;
+    }
+    for old in m.old_lnks() {
+        let _ = std::fs::remove_file(old); // the name before ONVIA
     }
     Ok(())
 }
@@ -276,7 +279,7 @@ fn setup_log(data_dir: &Path, moved: &[std::path::PathBuf], migrated: &migrate::
 }
 
 fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), String> {
-    if !silent && !sys::ask("원격을 이 컴퓨터에서 제거할까요?") {
+    if !silent && !sys::ask("ONVIA를 이 컴퓨터에서 제거할까요?") {
         return Ok(());
     }
     let delete_data = !silent
@@ -299,6 +302,9 @@ fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), Stri
     sys::remove_autostart();
     let _ = std::fs::remove_file(&m.start_menu_lnk);
     let _ = std::fs::remove_file(&m.desktop_lnk);
+    for old in m.old_lnks() {
+        let _ = std::fs::remove_file(old);
+    }
     sys::remove_sas_policy(); // reads its marker from the apps entry: before unregistering
     sys::unregister_uninstall();
     if delete_data {
@@ -317,9 +323,9 @@ fn uninstall(m: &MachineLayout, u: &UserLayout, silent: bool) -> Result<(), Stri
     }
     if !silent {
         if problems.is_empty() {
-            sys::info("원격을 제거했습니다.");
+            sys::info("ONVIA를 제거했습니다.");
         } else {
-            sys::info(&format!("원격을 제거했지만 일부는 지우지 못했습니다.\n\n{}", problems.join("\n")));
+            sys::info(&format!("ONVIA를 제거했지만 일부는 지우지 못했습니다.\n\n{}", problems.join("\n")));
         }
     }
     Ok(())
@@ -341,7 +347,7 @@ fn write_exe(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&tmp);
     Err(fail(
-        "파일을 바꿀 수 없습니다. 원격이 실행 중이면 닫고 다시 시도하세요",
+        "파일을 바꿀 수 없습니다. ONVIA가 실행 중이면 닫고 다시 시도하세요",
         path,
         last.unwrap(),
     ))

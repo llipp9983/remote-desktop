@@ -103,7 +103,7 @@ pub enum AppEvent {
 
 /// Shown where the network error goes when the agent is a different version.
 pub const SERVICE_VERSION_MISMATCH: &str =
-    "원격 서비스와 버전이 다릅니다. 설치 파일을 다시 실행하세요";
+    "ONVIA 서비스와 버전이 다릅니다. 설치 파일을 다시 실행하세요";
 
 /// Who runs the host side.
 pub enum HostLink {

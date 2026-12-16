@@ -1,14 +1,16 @@
 //! Where things go, and the exact strings written to the registry (pure, tested).
 use std::path::{Path, PathBuf};
 
-pub const APP_NAME: &str = "원격";
+pub const APP_NAME: &str = "ONVIA";
+/// The name before ONVIA: its shortcuts are removed when installing or uninstalling.
+pub const OLD_APP_NAME: &str = "원격";
 /// Value name under `...\CurrentVersion\Run`, key name under `...\Uninstall`,
 /// and the folder name under Program Files / ProgramData / AppData.
 pub const REG_NAME: &str = "Remote";
 
 /// Same value as `control::SERVICE_NAME` in the app (separate workspace).
 pub const SERVICE_NAME: &str = "RemoteDesktopHost";
-pub const SERVICE_DISPLAY: &str = "원격 호스트";
+pub const SERVICE_DISPLAY: &str = "ONVIA 호스트";
 pub const SERVICE_DESCRIPTION: &str =
     "로그인 화면과 관리자 권한 창에서도 이 컴퓨터를 원격으로 조작할 수 있게 합니다.";
 /// Machine data folder ACL; same string as `DATA_SDDL` in the app's agent.
@@ -22,7 +24,7 @@ pub struct MachineLayout {
     pub data_dir: PathBuf,
     /// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\원격.lnk`
     pub start_menu_lnk: PathBuf,
-    /// `%PUBLIC%\Desktop\원격.lnk`
+    /// `%PUBLIC%\Desktop\ONVIA.lnk`
     pub desktop_lnk: PathBuf,
 }
 
@@ -49,6 +51,11 @@ impl MachineLayout {
 
     pub fn app_exe(&self) -> PathBuf {
         self.dir.join("remote.exe")
+    }
+
+    /// The shortcuts under the old name ("원격.lnk"), beside the current ones.
+    pub fn old_lnks(&self) -> [PathBuf; 2] {
+        old_lnks(&self.start_menu_lnk, &self.desktop_lnk)
     }
 
     pub fn uninstaller(&self) -> PathBuf {
@@ -93,6 +100,16 @@ impl UserLayout {
     pub fn app_exe(&self) -> PathBuf {
         self.dir.join("remote.exe")
     }
+
+    /// The shortcuts under the old name ("원격.lnk"), beside the current ones.
+    pub fn old_lnks(&self) -> [PathBuf; 2] {
+        old_lnks(&self.start_menu_lnk, &self.desktop_lnk)
+    }
+}
+
+fn old_lnks(start_menu: &Path, desktop: &Path) -> [PathBuf; 2] {
+    let old = format!("{OLD_APP_NAME}.lnk");
+    [start_menu.with_file_name(&old), desktop.with_file_name(&old)]
 }
 
 /// The service's command line: quoted path plus `--service` (as the SCM stores it).
@@ -110,14 +127,14 @@ pub fn autostart_command(exe: &Path) -> String {
 pub fn install_question(version: &str, updating: bool, per_user_before: bool) -> String {
     let mut q = if updating {
         format!(
-            "원격을 새 버전({version})으로 업데이트할까요?\n\n\
-             실행 중인 원격은 닫혔다가 다시 켜집니다. 등록된 컴퓨터와 코드는 그대로 유지됩니다.\n\
+            "ONVIA를 새 버전({version})으로 업데이트할까요?\n\n\
+             실행 중인 ONVIA는 닫혔다가 다시 켜집니다. 등록된 컴퓨터와 코드는 그대로 유지됩니다.\n\
              다른 사용자 계정에서 실행 중이던 원격 창은 그 사용자가 다음에 로그인할 때 다시 열립니다."
         )
     } else {
-        "원격을 이 컴퓨터에 설치할까요?\n\n\
+        "ONVIA를 이 컴퓨터에 설치할까요?\n\n\
          · 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n\
-         · 로그인하면 원격 창이 최소화된 채로 열립니다.\n\
+         · 로그인하면 ONVIA 창이 최소화된 채로 열립니다.\n\
          · 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다."
             .to_string()
     };
@@ -212,8 +229,15 @@ mod tests {
         assert_eq!(l.app_exe(), Path::new(r"C:\Program Files\Remote\remote.exe"));
         assert_eq!(l.uninstaller(), Path::new(r"C:\Program Files\Remote\uninstall.exe"));
         assert_eq!(l.data_dir, Path::new(r"C:\ProgramData\Remote"));
-        assert_eq!(l.start_menu_lnk, Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\원격.lnk"));
-        assert_eq!(l.desktop_lnk, Path::new(r"C:\Users\Public\Desktop\원격.lnk"));
+        assert_eq!(l.start_menu_lnk, Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\ONVIA.lnk"));
+        assert_eq!(l.desktop_lnk, Path::new(r"C:\Users\Public\Desktop\ONVIA.lnk"));
+        assert_eq!(
+            l.old_lnks(),
+            [
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\원격.lnk"),
+                PathBuf::from(r"C:\Users\Public\Desktop\원격.lnk"),
+            ]
+        );
     }
 
     #[test]
@@ -227,7 +251,7 @@ mod tests {
     #[test]
     fn fixed_names() {
         assert_eq!(SERVICE_NAME, "RemoteDesktopHost");
-        assert_eq!(SERVICE_DISPLAY, "원격 호스트");
+        assert_eq!(SERVICE_DISPLAY, "ONVIA 호스트");
         assert_eq!(DATA_SDDL, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         assert_eq!(SERVICE_DESCRIPTION, "로그인 화면과 관리자 권한 창에서도 이 컴퓨터를 원격으로 조작할 수 있게 합니다.");
     }
@@ -235,14 +259,14 @@ mod tests {
     #[test]
     fn install_question_text() {
         // The location is asked right after (location_question).
-        let fresh = "원격을 이 컴퓨터에 설치할까요?\n\n· 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n· 로그인하면 원격 창이 최소화된 채로 열립니다.\n· 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.";
+        let fresh = "ONVIA를 이 컴퓨터에 설치할까요?\n\n· 컴퓨터가 켜지면 서비스로 자동 실행되어, 로그인 전 화면과 관리자 권한 창도 원격으로 조작할 수 있습니다.\n· 로그인하면 ONVIA 창이 최소화된 채로 열립니다.\n· 시작 메뉴와 바탕 화면에 바로 가기를 만듭니다.";
         assert_eq!(install_question("0.1.0", false, false), fresh);
         assert_eq!(
             install_question("0.1.0", false, true),
             format!("{fresh}\n\n이전에 설치한 원격(사용자별 설치)은 지우고, 코드와 등록된 기기는 그대로 옮깁니다.")
         );
         let update = install_question("0.2.0", true, false);
-        assert!(update.starts_with("원격을 새 버전(0.2.0)으로 업데이트할까요?"), "{update}");
+        assert!(update.starts_with("ONVIA를 새 버전(0.2.0)으로 업데이트할까요?"), "{update}");
         assert!(update.contains("다음에 로그인할 때 다시 열립니다"), "{update}");
     }
 
@@ -287,9 +311,9 @@ mod tests {
         assert_eq!(l.data_dir, Path::new(r"C:\Users\Kim Lee\AppData\Roaming\Remote"));
         assert_eq!(
             l.start_menu_lnk,
-            Path::new(r"C:\Users\Kim Lee\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\원격.lnk")
+            Path::new(r"C:\Users\Kim Lee\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\ONVIA.lnk")
         );
-        assert_eq!(l.desktop_lnk, Path::new(r"C:\Users\Kim Lee\OneDrive\바탕 화면\원격.lnk"));
+        assert_eq!(l.desktop_lnk, Path::new(r"C:\Users\Kim Lee\OneDrive\바탕 화면\ONVIA.lnk"));
     }
 
     #[test]
@@ -305,7 +329,7 @@ mod tests {
         let m = MachineLayout::new(Path::new(r"D:\Apps"), Path::new(r"C:\ProgramData"), Path::new(r"C:\Users\Public\Desktop"));
         let e = uninstall_entry(&m, "0.1.0", 10 * 1024 * 1024);
         let get = |k: &str| e.strings.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("DisplayName"), Some("원격"));
+        assert_eq!(get("DisplayName"), Some("ONVIA"));
         assert_eq!(
             get("UninstallString"),
             Some(r#""D:\Apps\Remote\uninstall.exe" --uninstall"#)

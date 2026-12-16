@@ -283,7 +283,7 @@ pub fn existing_dir_msg(p: &Path) -> String {
 /// place is unsafe, not who made it.
 pub fn unsafe_folder_msg(p: &Path) -> String {
     format!(
-        "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 원격 서비스를 두기에 안전하지 않습니다.\n\n\
+        "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 ONVIA 서비스를 두기에 안전하지 않습니다.\n\n\
          드라이브(예: D:\\)를 고르면 D:\\Remote에 설치됩니다. 또는 Program Files 안을 고르세요.\n\n{}",
         p.display()
     )
@@ -913,7 +913,7 @@ mod tests {
     fn unsafe_folder_text_is_pinned() {
         assert_eq!(
             unsafe_folder_msg(Path::new(r"D:\Games")),
-            "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 원격 서비스를 두기에 안전하지 않습니다.\n\n\
+            "이 폴더는 관리자 권한 없이도 바꿀 수 있는 곳이라, 로그인 화면에서도 도는 ONVIA 서비스를 두기에 안전하지 않습니다.\n\n\
              드라이브(예: D:\\)를 고르면 D:\\Remote에 설치됩니다. 또는 Program Files 안을 고르세요.\n\nD:\\Games"
         );
         // A folder above that users can change gets the same text.

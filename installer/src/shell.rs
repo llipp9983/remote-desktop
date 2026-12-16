@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub fn launch_unelevated(exe: &Path, args: &str, workdir: &Path) -> Result<(), String> {
-    unsafe { shell_execute(exe, args, workdir) }.map_err(|e| format!("원격을 실행할 수 없습니다: {e}"))
+    unsafe { shell_execute(exe, args, workdir) }.map_err(|e| format!("ONVIA를 실행할 수 없습니다: {e}"))
 }
 
 unsafe fn shell_execute(exe: &Path, args: &str, workdir: &Path) -> windows::core::Result<()> {

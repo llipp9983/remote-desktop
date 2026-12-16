@@ -163,7 +163,7 @@ mod tests {
     fn registration_values() {
         let i = info(Path::new(r"C:\Program Files\Remote\remote.exe"));
         assert_eq!(i.name, "RemoteDesktopHost");
-        assert_eq!(i.display_name, "원격 호스트");
+        assert_eq!(i.display_name, "ONVIA 호스트");
         assert_eq!(i.launch_arguments, vec![OsString::from("--service")]);
         assert_eq!(i.account_name, Some(OsString::from("LocalSystem")));
         assert_eq!(i.start_type, ServiceStartType::AutoStart);

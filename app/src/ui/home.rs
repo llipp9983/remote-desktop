@@ -104,7 +104,7 @@ impl HomeUi {
             ui.label(egui::RichText::new(e).color(theme::DANGER));
             ui.add_space(6.0);
         } else if view.service == Some(ServiceState::Connecting) && self.tab != Tab::ThisPc {
-            ui.label(theme::muted("원격 서비스에 연결하는 중…"));
+            ui.label(theme::muted("ONVIA 서비스에 연결하는 중…"));
             ui.add_space(6.0);
         }
         let mut stop = None;
@@ -566,7 +566,7 @@ enum Level {
 fn service_status(service: Option<ServiceState>, error: Option<&str>, waited: Duration) -> (Level, &str, &str) {
     const REINSTALL: &str = "계속 이러면 RemoteSetup.exe로 다시 설치하거나 PC를 다시 시작하세요.";
     match (service, error) {
-        (_, Some(e)) => (Level::Bad, "원격 서비스에 문제가 있습니다", e),
+        (_, Some(e)) => (Level::Bad, "ONVIA 서비스에 문제가 있습니다", e),
         (None, None) => (
             Level::Partial,
             "로그인한 동안에만 연결됩니다",
@@ -575,12 +575,12 @@ fn service_status(service: Option<ServiceState>, error: Option<&str>, waited: Du
         (Some(ServiceState::Connected), None) => (
             Level::Good,
             "로그인 화면에서도 연결됩니다",
-            "원격 서비스가 켜져 있습니다. PC가 켜지면 자동으로 시작되고, 잠금·로그인 화면에서도 연결을 받습니다.",
+            "ONVIA 서비스가 켜져 있습니다. PC가 켜지면 자동으로 시작되고, 잠금·로그인 화면에서도 연결을 받습니다.",
         ),
         (Some(ServiceState::Connecting), None) if waited < SERVICE_SILENT_AFTER => {
-            (Level::Partial, "원격 서비스를 확인하는 중…", "잠시만 기다리세요.")
+            (Level::Partial, "ONVIA 서비스를 확인하는 중…", "잠시만 기다리세요.")
         }
-        (Some(ServiceState::Connecting), None) => (Level::Bad, "원격 서비스가 응답하지 않습니다", REINSTALL),
+        (Some(ServiceState::Connecting), None) => (Level::Bad, "ONVIA 서비스가 응답하지 않습니다", REINSTALL),
     }
 }
 

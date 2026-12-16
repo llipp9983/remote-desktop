@@ -89,7 +89,7 @@ pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
         dialog
             .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
             .map_err(fail)?;
-        let _ = dialog.SetTitle(&HSTRING::from("원격을 설치할 폴더 선택"));
+        let _ = dialog.SetTitle(&HSTRING::from("ONVIA를 설치할 폴더 선택"));
         let _ = dialog.SetOkButtonLabel(&HSTRING::from("이 폴더에 설치"));
         if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
             let _ = dialog.SetFolder(&folder);

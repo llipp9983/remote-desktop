@@ -137,7 +137,7 @@ impl Quality {
 }
 
 /// Tooltip of the disabled [Ctrl+Alt+Del] button.
-const SAS_UNAVAILABLE: &str = "상대 컴퓨터에 원격이 설치되어 있어야 보낼 수 있습니다";
+const SAS_UNAVAILABLE: &str = "상대 컴퓨터에 ONVIA가 설치되어 있어야 보낼 수 있습니다";
 
 /// [Ctrl+Alt+Del] button state from the host's `HostCaps` (`None` = not received,
 /// e.g. an older host): `(enabled, tooltip while disabled)`.
@@ -171,7 +171,7 @@ pub fn monitor_buttons(m: Option<&(Vec<MonitorInfo>, String)>) -> Vec<(String, S
 }
 
 /// Tooltip of the disabled [파일 보내기 ▾] and what a refused drop says.
-pub const UPDATE_NEEDED: &str = "상대 컴퓨터의 원격을 새 버전으로 업데이트해야 파일을 보낼 수 있습니다";
+pub const UPDATE_NEEDED: &str = "상대 컴퓨터의 ONVIA를 새 버전으로 업데이트해야 파일을 보낼 수 있습니다";
 /// Shown over the picture while files are dragged over the window.
 pub const DROP_HINT: &str = "여기에 놓으면 상대 PC 바탕화면으로 보냅니다";
 
@@ -1339,7 +1339,7 @@ mod tests {
         assert!(!sas_button(None).0);
         assert_eq!(
             sas_button(None).1,
-            Some("상대 컴퓨터에 원격이 설치되어 있어야 보낼 수 있습니다")
+            Some("상대 컴퓨터에 ONVIA가 설치되어 있어야 보낼 수 있습니다")
         );
     }
 
@@ -1389,7 +1389,7 @@ mod tests {
         assert_eq!(send_button(false, Some(features::PUSH)), (true, None));
         assert_eq!(
             UPDATE_NEEDED,
-            "상대 컴퓨터의 원격을 새 버전으로 업데이트해야 파일을 보낼 수 있습니다"
+            "상대 컴퓨터의 ONVIA를 새 버전으로 업데이트해야 파일을 보낼 수 있습니다"
         );
         assert_eq!(DROP_HINT, "여기에 놓으면 상대 PC 바탕화면으로 보냅니다");
     }

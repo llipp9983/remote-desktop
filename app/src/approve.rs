@@ -24,9 +24,9 @@ const SERVICE_HINT_AFTER: Duration = Duration::from_secs(5);
 /// Shown when the service is installed but not running (stopped, or given up by
 /// the SCM after repeated failures).
 pub const SERVICE_OFF: &str =
-    "원격 서비스가 꺼져 있습니다. 컴퓨터를 다시 시작하거나 설치 파일을 다시 실행하세요.";
+    "ONVIA 서비스가 꺼져 있습니다. 컴퓨터를 다시 시작하거나 설치 파일을 다시 실행하세요.";
 /// Shown when the pipe's server is not the service's agent (trust check failed).
-pub const SERVICE_UNTRUSTED: &str = "원격 서비스를 확인할 수 없습니다. 설치 파일을 다시 실행해 주세요.";
+pub const SERVICE_UNTRUSTED: &str = "ONVIA 서비스를 확인할 수 없습니다. 설치 파일을 다시 실행해 주세요.";
 
 /// What to tell the user while service mode is not connected: nothing until it
 /// has `waited_long` (down for [`SERVICE_HINT_AFTER`]: the agent may just be
