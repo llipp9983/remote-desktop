@@ -14,8 +14,9 @@ pub const INK: Color32 = Color32::from_rgb(0x1B, 0x22, 0x2E);
 pub const MUTED: Color32 = Color32::from_rgb(0x67, 0x6F, 0x7C);
 pub const LINE: Color32 = Color32::from_rgb(0xE1, 0xE4, 0xE9);
 /// The one accent: primary buttons, switches, selection.
-pub const ACCENT: Color32 = Color32::from_rgb(0x26, 0x43, 0x8C);
-pub const ACCENT_TINT: Color32 = Color32::from_rgb(0xE6, 0xEB, 0xF6);
+/// The ONVIA mark's blue, a step darker so white text on it reads well.
+pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x52, 0xD9);
+pub const ACCENT_TINT: Color32 = Color32::from_rgb(0xE3, 0xEC, 0xFC);
 /// A computer that is on.
 pub const LIVE: Color32 = Color32::from_rgb(0x1F, 0x9D, 0x61);
 pub const OFF: Color32 = Color32::from_rgb(0xB4, 0xB9, 0xC2);
@@ -26,7 +27,7 @@ pub const NOTICE_INK: Color32 = Color32::from_rgb(0x6A, 0x48, 0x00);
 
 const FONTS: &str = r"C:\Windows\Fonts";
 
-/// The logo (navy tile, screen, pointer) as raw RGBA, made by `assets/logo.py`.
+/// The ONVIA mark (square, transparent) as raw RGBA, made by `assets/logo.py`.
 const ICON64: &[u8] = include_bytes!("../../assets/icon64.rgba");
 const LOGO128: &[u8] = include_bytes!("../../assets/logo128.rgba");
 
@@ -35,10 +36,23 @@ pub fn window_icon() -> Arc<egui::IconData> {
     Arc::new(egui::IconData { rgba: ICON64.to_vec(), width: 64, height: 64 })
 }
 
-/// The logo as a texture (for the main window's header).
+/// The ONVIA mark as a texture (empty states).
 pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
     let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], LOGO128);
     ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+}
+
+/// Mark + "ONVIA" on one line, drawn at 2x (`assets/wordmark.txt` has its size).
+const WORDMARK: &[u8] = include_bytes!("../../assets/wordmark.rgba");
+const WORDMARK_SIZE: &str = include_str!("../../assets/wordmark.txt");
+
+/// The header logo as a texture, and its size in points (half its pixels).
+pub fn wordmark(ctx: &egui::Context) -> (egui::TextureHandle, egui::Vec2) {
+    let mut it = WORDMARK_SIZE.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(1));
+    let (w, h) = (it.next().unwrap_or(1), it.next().unwrap_or(1));
+    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], WORDMARK);
+    let tex = ctx.load_texture("wordmark", img, egui::TextureOptions::LINEAR);
+    (tex, egui::vec2(w as f32, h as f32) / 2.0)
 }
 
 /// Extra font families (Malgun Gothic Bold / Semilight).

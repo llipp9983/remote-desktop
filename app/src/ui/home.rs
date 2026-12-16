@@ -28,6 +28,7 @@ enum Tab {
 #[derive(Default)]
 pub struct HomeUi {
     logo: Option<egui::TextureHandle>,
+    wordmark: Option<(egui::TextureHandle, egui::Vec2)>,
     /// Since when service mode waits for the agent (for "not answering").
     waiting_since: Option<Instant>,
     tab: Tab,
@@ -141,14 +142,10 @@ impl HomeUi {
         }
     }
 
-    /// Logo and name.
+    /// The ONVIA logo.
     fn header(&mut self, ui: &mut egui::Ui) {
-        let logo = self.logo.get_or_insert_with(|| theme::logo(ui.ctx())).clone();
-        ui.horizontal(|ui| {
-            ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(30.0, 30.0)));
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new("원격").size(20.0).family(theme::bold()).color(theme::INK));
-        });
+        let (tex, size) = self.wordmark.get_or_insert_with(|| theme::wordmark(ui.ctx())).clone();
+        ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
     }
 
     /// [연결하기] [이 컴퓨터]: a segmented control on a grey strip.
@@ -359,7 +356,14 @@ impl HomeUi {
         theme::list_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if peers.is_empty() {
+                let logo = self.logo.get_or_insert_with(|| theme::logo(ui.ctx())).clone();
                 row(ui, |ui| {
+                    ui.add(
+                        egui::Image::new(&logo)
+                            .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                            .tint(egui::Color32::from_white_alpha(110)),
+                    );
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.label("아직 연결한 컴퓨터가 없습니다");
                         ui.label(theme::muted("아래에 코드를 입력해 한 번 연결하면 여기에 저장되고, 다음부터는 클릭 한 번으로 연결됩니다.").small());

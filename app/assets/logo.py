@@ -1,39 +1,71 @@
-# Draws the logo: run from app/assets (needs Pillow). Writes logo.png, remote.ico,
-# logo128.rgba and icon64.rgba.
-import sys
-from PIL import Image, ImageDraw
-S = 1024
-NAVY = (0x26, 0x43, 0x8C, 255)
-WHITE = (255, 255, 255, 255)
+# Builds every logo file from the two ONVIA sources in brand/ (run from
+# app/assets, needs Pillow): the mark (already transparent) and the full logo
+# (on white; only its wordmark is used, its white turned to transparency).
+# Writes remote.ico, icon64.rgba (window icon), logo128.rgba (mark, square),
+# wordmark.rgba + wordmark.txt (header logo and its size), logo.png (preview).
+from PIL import Image
 
-def mark(size):
-    k = 4  # supersample
-    n = size * k
-    im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    u = n / 64.0
-    d.rounded_rectangle([1*u, 1*u, 63*u, 63*u], radius=14*u, fill=NAVY)
-    # screen outline
-    d.rounded_rectangle([12*u, 15*u, 50*u, 41*u], radius=4*u, outline=WHITE, width=round(3.6*u))
-    # stand
-    d.rectangle([29*u, 41*u, 33*u, 47*u], fill=WHITE)
-    d.rounded_rectangle([22*u, 46*u, 40*u, 50*u], radius=2*u, fill=WHITE)
-    # pointer: classic cursor, tip inside the screen; a navy edge keeps it apart from the outline
-    shape = [(0,0),(0,17),(4.3,13.2),(7.3,20.2),(10.4,18.9),(7.5,12),(13,12)]
-    sc, ox, oy = 1.45, 36.0, 27.0
-    pts = [((ox + x*sc)*u, (oy + y*sc)*u) for x, y in shape]
-    d.line(pts + [pts[0]], fill=NAVY, width=round(4.4*u), joint="curve")
-    d.polygon(pts, fill=NAVY)
-    d.polygon(pts, fill=WHITE)
-    return im.resize((size, size), Image.LANCZOS)
+mark_src = Image.open("brand/onvia-mark-source.webp").convert("RGBA")
+mark = mark_src.crop(mark_src.getbbox())
 
-big = mark(1024)
-big.save("logo.png")
-ico_sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-imgs = [mark(s) for s in ico_sizes]
-imgs[-1].save("remote.ico", sizes=[(s, s) for s in ico_sizes], append_images=imgs[:-1])
-m = mark(128)
-open("logo128.rgba", "wb").write(m.tobytes())
-m64 = mark(64)
-open("icon64.rgba", "wb").write(m64.tobytes())
-print("ok")
+full = Image.open("brand/onvia-full-source.webp").convert("RGB")
+
+def white_to_alpha(im):
+    """Colour-to-alpha against white: navy ink keeps its colour, white goes."""
+    out = Image.new("RGBA", im.size)
+    px, po = im.load(), out.load()
+    for y in range(im.height):
+        for x in range(im.width):
+            r, g, b = px[x, y]
+            a = max(255 - r, 255 - g, 255 - b)
+            if a < 8:
+                po[x, y] = (0, 0, 0, 0)
+                continue
+            f = 255 / a
+            un = lambda c: max(0, min(255, round(255 - (255 - c) * f)))
+            po[x, y] = (un(r), un(g), un(b), a)
+    return out
+
+# The wordmark is the right part of the full logo (right of the mark).
+text = white_to_alpha(full.crop((505, 540, full.width, 720)))
+text = text.crop(text.getbbox())
+
+def square(im, size, pad):
+    """`im` centred on a transparent square, `pad` (0..1) margin per side."""
+    inner = round(size * (1 - 2 * pad))
+    k = inner / max(im.size)
+    big = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(big, ((size - big.width) // 2, (size - big.height) // 2), big)
+    return out
+
+sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+icons = [square(mark, s, 0.02) for s in sizes]
+icons[-1].save("remote.ico", sizes=[(s, s) for s in sizes], append_images=icons[:-1])
+open("icon64.rgba", "wb").write(square(mark, 64, 0.02).tobytes())
+open("logo128.rgba", "wb").write(square(mark, 128, 0.02).tobytes())
+
+# Header logo: mark + wordmark on one line, 2x for sharpness (shown at 32 px tall).
+h = 64
+m = mark.resize((round(mark.width * h / mark.height), h), Image.LANCZOS)
+th = round(h * 0.56)
+t = text.resize((round(text.width * th / text.height), th), Image.LANCZOS)
+gap = round(h * 0.28)
+word = Image.new("RGBA", (m.width + gap + t.width, h), (0, 0, 0, 0))
+word.paste(m, (0, 0), m)
+word.paste(t, (m.width + gap, (h - th) // 2), t)
+open("wordmark.rgba", "wb").write(word.tobytes())
+open("wordmark.txt", "w").write(f"{word.width} {word.height}\n")
+
+preview = Image.new("RGBA", (word.width + 40, 140), (244, 245, 247, 255))
+preview.paste(word, (20, 10), word)
+dark = Image.new("RGBA", (64, 64), (32, 32, 32, 255))
+dark.paste(icons[6], (0, 0), icons[6])
+preview.paste(dark, (20, 76))
+for i, s in enumerate([16, 24, 32]):
+    tile = Image.new("RGBA", (s, s), (32, 32, 32, 255))
+    ic = square(mark, s, 0.02)
+    tile.paste(ic, (0, 0), ic)
+    preview.paste(tile, (100 + i * 44, 76))
+preview.save("logo.png")
+print("wordmark", word.size)
