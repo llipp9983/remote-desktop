@@ -42,6 +42,10 @@ static LAST_VOLUME: AtomicU32 = AtomicU32::new(crate::sound::DEFAULT_VOLUME);
 static LAST_MUTED: AtomicBool = AtomicBool::new(false);
 /// Height of the menu bar across the top of the window.
 const BAR_HEIGHT: f32 = 34.0;
+/// No picture yet: ask the host for one this often; after `NO_PICTURE_AFTER`
+/// say so (with [다시 연결]) instead of "화면을 받는 중…".
+const ASK_PICTURE_EVERY: Duration = Duration::from_secs(3);
+const NO_PICTURE_AFTER: Duration = Duration::from_secs(15);
 
 /// Shortest time between two restarts of a keyboard hook process that ended.
 const HOOK_REINSTALL_GAP: Duration = Duration::from_secs(2);
@@ -338,6 +342,10 @@ struct Inner {
     video_rect: Option<egui::Rect>,
     bar_rect: Option<egui::Rect>,
     first_frame_logged: bool,
+    /// When the window opened, and the last time a picture was asked for while
+    /// none had arrived.
+    opened_at: Instant,
+    asked_at: Option<Instant>,
     /// The monitor buttons' order for this computer (device names), set by dragging.
     monitor_order: Vec<String>,
     /// The monitor button being dragged.
@@ -440,6 +448,8 @@ impl SessionWindow {
             video_rect: None,
             bar_rect: None,
             first_frame_logged: false,
+            opened_at: Instant::now(),
+            asked_at: None,
             monitor_order: load_monitor_order(&crate::data_dir(), peer_id),
             monitor_drag: None,
             peer_id,
@@ -508,6 +518,28 @@ impl Inner {
             if let Ok(s) = Arc::try_unwrap(s) {
                 s.close();
             } // else: the forwarder still holds it for a moment; its drop closes it
+        }
+    }
+
+    /// No picture yet: ask again every few seconds (a lost first picture), and
+    /// say in the log how far the connection got.
+    fn no_picture_yet(&mut self, waited: Duration) {
+        let Some(s) = &self.session else { return };
+        if waited >= ASK_PICTURE_EVERY && self.asked_at.is_none_or(|t| t.elapsed() >= ASK_PICTURE_EVERY) {
+            let first = self.asked_at.is_none();
+            self.asked_at = Some(Instant::now());
+            s.request_keyframe();
+            let st = s.stats();
+            if first || waited >= NO_PICTURE_AFTER && waited < NO_PICTURE_AFTER + ASK_PICTURE_EVERY {
+                log!(
+                    "viewer: no picture after {:.0} s: {:.0} kbps received, rtt {:.0} ms, monitors {}, features {:?}; asked for a full picture",
+                    waited.as_secs_f32(),
+                    st.kbps,
+                    st.rtt_ms,
+                    s.monitors().map(|m| m.0.len()).unwrap_or(0),
+                    s.peer_features(),
+                );
+            }
         }
     }
 
@@ -827,6 +859,11 @@ impl Inner {
         let ctx = ui.ctx().clone();
         let mut action = WindowAction::None;
         if ui.input(|i| i.viewport().close_requested()) {
+            // Gone at once: the connection closes now and the window hides,
+            // whatever the main window is doing (it drops the window next).
+            log!("viewer: [X] on the window of {}", self.peer_id);
+            self.shutdown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return WindowAction::Close;
         }
         let ended = self.ended();
@@ -902,13 +939,37 @@ impl Inner {
                 f.clone(),
             ));
         } else if ended.is_none() {
-            ui.painter().text(
-                area.center(),
-                egui::Align2::CENTER_CENTER,
-                "화면을 받는 중…",
-                egui::FontId::proportional(18.0),
-                egui::Color32::GRAY,
-            );
+            let waited = self.opened_at.elapsed();
+            self.no_picture_yet(waited);
+            if waited < NO_PICTURE_AFTER {
+                ui.painter().text(
+                    area.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "화면을 받는 중…",
+                    egui::FontId::proportional(18.0),
+                    egui::Color32::GRAY,
+                );
+            } else {
+                egui::Area::new(egui::Id::unique(("nopic", self.id)))
+                    .fixed_pos(area.center() - egui::vec2(190.0, 50.0))
+                    .show(&ctx, |ui| {
+                        egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                            ui.set_width(344.0);
+                            ui.label(egui::RichText::new("상대 컴퓨터의 화면이 오지 않습니다").size(16.0));
+                            ui.label(theme::muted("계속 기다리는 중입니다. 오래 걸리면 다시 연결해 보세요.").small());
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(theme::primary("다시 연결")).clicked() {
+                                    action = WindowAction::Reconnect;
+                                }
+                                if ui.button("닫기").clicked() {
+                                    action = WindowAction::Close;
+                                }
+                            });
+                        });
+                    });
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         if ended.is_none() && focused {

@@ -309,6 +309,11 @@ impl ViewerSession {
         *self.shared.video_size.lock().unwrap()
     }
 
+    /// Asks the host for a full picture (when none arrived: a lost first one).
+    pub fn request_keyframe(&self) {
+        _ = self.out.send(Out::Msg(Control::RequestKeyframe));
+    }
+
     /// Asks the host for at most `fps` frames a second; `false` (nothing sent)
     /// when the host did not announce `features::SET_FPS`.
     pub fn set_fps(&self, fps: u32) -> bool {

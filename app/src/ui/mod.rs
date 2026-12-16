@@ -288,6 +288,10 @@ mod shot {
             });
             return;
         }
+        // `PREVIEW_KEEP`: leave the window open (to try it by hand).
+        if std::env::var_os("PREVIEW_KEEP").is_some() {
+            return;
+        }
         let Some(w) = windows.first() else { return };
         let n = ctx.cumulative_frame_nr();
         if SHOT_AT.load(Ordering::Relaxed) == 0 {

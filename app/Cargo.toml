@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 
 [[bin]]
@@ -33,7 +33,7 @@ rand.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 egui-wgpu = "0.38"
 bytemuck = "1"
-windows = { version = "0.101", features = ["Win32_UI_HiDpi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Pipes", "Win32_Networking_WinHttp"] }
+windows = { version = "0.101", features = ["Win32_UI_HiDpi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Pipes", "Win32_Networking_WinHttp", "Win32_System_Console"] }
 windows-service = "0.8"
 
 [features]
