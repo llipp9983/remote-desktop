@@ -22,6 +22,8 @@ pub struct RemoteApp {
     /// Started at sign-in: go to the tray once the window exists (a command
     /// sent before the first frame is ignored).
     start_minimized: bool,
+    /// Set by the thread of `watch_show_requests`.
+    show_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The notification-area icon ([X] hides the window there).
     tray: Option<crate::tray::Tray>,
     /// The tray's balloon was shown (once per run).
@@ -38,6 +40,7 @@ impl RemoteApp {
     ) -> RemoteApp {
         RemoteApp {
             start_minimized,
+            show_requested: Default::default(),
             state,
             home: home::HomeUi::default(),
             windows: Vec::new(),
@@ -102,10 +105,40 @@ pub(crate) mod watchdog {
 impl RemoteApp {
     /// The tray icon's clicks, and [X] on the main window: hide it in the tray
     /// (sessions and the host keep running). Without a tray icon [X] closes.
+    /// A second copy started for the same data asks this one to show its
+    /// window (see `single_instance`).
+    fn watch_show_requests(&self, ctx: &egui::Context) {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        let Some(&raw) = crate::SHOW_EVENT.get() else { return };
+        let (flag, c) = (self.show_requested.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("show-requests".into()).spawn(move || loop {
+            // SAFETY: the event handle lives as long as the process.
+            if unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) } != WAIT_OBJECT_0 {
+                break;
+            }
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            c.request_repaint();
+        });
+    }
+
     fn tray(&mut self, ctx: &egui::Context) {
         if self.tray.is_none() && ctx.cumulative_frame_nr() == 0 {
             let c = ctx.clone();
             self.tray = crate::tray::Tray::start(move || c.request_repaint());
+        }
+        if ctx.cumulative_frame_nr() == 0 {
+            self.watch_show_requests(ctx);
+        }
+        if self.show_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            log!("ui: opened again (the program was started a second time)");
+            for cmd in [
+                egui::ViewportCommand::Visible(true),
+                egui::ViewportCommand::Minimized(false),
+                egui::ViewportCommand::Focus,
+            ] {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
+            }
         }
         let Some(tray) = &self.tray else { return };
         while let Ok(e) = tray.events.try_recv() {

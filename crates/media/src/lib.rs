@@ -15,6 +15,7 @@ pub mod capture;
 pub mod convert;
 pub mod decode;
 pub mod encode;
+pub mod power;
 
 pub use capture::{CaptureResult, Capturer};
 pub use convert::Nv12Converter;

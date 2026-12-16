@@ -106,28 +106,45 @@ fn instance_mutex_name(dir: &std::path::Path) -> String {
     format!("Local\\RemoteDesktop-{:016x}", h.finish())
 }
 
-/// `true` if this is the only copy for `dir`. Otherwise brings the running copy's
-/// window to the front (e.g. the shortcut was opened while sign-in already started
-/// it minimized) and returns `false`. The mutex lives until the process exits.
+/// The event a second copy sets to ask the running one (same `dir`) to show
+/// its window; signaled by [`single_instance`], waited on by the UI.
+pub(crate) static SHOW_EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+/// `true` if this is the only copy for `dir`. Otherwise asks the running copy
+/// to show its window (e.g. the shortcut was opened while sign-in already
+/// started it in the tray) and returns `false`. The mutex lives until the
+/// process exits.
+///
+/// The running copy shows the window itself: a `ShowWindow` from here would
+/// leave its window library believing the window hidden, after which hiding
+/// it ([X] to the tray) did nothing.
 fn single_instance(dir: &std::path::Path) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
     };
-    let name = HSTRING::from(instance_mutex_name(dir));
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    let name = instance_mutex_name(dir);
+    let show = HSTRING::from(format!("{name}-show"));
     unsafe {
         // The handle is never closed: the mutex lives as long as this process.
-        if CreateMutexW(None, false, &name).is_err() {
+        if CreateMutexW(None, false, &HSTRING::from(name)).is_err() {
             return true; // cannot tell; run
         }
         if GetLastError() != ERROR_ALREADY_EXISTS {
+            if let Ok(e) = CreateEventW(None, false, false, &show) {
+                let _ = SHOW_EVENT.set(e.0 as isize);
+            }
             return true;
         }
-        if let Ok(w) = FindWindowW(None, &HSTRING::from("ONVIA")) {
-            let _ = ShowWindow(w, SW_RESTORE);
-            let _ = SetForegroundWindow(w);
+        // Started by the user, this copy may hand the foreground on.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        match OpenEventW(EVENT_MODIFY_STATE, false, &show) {
+            Ok(e) => {
+                let _ = SetEvent(e);
+            }
+            Err(_) => log!("remote: already running (an older version); open it from the tray icon"),
         }
     }
     false

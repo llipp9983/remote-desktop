@@ -776,6 +776,14 @@ fn capture_wait_ms(holding: bool, until_slot: Duration) -> u32 {
     ms.min(CAPTURE_WAIT_MS)
 }
 
+/// While capturing, the display and sleep idle timers are reset this often
+/// (well under the shortest power-saving timeout, 1 minute).
+const KEEP_AWAKE_EVERY: Duration = Duration::from_secs(20);
+/// No picture yet this long after the start: nudge the pointer to wake the
+/// display, at most `NUDGES` times (at 1.5 s, 3 s, 4.5 s).
+const NO_PICTURE_NUDGE: Duration = Duration::from_millis(1500);
+const NUDGES: u32 = 3;
+
 struct Pipeline {
     // Field order = drop order: encoder and converter before the device.
     enc: Encoder,
@@ -862,6 +870,12 @@ pub struct DesktopSource {
     last_encode: Option<Instant>,
     /// Newest captured image not encoded yet (it came before its frame slot).
     held: Option<ID3D11Texture2D>,
+    /// Display kept on while captured: when the idle timers were last reset,
+    /// and how the wait for the first picture goes (see [`DesktopSource::wake`]).
+    awake_at: Option<Instant>,
+    started: Instant,
+    sent_any: bool,
+    nudges: u32,
 }
 
 // SAFETY: the held texture belongs to the pipeline's multithread-protected device
@@ -885,7 +899,35 @@ impl DesktopSource {
             last_rebuild: Instant::now(),
             last_encode: None,
             held: None,
+            awake_at: None,
+            started: Instant::now(),
+            sent_any: false,
+            nudges: 0,
         })
+    }
+
+    /// Keeps the display on while it is captured, and wakes it when no
+    /// picture has gone out yet: with the display off (power saving) desktop
+    /// duplication delivers nothing, and the viewer waits on "화면을 받는 중".
+    fn wake(&mut self) {
+        let now = Instant::now();
+        if self.awake_at.is_none_or(|t| now - t >= KEEP_AWAKE_EVERY) {
+            self.awake_at = Some(now);
+            media::power::keep_awake();
+        }
+        if !self.sent_any
+            && self.nudges < NUDGES
+            && now - self.started >= NO_PICTURE_NUDGE * (self.nudges + 1)
+        {
+            self.nudges += 1;
+            let ok = media::power::nudge_display();
+            eprintln!(
+                "session: no picture {:.1} s after the start; display woken ({})",
+                (now - self.started).as_secs_f32(),
+                if ok { "pointer nudged" } else { "pointer input refused" }
+            );
+            self.pending_key = true;
+        }
     }
 
     /// Captures the primary display (output 0 if there is no primary).
@@ -1082,6 +1124,7 @@ impl FrameSource for DesktopSource {
         if force_key {
             self.pending_key = true;
         }
+        self.wake();
         if let Some(device) = self.wanted.take() {
             return Ok(self.switch(device));
         }
@@ -1089,7 +1132,12 @@ impl FrameSource for DesktopSource {
             return Ok(self.rebuild());
         }
         match self.step() {
-            Ok(ev) => Ok(ev),
+            Ok(ev) => {
+                if matches!(ev, SourceEvent::Encoded(_)) {
+                    self.sent_any = true;
+                }
+                Ok(ev)
+            }
             Err(e) => {
                 // DEVICE_REMOVED/RESET from capture, or a converter/encoder failure:
                 // start over with a fresh device.

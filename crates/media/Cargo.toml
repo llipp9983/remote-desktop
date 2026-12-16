@@ -9,6 +9,9 @@ thiserror.workspace = true
 windows-core = "0.101"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_System_Power",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
