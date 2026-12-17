@@ -121,6 +121,24 @@ pub fn launch(installer: &Path) -> Result<bool, String> {
     }
 }
 
+/// Where the portable copy sends the person for a new zip.
+pub const RELEASES_PAGE: &str = "https://github.com/llipp9983/remote-desktop/releases/latest";
+
+/// Opens the release page in the default browser.
+pub fn open_releases_page() -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let r = unsafe {
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(RELEASES_PAGE), None, None, SW_SHOWNORMAL)
+    };
+    if r.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("브라우저를 열 수 없습니다 (코드 {})", r.0 as isize))
+    }
+}
+
 /// The version the person chose to skip, kept in the data folder.
 pub fn skipped(dir: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join("update-skip.txt")).ok().map(|s| s.trim().to_string())

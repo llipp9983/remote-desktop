@@ -46,15 +46,33 @@ macro_rules! log {
 }
 
 
-/// `%APPDATA%\Remote\`, or `REMOTE_DATA_DIR` if set.
+/// `%APPDATA%\Remote\`, or `REMOTE_DATA_DIR` if set, or `data\` beside the exe
+/// in the portable copy (a `portable.txt` next to it).
 pub(crate) fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("REMOTE_DATA_DIR") {
         return PathBuf::from(d);
+    }
+    if let Some(d) = portable_data_dir() {
+        return d;
     }
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("Remote")
+}
+
+/// The marker file of the portable zip, next to `remote.exe`.
+pub(crate) const PORTABLE_MARKER: &str = "portable.txt";
+
+/// `<exe dir>\data` when this copy came from the portable zip.
+pub(crate) fn portable_data_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::current_exe().ok().and_then(|exe| portable_dir_of(&exe))).clone()
+}
+
+fn portable_dir_of(exe: &std::path::Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    dir.join(PORTABLE_MARKER).is_file().then(|| dir.join("data"))
 }
 
 /// Hidden smoke-test options: `--connect <CODE>` / `--connect-saved` (first saved
@@ -251,7 +269,8 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
-    log!("remote: started, data dir {}", dir.display());
+    let zip = if portable_data_dir().is_some() { " (portable zip)" } else { "" };
+    log!("remote: started, data dir {}{zip}", dir.display());
     let auto_connect = connect_arg();
     // Started at sign-in: stay out of the way until needed (an approval request
     // still brings the window up).
@@ -306,7 +325,7 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{instance_mutex_name, stop_handle_arg, user_helper_arg};
+    use super::{instance_mutex_name, portable_dir_of, stop_handle_arg, user_helper_arg, PORTABLE_MARKER};
     use std::path::Path;
 
     #[test]
@@ -346,5 +365,14 @@ mod tests {
         );
         assert_ne!(a, instance_mutex_name(Path::new(r"D:\test\viewer")));
         assert!(a.starts_with(r"Local\RemoteDesktop-"));
+    }
+
+    #[test]
+    fn portable_marker_puts_data_beside_the_exe() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("remote.exe");
+        assert_eq!(portable_dir_of(&exe), None);
+        std::fs::write(t.path().join(PORTABLE_MARKER), "").unwrap();
+        assert_eq!(portable_dir_of(&exe), Some(t.path().join("data")));
     }
 }

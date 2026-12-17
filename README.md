@@ -58,3 +58,9 @@ cargo run -p app                  # 다른 창에서 (같은 환경 변수를 �
 ```
 
 `dist\RemoteSetup.exe`가 만들어집니다 (release `remote.exe`를 담은 설치기).
+
+```powershell
+.\build-portable.ps1
+```
+
+`dist\ONVIA-portable.zip`이 만들어집니다 (설치 없이 쓰는 포터블 버전). 압축을 풀면 `ONVIA\remote.exe`와 `ONVIA\portable.txt`가 있습니다. `portable.txt`가 옆에 있으면 데이터를 `%APPDATA%\Remote` 대신 `ONVIA\data`에 저장합니다. 서비스가 없으므로 로그인 화면과 관리자 확인 창은 원격으로 조작할 수 없고, 업데이트 창은 설치 대신 다운로드 페이지를 엽니다.

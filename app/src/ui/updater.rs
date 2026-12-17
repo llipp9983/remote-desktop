@@ -30,6 +30,8 @@ pub struct Updater {
     /// The release shown in the window (closed with [나중에] for this run).
     window: Option<Release>,
     later: Option<String>,
+    /// The portable zip: no installer, the new zip comes from the release page.
+    portable: bool,
 }
 
 impl Updater {
@@ -55,6 +57,7 @@ impl Updater {
             next: Instant::now() + FIRST_CHECK,
             window: None,
             later: None,
+            portable: crate::portable_data_dir().is_some(),
         }
     }
 
@@ -174,7 +177,14 @@ impl Updater {
                         ui.add_space(4.0);
                     }
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("지금 업데이트")).clicked() {
+                        if self.portable {
+                            if ui.add(theme::primary("다운로드 페이지 열기")).clicked() {
+                                if let Err(e) = update::open_releases_page() {
+                                    crate::log!("update: {e}");
+                                    self.set(Phase::Failed(e));
+                                }
+                            }
+                        } else if ui.add(theme::primary("지금 업데이트")).clicked() {
                             self.start_download(ctx, r.clone());
                         }
                         if ui.button("나중에").clicked() {
@@ -188,7 +198,12 @@ impl Updater {
                             }
                         });
                     });
-                    ui.label(theme::muted("업데이트하면 연결이 잠깐 끊깁니다. 등록된 컴퓨터와 코드는 그대로 남습니다.").small());
+                    let note = if self.portable {
+                        "포터블 버전입니다. 새 zip을 받아 ONVIA를 종료한 뒤 remote.exe만 바꿔 넣으세요. data 폴더를 그대로 두면 등록된 컴퓨터와 코드가 남습니다."
+                    } else {
+                        "업데이트하면 연결이 잠깐 끊깁니다. 등록된 컴퓨터와 코드는 그대로 남습니다."
+                    };
+                    ui.label(theme::muted(note).small());
                 }
             }
         });
