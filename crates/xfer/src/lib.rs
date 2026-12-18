@@ -21,7 +21,7 @@ pub use staging::{is_staging_name, sweep_stale, FinishError, Staging};
 pub use tokio_util::sync::CancellationToken;
 pub use unique::{move_no_replace, unique_name};
 pub use walk::{walk, LocalEntry};
-pub use wire::{read_msg, write_msg, MAX_MANIFEST, MAX_MSG, MAX_TEXT};
+pub use wire::{read_msg, write_msg, MAX_MANIFEST, MAX_IMAGE, MAX_MSG, MAX_TEXT};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 

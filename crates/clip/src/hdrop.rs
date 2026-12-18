@@ -1,5 +1,5 @@
-//! Reading and writing clipboard formats: `CF_HDROP` (copied files) and
-//! `CF_UNICODETEXT`. Every function here expects the clipboard to be open
+//! Reading and writing clipboard formats: `CF_HDROP` (copied files),
+//! `CF_UNICODETEXT` and pictures (`PNG`, `CF_DIB`). Every function here expects the clipboard to be open
 //! (`OpenClipboard`) on the calling thread.
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -11,7 +11,7 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
 pub(crate) fn has_files() -> bool {
@@ -22,6 +22,67 @@ pub(crate) fn has_files() -> bool {
 pub(crate) fn has_text() -> bool {
     // SAFETY: plain query.
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() }
+}
+
+/// The registered format browsers and the Snipping Tool put pictures in.
+const PNG: PCWSTR = w!("PNG");
+
+pub(crate) fn has_image() -> bool {
+    // SAFETY: plain queries.
+    unsafe { IsClipboardFormatAvailable(format(PNG)).is_ok() || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() }
+}
+
+/// A copy of the memory block in format `fmt`; `None` if it is bigger than
+/// `max` bytes.
+fn read_block(fmt: u32, max: usize) -> Result<Option<Vec<u8>>> {
+    // SAFETY: the clipboard is open; the block is locked while copied, within
+    // its size.
+    unsafe {
+        let mem = HGLOBAL(GetClipboardData(fmt)?.0);
+        let size = GlobalSize(mem);
+        if size > max {
+            return Ok(None);
+        }
+        let p = GlobalLock(mem) as *const u8;
+        if p.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let v = std::slice::from_raw_parts(p, size).to_vec();
+        _ = GlobalUnlock(mem);
+        Ok(Some(v))
+    }
+}
+
+/// The picture on the clipboard as PNG: its `PNG` format if there is one,
+/// else `CF_DIB` converted. `None`: too big (over `max` bytes of PNG, or a
+/// `CF_DIB` over 4 times that) or not a picture this can read.
+pub(crate) fn read_image(max: usize) -> Result<Option<Vec<u8>>> {
+    // SAFETY: plain query.
+    if unsafe { IsClipboardFormatAvailable(format(PNG)).is_ok() } {
+        if let Ok(Some(png)) = read_block(format(PNG), max) {
+            if png.starts_with(b"\x89PNG") {
+                return Ok(Some(png));
+            }
+        }
+    }
+    let Some(dib) = read_block(CF_DIB.0 as u32, max.saturating_mul(4))? else {
+        return Ok(None);
+    };
+    Ok(crate::image::dib_to_png(&dib).filter(|png| png.len() <= max))
+}
+
+/// Empties the clipboard and puts the picture `png` on it, as `PNG` and as
+/// `CF_DIB` (Windows makes `CF_BITMAP` from that). Fails, leaving the
+/// clipboard empty, if `png` is not a picture this can read.
+pub(crate) fn write_image(png: &[u8]) -> Result<()> {
+    let dib = crate::image::png_to_dib(png);
+    // SAFETY: the clipboard is open on this thread.
+    unsafe { EmptyClipboard()? };
+    let Some(dib) = dib else {
+        return Err(windows::core::Error::new(windows::core::HRESULT(0x8007_000Du32 as i32), "not a picture"));
+    };
+    set_bytes(format(PNG), png)?;
+    set_bytes(CF_DIB.0 as u32, &dib)
 }
 
 /// The paths in `CF_HDROP`.

@@ -14,6 +14,8 @@ pub const MAX_MSG: usize = 64 * 1024;
 pub const MAX_MANIFEST: usize = 16 * 1024 * 1024;
 /// Most bytes in one clipboard text message.
 pub const MAX_TEXT: usize = 1024 * 1024;
+/// Largest clipboard picture sent, in bytes of PNG (a 4K screenshot is a few MB).
+pub const MAX_IMAGE: usize = 16 * 1024 * 1024;
 
 /// Writes one length-prefixed message.
 pub async fn write_msg<T: Serialize>(w: &mut BoxWrite, m: &T) -> io::Result<()> {

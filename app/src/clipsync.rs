@@ -26,7 +26,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
-use xfer::{read_msg, write_msg, BoxRead, Duplex, Offer, MAX_TEXT};
+use xfer::{read_msg, write_msg, BoxRead, Duplex, Offer, MAX_IMAGE, MAX_TEXT};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -52,8 +52,9 @@ pub const READ_IDLE: Duration = Duration::from_secs(15);
 /// Viewer: how long to wait for the host's `Features` before going without
 /// clipboard sync for the session.
 pub const VIEWER_FEATURES_WAIT: Duration = Duration::from_secs(2);
-/// Largest clipboard message read from the peer (text plus framing).
-pub const MAX_CLIP_MSG: usize = MAX_TEXT + 1024;
+/// Largest clipboard message read from the peer (text or a picture, plus
+/// framing).
+pub const MAX_CLIP_MSG: usize = if MAX_IMAGE > MAX_TEXT { MAX_IMAGE } else { MAX_TEXT } + 1024;
 /// Messages queued each way.
 const QUEUE: usize = 16;
 
@@ -116,15 +117,26 @@ pub fn outgoing(s: String, private: bool, peer_features: u32) -> Option<ClipMsg>
 /// other's change as a change by another process. (Cost: copying the same
 /// text again after the peer's clipboard changed to something that is not
 /// synced, e.g. a picture, does not resend it.)
+/// Pictures are remembered the same way, by a hash of their PNG (the
+/// Snipping Tool also reports one capture more than once).
 #[derive(Debug, Default)]
 pub struct TextEcho {
     last: Option<String>,
+    last_image: Option<u64>,
+}
+
+fn image_key(png: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    png.hash(&mut h);
+    h.finish()
 }
 
 impl TextEcho {
     /// The peer's clipboard now holds something else (files).
     pub fn forget(&mut self) {
         self.last = None;
+        self.last_image = None;
     }
 
     /// Local text `s` should go to the peer (it does not have it yet).
@@ -135,7 +147,26 @@ impl TextEcho {
     /// `s` went to the peer or came from it.
     pub fn shared(&mut self, s: &str) {
         self.last = Some(s.to_string());
+        self.last_image = None;
     }
+
+    /// The local picture `png` should go to the peer.
+    pub fn should_send_image(&self, png: &[u8]) -> bool {
+        self.last_image != Some(image_key(png))
+    }
+
+    /// The picture `png` went to the peer or came from it.
+    pub fn shared_image(&mut self, png: &[u8]) {
+        self.last = None;
+        self.last_image = Some(image_key(png));
+    }
+}
+
+/// The message for a local picture, if it goes to the peer: the peer takes
+/// pictures ([`features::CLIP_IMAGE`]) and it is at most [`MAX_IMAGE`] bytes.
+pub fn outgoing_image(png: Vec<u8>, peer_features: u32) -> Option<ClipMsg> {
+    (peer_features & features::CLIP_IMAGE != 0 && !png.is_empty() && png.len() <= MAX_IMAGE)
+        .then_some(ClipMsg::Image(png))
 }
 
 /// The files this side offers the peer: at most one offer, the files last
@@ -484,6 +515,27 @@ fn on_local(c: LocalClip, peer: &PeerBits, offers: &ClipOffers, echo: &mut TextE
             }
             return Flow::Go;
         }
+        LocalClip::Image(png) => {
+            offers.with(|o| o.clear());
+            if !echo.should_send_image(&png) {
+                return Flow::Go;
+            }
+            let len = png.len();
+            let key = png.clone();
+            let Some(m) = outgoing_image(png, peer.load(Ordering::Relaxed)) else {
+                log!("clipboard: picture of {len} bytes not sent (peer too old, or over {MAX_IMAGE})");
+                return Flow::Go;
+            };
+            match to_peer.try_send(m) {
+                Ok(()) => {
+                    log!("clipboard: picture of {len} bytes sent");
+                    echo.shared_image(&key);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => log!("clipboard: peer is slow; picture dropped"),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Stop,
+            }
+            return Flow::Go;
+        }
     };
     // Something else was copied: the files are no longer offered.
     offers.with(|o| o.clear());
@@ -499,7 +551,7 @@ fn on_local(c: LocalClip, peer: &PeerBits, offers: &ClipOffers, echo: &mut TextE
     };
     let sent = match &m {
         ClipMsg::Text(t) | ClipMsg::PrivateText(t) => t.clone(),
-        ClipMsg::Files { .. } => String::new(),
+        ClipMsg::Files { .. } | ClipMsg::Image(_) => String::new(),
     };
     // Never wait on the peer here: the peer's messages must keep flowing. A
     // full queue drops this text (newer content follows).
@@ -535,6 +587,11 @@ async fn run(clip: Clipboard, mut local: broadcast::Receiver<LocalClip>, mut fro
                 Some(ClipMsg::PrivateText(s)) => {
                     echo.shared(&s);
                     clip.set_private_text(s);
+                }
+                Some(ClipMsg::Image(png)) => {
+                    log!("clipboard: peer copied a picture ({} bytes)", png.len());
+                    echo.shared_image(&png);
+                    clip.set_image(png);
                 }
                 Some(ClipMsg::Files { offer, count }) => {
                     log!("clipboard: peer copied {count} item(s)");
@@ -827,6 +884,35 @@ mod tests {
         assert_eq!(outgoing("a".repeat(MAX_TEXT + 1), true, features::ALL), None);
         // The clipboard thread reads no more than can be sent.
         assert_eq!(clip::MAX_TEXT_UNITS, MAX_TEXT);
+    }
+
+    #[test]
+    fn pictures_go_only_to_a_peer_that_takes_them() {
+        let png = vec![0x89, b'P', b'N', b'G'];
+        assert_eq!(outgoing_image(png.clone(), features::ALL), Some(ClipMsg::Image(png.clone())));
+        assert_eq!(outgoing_image(png, features::ALL & !features::CLIP_IMAGE), None, "older peer");
+        assert_eq!(outgoing_image(vec![0; MAX_IMAGE + 1], features::ALL), None);
+        const { assert!(MAX_CLIP_MSG > MAX_IMAGE) };
+        const { assert!(crate::helper::wire::MAX_MAIN > MAX_CLIP_MSG) };
+    }
+
+    #[test]
+    fn a_picture_is_sent_once_and_text_still_follows() {
+        let peer: PeerBits = Arc::new(features::ALL.into());
+        let offers = ClipOffers::default();
+        let (to_peer, mut out) = mpsc::channel(QUEUE);
+        let mut echo = TextEcho::default();
+        let shot = || LocalClip::Image(vec![1, 2, 3]);
+        on_local(shot(), &peer, &offers, &mut echo, &to_peer);
+        assert_eq!(out.try_recv().unwrap(), ClipMsg::Image(vec![1, 2, 3]));
+        // The Snipping Tool reports the same capture again: not resent.
+        on_local(shot(), &peer, &offers, &mut echo, &to_peer);
+        assert!(out.try_recv().is_err());
+        // Text after it, and the same text the peer had before: sent.
+        on_local(LocalClip::Text("t".into()), &peer, &offers, &mut echo, &to_peer);
+        assert_eq!(out.try_recv().unwrap(), ClipMsg::Text("t".into()));
+        on_local(shot(), &peer, &offers, &mut echo, &to_peer);
+        assert_eq!(out.try_recv().unwrap(), ClipMsg::Image(vec![1, 2, 3]));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// Most bytes in a [`HelperHello`].
 pub const MAX_HELLO: usize = 1024;
-/// Most bytes in a [`ToHelper`] / [`FromHelper`] (clipboard text plus framing).
-pub const MAX_MAIN: usize = xfer::MAX_TEXT + 1024;
+/// Most bytes in a [`ToHelper`] / [`FromHelper`] (a clipboard message plus framing).
+pub const MAX_MAIN: usize = crate::clipsync::MAX_CLIP_MSG + 1024;
 
 /// First message of every pipe connection, helper -> agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

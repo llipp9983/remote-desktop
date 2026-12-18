@@ -6,6 +6,7 @@
 //! owns a window, so it never switches desktops (`desktop::follow_input_desktop`
 //! is for threads without windows); it stays on the desktop it started on.
 mod hdrop;
+mod image;
 mod thread;
 mod vfile;
 
@@ -20,6 +21,9 @@ use tokio::sync::broadcast;
 /// shorter than this unit count, so nothing sendable is skipped).
 pub const MAX_TEXT_UNITS: usize = 1024 * 1024;
 
+/// Largest picture taken or put, in bytes of PNG (equal to `xfer::MAX_IMAGE`).
+pub const MAX_IMAGE_BYTES: usize = xfer::MAX_IMAGE;
+
 /// What another program put on the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalClip {
@@ -30,6 +34,8 @@ pub enum LocalClip {
     /// `ExcludeClipboardContentFromMonitorProcessing` or
     /// `CanIncludeInClipboardHistory` = 0 (password managers do this).
     PrivateText(String),
+    /// A picture (a screenshot, an image copied in a browser), as PNG.
+    Image(Vec<u8>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +79,13 @@ impl Clipboard {
     /// history and the cloud clipboard.
     pub fn set_private_text(&self, s: String) {
         self.shared.set_text(s, true);
+    }
+
+    /// Puts the picture `png` on the clipboard (as `PNG` and `CF_DIB`), like
+    /// [`set_text`](Self::set_text): on the clipboard thread, newest put only,
+    /// not reported back.
+    pub fn set_image(&self, png: Vec<u8>) {
+        self.shared.put(thread::Put::Image(png));
     }
 
     /// Puts the files of `src` on the clipboard as delayed virtual files

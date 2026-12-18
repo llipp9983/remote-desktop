@@ -120,6 +120,75 @@ fn other_process_text_is_reported() {
     assert_eq!(got, Some(LocalClip::Text("원격 테스트 123".into())));
 }
 
+/// The size and RGBA pixels of a PNG.
+fn png_pixels(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut r = dec.read_info().unwrap();
+    let mut buf = vec![0; r.output_buffer_size().unwrap()];
+    let info = r.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+#[test]
+fn other_process_picture_is_reported_as_png() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    let mut rx = clip.subscribe();
+    // A 3x2 picture, red at the top left, blue at the bottom right.
+    powershell(
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+         $b = New-Object System.Drawing.Bitmap 3, 2; \
+         for ($x = 0; $x -lt 3; $x++) { for ($y = 0; $y -lt 2; $y++) { $b.SetPixel($x, $y, [System.Drawing.Color]::White) } }; \
+         $b.SetPixel(0, 0, [System.Drawing.Color]::FromArgb(255, 0, 0)); \
+         $b.SetPixel(2, 1, [System.Drawing.Color]::FromArgb(0, 0, 255)); \
+         [System.Windows.Forms.Clipboard]::SetImage($b)",
+    );
+    let got = wait_for(&mut rx, Duration::from_secs(3), |c| matches!(c, LocalClip::Image(_)));
+    let Some(LocalClip::Image(png)) = got else { panic!("no picture reported: {got:?}") };
+    let (w, h, px) = png_pixels(&png);
+    assert_eq!((w, h), (3, 2));
+    assert_eq!(px[..4], [255, 0, 0, 255], "top left");
+    assert_eq!(px[20..24], [0, 0, 255, 255], "bottom right");
+    assert_eq!(px[4..8], [255, 255, 255, 255]);
+}
+
+#[test]
+fn set_image_reaches_other_programs() {
+    let _g = guard();
+    let clip = Clipboard::start().unwrap();
+    // A 2x1 PNG: green, then half-see-through black.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
+        enc.set_color(png::ColorType::Rgba);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[0, 200, 0, 255, 0, 0, 0, 128]).unwrap();
+    }
+    clip.set_image(png_bytes);
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut out = String::new();
+    while Instant::now() < end {
+        out = powershell(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $i = [System.Windows.Forms.Clipboard]::GetImage(); \
+             if ($i) { $p = $i.GetPixel(0, 0); [Console]::Out.Write(\"$($i.Width)x$($i.Height) $($p.R),$($p.G),$($p.B)\") }",
+        );
+        if !out.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(out, "2x1 0,200,0");
+    let formats = powershell(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         [Console]::Out.Write(([System.Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ','))",
+    );
+    assert!(formats.split(',').any(|f| f == "PNG"), "{formats}");
+}
+
 #[test]
 fn own_set_text_is_not_reported() {
     let _g = guard();

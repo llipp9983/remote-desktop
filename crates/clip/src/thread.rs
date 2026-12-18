@@ -2,7 +2,7 @@
 //! clipboard changes, and requests from other threads (left in a shared slot
 //! that keeps only the newest put, then a posted `WM_APP` wakes the window).
 use crate::vfile::{FileSource, VirtualFiles};
-use crate::{hdrop, log, ClipError, LocalClip, MAX_TEXT_UNITS};
+use crate::{hdrop, log, ClipError, LocalClip, MAX_IMAGE_BYTES, MAX_TEXT_UNITS};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
@@ -19,8 +19,8 @@ use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitializ
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassExW, HWND_MESSAGE, MSG,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WNDCLASSEXW,
+    GetWindowThreadProcessId, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_TIMER, WNDCLASSEXW,
 };
 
 /// Posted to the window when commands are waiting.
@@ -31,11 +31,18 @@ const OPEN_PAUSE: Duration = Duration::from_millis(50);
 /// Changes queued per subscriber (a slow one skips the oldest).
 const EVENTS: usize = 16;
 const CLASS: PCWSTR = w!("RemoteClipboardWatcher");
+/// A picture is read this long after the clipboard last changed: a program
+/// that copies one through OLE (`OleSetClipboard` then `OleFlushClipboard`)
+/// reports the change before the flush, and opening the clipboard then to
+/// read the picture made its flush fail, so its copy failed.
+const IMAGE_DELAY_MS: u32 = 250;
+const IMAGE_TIMER: usize = 1;
 
 /// What to put on the clipboard.
 pub(crate) enum Put {
     Text { text: String, private: bool },
     Files(Arc<dyn FileSource>),
+    Image(Vec<u8>),
 }
 
 /// Work waiting for the thread. Bounded by construction: a newer put
@@ -221,6 +228,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             on_commands();
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == IMAGE_TIMER => {
+            // SAFETY: our own window's timer.
+            _ = unsafe { KillTimer(Some(hwnd), IMAGE_TIMER) };
+            on_image_due();
+            LRESULT(0)
+        }
         // SAFETY: default handling of a message for our window.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -278,6 +291,17 @@ fn on_update() {
         // Nobody listens (no session): nothing to read.
         return;
     }
+    if !hdrop::has_files() && !hdrop::has_text() {
+        if hdrop::has_image() {
+            // Read it once the copy is done (a newer change restarts the wait).
+            // SAFETY: our own window, on its thread.
+            unsafe { SetTimer(Some(hwnd), IMAGE_TIMER, IMAGE_DELAY_MS, None) };
+        }
+        return;
+    }
+    // Text or files now: a picture copied before is not read any more.
+    // SAFETY: our own window's timer (none running is fine).
+    _ = unsafe { KillTimer(Some(hwnd), IMAGE_TIMER) };
     let read = with_open(hwnd, || {
         if hdrop::has_files() {
             hdrop::read_files().map(|f| (!f.is_empty()).then_some(LocalClip::Files(f)))
@@ -294,12 +318,42 @@ fn on_update() {
             Ok(None)
         }
     });
+    report(read, &events);
+}
+
+fn report(read: windows::core::Result<Option<LocalClip>>, events: &broadcast::Sender<LocalClip>) {
     match read {
         // No subscriber is not an error.
         Ok(Some(c)) => _ = events.send(c),
         Ok(None) => {}
         Err(e) => log(&format!("clip: cannot read the clipboard: {e}")),
     }
+}
+
+/// The wait after a picture was copied is over: read it, if the clipboard
+/// still holds only a picture from another process. (Text and files go
+/// first: programs like Excel put a picture of what was copied next to its
+/// text.)
+fn on_image_due() {
+    let Some((hwnd, pid, events)) =
+        STATE.with(|s| s.borrow().as_ref().map(|s| (s.hwnd, s.pid, s.events.clone())))
+    else {
+        return;
+    };
+    if owner_pid() == pid || events.receiver_count() == 0 || hdrop::has_files() || hdrop::has_text() {
+        return;
+    }
+    let read = with_open(hwnd, || {
+        if !hdrop::has_image() {
+            return Ok(None);
+        }
+        let png = hdrop::read_image(MAX_IMAGE_BYTES)?;
+        if png.is_none() {
+            log("clip: clipboard picture too big or not readable; not synced");
+        }
+        Ok(png.map(LocalClip::Image))
+    });
+    report(read, &events);
 }
 
 /// `OleSetClipboard`, retrying while another program holds the clipboard.
@@ -355,6 +409,12 @@ fn on_commands() {
             set_files(None);
             if let Err(e) = with_open(hwnd, || hdrop::write_text(&text, private)) {
                 log(&format!("clip: cannot put text on the clipboard: {e}"));
+            }
+        }
+        Some(Put::Image(png)) => {
+            set_files(None);
+            if let Err(e) = with_open(hwnd, || hdrop::write_image(&png)) {
+                log(&format!("clip: cannot put a picture on the clipboard: {e}"));
             }
         }
         Some(Put::Files(src)) => {

@@ -20,8 +20,11 @@ pub mod features {
     /// Takes `Control::SetFps` (not a side stream: a host announcing it may be
     /// sent that message; older hosts could not decode it).
     pub const SET_FPS: u32 = 16;
+    /// Takes `ClipMsg::Image` on its `Clip` stream (older builds could not
+    /// decode it and would end the stream).
+    pub const CLIP_IMAGE: u32 = 32;
     /// Everything this build knows.
-    pub const ALL: u32 = PUSH | CLIP_TEXT | CLIP_FILES | AUDIO | SET_FPS;
+    pub const ALL: u32 = PUSH | CLIP_TEXT | CLIP_FILES | AUDIO | SET_FPS | CLIP_IMAGE;
 }
 
 /// What a side stream carries: its first byte.
@@ -148,6 +151,9 @@ pub enum ClipMsg {
     /// manager): the receiver keeps it out of clipboard history and the cloud
     /// clipboard.
     PrivateText(String),
+    /// A picture, as PNG (only to a peer that announced
+    /// [`features::CLIP_IMAGE`]).
+    Image(Vec<u8>),
 }
 
 #[cfg(test)]
@@ -171,10 +177,15 @@ mod tests {
         assert_eq!(StreamKind::Audio.tag(), 4);
         assert_eq!(StreamKind::from_tag(4), Some(StreamKind::Audio));
         assert_eq!(StreamKind::Audio.required_feature(), features::AUDIO);
-        assert_eq!((features::AUDIO, features::SET_FPS), (8, 16));
+        assert_eq!((features::AUDIO, features::SET_FPS, features::CLIP_IMAGE), (8, 16, 32));
         assert_eq!(
             features::ALL,
-            features::PUSH | features::CLIP_TEXT | features::CLIP_FILES | features::AUDIO | features::SET_FPS
+            features::PUSH
+                | features::CLIP_TEXT
+                | features::CLIP_FILES
+                | features::AUDIO
+                | features::SET_FPS
+                | features::CLIP_IMAGE
         );
     }
 
@@ -224,5 +235,6 @@ mod tests {
         assert_eq!(encode(&FetchMsg::Gone), [4]);
         assert_eq!(encode(&ClipMsg::Files { offer: 0, count: 0 })[0], 1);
         assert_eq!(encode(&ClipMsg::PrivateText(String::new())), [2, 0]);
+        assert_eq!(encode(&ClipMsg::Image(vec![7])), [3, 1, 7]);
     }
 }
