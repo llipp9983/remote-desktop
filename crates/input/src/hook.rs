@@ -247,6 +247,32 @@ pub struct KeyStats {
     pub injected: AtomicU32,
     /// Events sent to the remote PC.
     pub forwarded: AtomicU32,
+    /// Lines written to the keyboard log (capped at [`MOD_LOG_LIMIT`]).
+    pub logged: AtomicU32,
+}
+
+/// The scancode to send for a key: the hook's own, or when it is 0 (keys sent
+/// by a program as a virtual-key only, e.g. keyboard-security or remote-
+/// management software re-sending what is typed) the one Windows maps the key
+/// to. `mapped` is `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`: `0xE0xx` for an
+/// extended key. Sent as 0, the remote PC would press nothing.
+pub fn fill_scancode(scancode: u16, extended: bool, mapped: u32) -> (u16, bool) {
+    if scancode != 0 || mapped == 0 {
+        return (scancode, extended);
+    }
+    ((mapped & 0xFF) as u16, extended || mapped & 0xFF00 == 0xE000)
+}
+
+/// Lines for the keyboard log (the hook process's stderr) about modifier keys
+/// only: letters and digits are never written.
+const MOD_LOG_LIMIT: u32 = 400;
+
+fn diag(line: std::fmt::Arguments) {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() % 100_000_000)
+        .unwrap_or(0);
+    eprintln!("[{:>5}.{:03}] {line}", t / 1000 % 100_000, t % 1000);
 }
 
 /// Whether the hook must skip this event: only input our own injector sent.
@@ -309,9 +335,38 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
                         st.stats.injected.fetch_add(1, Ordering::Relaxed);
                     }
-                    let ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
+                    let raw_ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
+                    let mapped = if kb.scanCode == 0 {
+                        windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(
+                            kb.vkCode,
+                            windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VK_TO_VSC_EX,
+                        )
+                    } else {
+                        0
+                    };
+                    let (sc, ext) = fill_scancode(kb.scanCode as u16, raw_ext, mapped);
                     let mode = effective_mode(st.mode.load(Ordering::Relaxed), st.owner, foreground_pid());
-                    let d = st.keys.on_key(mode, kb.vkCode, kb.scanCode as u16, ext, down);
+                    let d = st.keys.on_key(mode, kb.vkCode, sc, ext, down);
+                    if (is_mod(kb.vkCode) || kb.scanCode == 0)
+                        && st.stats.logged.fetch_add(1, Ordering::Relaxed) < MOD_LOG_LIMIT
+                    {
+                        let what = if is_mod(kb.vkCode) || !(0x30..=0x5A).contains(&kb.vkCode) {
+                            format!("vk 0x{:02X}", kb.vkCode)
+                        } else {
+                            "a letter/digit".to_string()
+                        };
+                        diag(format_args!(
+                            "{} {what} sc 0x{:02X}{}{} flags 0x{:02X} extra 0x{:X} mode {mode} -> {} sent{}",
+                            if down { "down" } else { "up" },
+                            kb.scanCode,
+                            if raw_ext { " ext" } else { "" },
+                            if kb.scanCode == 0 { format!(" (filled 0x{sc:02X}{})", if ext { " ext" } else { "" }) } else { String::new() },
+                            kb.flags.0,
+                            kb.dwExtraInfo,
+                            d.forward.len(),
+                            if d.pass_local { "" } else { ", swallowed" },
+                        ));
+                    }
                     let mut ok = true;
                     for ev in d.forward {
                         if st.tx.send(ev).is_err() {
@@ -424,6 +479,20 @@ impl Drop for KeyboardHook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_scancode_is_filled_from_the_key() {
+        use super::fill_scancode;
+        // A hardware key keeps its own scancode.
+        assert_eq!(fill_scancode(0x2A, false, 0), (0x2A, false));
+        assert_eq!(fill_scancode(0x2A, false, 0x36), (0x2A, false));
+        // Left Shift sent as a virtual key only: scancode 0 -> 0x2A.
+        assert_eq!(fill_scancode(0, false, 0x2A), (0x2A, false));
+        // An extended key (Right Ctrl: E0 1D).
+        assert_eq!(fill_scancode(0, false, 0xE01D), (0x1D, true));
+        // Nothing to map to: left as it is.
+        assert_eq!(fill_scancode(0, false, 0), (0, false));
+    }
+
     use super::*;
     const VK_LWIN: u32 = 0x5B;
     const VK_A: u32 = 0x41;

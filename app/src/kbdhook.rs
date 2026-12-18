@@ -151,6 +151,27 @@ fn track_held(held: &mut Vec<(u16, bool)>, scancode: u16, extended: bool, down: 
     }
 }
 
+/// The hook process's stderr: `<data dir>\kbd-hook.log` (how modifier keys
+/// arrived; started over past 256 KB), or nothing.
+fn hook_log() -> Stdio {
+    let path = crate::data_dir().join("kbd-hook.log");
+    let big = std::fs::metadata(&path).map(|m| m.len() > 256 << 10).unwrap_or(false);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(!big)
+        .write(true)
+        .truncate(big)
+        .open(&path);
+    match file {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = writeln!(f, "--- hook started (ONVIA {})", env!("CARGO_PKG_VERSION"));
+            Stdio::from(f)
+        }
+        Err(_) => Stdio::null(),
+    }
+}
+
 impl HookProcess {
     pub fn start(tx: Sender<InputEvent>, on_hotkey: Box<dyn Fn(Hotkey) + Send + 'static>) -> io::Result<HookProcess> {
         let exe = std::env::current_exe()?;
@@ -159,7 +180,7 @@ impl HookProcess {
             .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(hook_log())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         let mut stdout = child.stdout.take().expect("piped");
