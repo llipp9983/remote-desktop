@@ -1,7 +1,7 @@
 use crate::InputError;
 use proto::InputEvent;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -352,9 +352,10 @@ pub fn is_own_injection(flags: u32, extra_info: usize) -> bool {
 struct HookState {
     tx: Sender<InputEvent>,
     mode: Arc<AtomicU8>,
-    /// The viewer's process: keys are taken only while one of its windows is
-    /// in the foreground (see [`effective_mode`]).
-    owner: Option<u32>,
+    /// The viewer's process and its session window (0 = not known yet): keys
+    /// are taken only while that window is in the foreground (see
+    /// [`effective_mode`]).
+    owner: Option<(u32, Arc<AtomicIsize>)>,
     keys: KeyState,
     on_hotkey: Box<dyn Fn(Hotkey) + Send + 'static>,
     stats: Arc<KeyStats>,
@@ -364,19 +365,22 @@ thread_local! {
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
-/// The mode the hook acts on. With an `owner`, 0 unless the foreground window
-/// is the owner's: the viewer tells its mode only when it redraws, which can
-/// come late after another window took the focus; meanwhile keys typed there
-/// would go to the remote PC and never reach that window.
-pub fn effective_mode(mode: u8, owner: Option<u32>, foreground: Option<u32>) -> u8 {
-    match owner {
-        Some(o) if foreground != Some(o) => 0,
-        _ => mode,
+/// The mode the hook acts on. With an `owner` pid, 0 unless the foreground
+/// window (`foreground` = its pid and handle) is the owner's, and, once the
+/// session's `window` is known (non-zero), that very window: the viewer tells
+/// its mode only when it redraws, which can come late after another window
+/// took the focus (another program's, or the viewer's other session window);
+/// meanwhile keys typed there would go to this session's remote PC.
+pub fn effective_mode(mode: u8, owner: Option<u32>, window: isize, foreground: Option<(u32, isize)>) -> u8 {
+    let Some(o) = owner else { return mode };
+    match foreground {
+        Some((pid, hwnd)) if pid == o && (window == 0 || hwnd == window) => mode,
+        _ => 0,
     }
 }
 
-/// The process of the foreground window, if any.
-fn foreground_pid() -> Option<u32> {
+/// The foreground window's process and handle, if any.
+fn foreground_window() -> Option<(u32, isize)> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     unsafe {
         let w = GetForegroundWindow();
@@ -385,7 +389,7 @@ fn foreground_pid() -> Option<u32> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, Some(&mut pid));
-        (pid != 0).then_some(pid)
+        (pid != 0).then_some((pid, w.0 as isize))
     }
 }
 
@@ -414,7 +418,11 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         0
                     };
                     let (sc, ext) = fill_scancode(kb.scanCode as u16, raw_ext, mapped);
-                    let mode = effective_mode(st.mode.load(Ordering::Relaxed), st.owner, foreground_pid());
+                    let (pid, window) = match &st.owner {
+                        Some((p, w)) => (Some(*p), w.load(Ordering::Relaxed)),
+                        None => (None, 0),
+                    };
+                    let mode = effective_mode(st.mode.load(Ordering::Relaxed), pid, window, foreground_window());
                     let d = st.keys.on_key_at(mode, kb.vkCode, sc, ext, down, kb.time);
                     if (is_mod(kb.vkCode) || kb.scanCode == 0)
                         && st.stats.logged.fetch_add(1, Ordering::Relaxed) < MOD_LOG_LIMIT
@@ -481,12 +489,13 @@ impl KeyboardHook {
     }
 
     /// [`install`](Self::install), taking keys only while a window of process
-    /// `owner` is in the foreground (`None`: whatever the foreground).
+    /// `owner.0` is in the foreground, and only window `owner.1` once that is
+    /// non-zero (`None`: whatever the foreground).
     pub fn install_for(
         tx: Sender<InputEvent>,
         mode: Arc<AtomicU8>,
         on_hotkey: Box<dyn Fn(Hotkey) + Send + 'static>,
-        owner: Option<u32>,
+        owner: Option<(u32, Arc<AtomicIsize>)>,
     ) -> Result<KeyboardHook, InputError> {
         let stats = Arc::new(KeyStats::default());
         let st = stats.clone();
@@ -860,11 +869,21 @@ mod tests {
 
     #[test]
     fn keys_are_taken_only_while_the_viewer_is_in_front() {
-        assert_eq!(effective_mode(1, Some(10), Some(10)), 1);
-        assert_eq!(effective_mode(2, Some(10), Some(10)), 2);
-        assert_eq!(effective_mode(1, Some(10), Some(11)), 0, "another program in front");
-        assert_eq!(effective_mode(2, Some(10), None), 0, "no foreground window");
-        assert_eq!(effective_mode(1, None, Some(11)), 1, "no owner: the mode as told");
+        assert_eq!(effective_mode(1, Some(10), 0, Some((10, 5))), 1);
+        assert_eq!(effective_mode(2, Some(10), 0, Some((10, 5))), 2);
+        assert_eq!(effective_mode(1, Some(10), 0, Some((11, 5))), 0, "another program in front");
+        assert_eq!(effective_mode(2, Some(10), 0, None), 0, "no foreground window");
+        assert_eq!(effective_mode(1, None, 0, Some((11, 5))), 1, "no owner: the mode as told");
+    }
+
+    #[test]
+    fn two_session_windows_each_take_only_their_own_keys() {
+        // One viewer process (pid 10), session windows 5 and 6, each with its
+        // own hook. Window 6 is in front; window 5 was not redrawn since it
+        // lost the focus, so its hook was never told mode 0.
+        assert_eq!(effective_mode(1, Some(10), 5, Some((10, 6))), 0, "the other session's window");
+        assert_eq!(effective_mode(1, Some(10), 6, Some((10, 6))), 1);
+        assert_eq!(effective_mode(1, Some(10), 6, Some((11, 6))), 0, "same handle, another process");
     }
 
     #[test]

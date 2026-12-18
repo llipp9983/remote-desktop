@@ -7,7 +7,8 @@
 //! when keys must be caught, so the hook lives in a window-less child.
 //!
 //! Wire: the viewer writes one byte per message to the child's stdin (`0`–`2`
-//! = mode, [`ASK_STATS`] = report counters); the child writes [`REC`]-byte
+//! = mode, [`ASK_STATS`] = report counters, [`SET_WINDOW`] + 8 bytes = the
+//! session window's handle); the child writes [`REC`]-byte
 //! records to its stdout. The child exits when its stdin closes (the viewer
 //! closed it or died).
 use input::{Hotkey, KeyboardHook};
@@ -15,7 +16,7 @@ use proto::InputEvent;
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -25,6 +26,10 @@ use std::time::{Duration, Instant};
 pub const ARG: &str = "--kbd-hook";
 /// Stdin byte asking the child for a [`Rec::Stats`] record.
 const ASK_STATS: u8 = 0x10;
+/// Stdin byte followed by the session window's handle (i64, little-endian):
+/// keys are taken only while that window is in front, so two session windows
+/// of one viewer don't take each other's keys.
+const SET_WINDOW: u8 = 0x11;
 /// Bytes per child -> viewer record: kind, then two little-endian u32.
 const REC: usize = 9;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -94,10 +99,12 @@ pub fn run_child() -> i32 {
     let (tx, rx) = mpsc::channel::<InputEvent>();
     let w = write.clone();
     // `--kbd-hook <viewer pid>`: keys are taken only while the viewer is in front.
+    let window = Arc::new(AtomicIsize::new(0));
     let owner = std::env::args()
         .skip_while(|a| a != ARG)
         .nth(1)
-        .and_then(|p| p.parse::<u32>().ok());
+        .and_then(|p| p.parse::<u32>().ok())
+        .map(|pid| (pid, window.clone()));
     let hook = match KeyboardHook::install_for(tx, mode.clone(), Box::new(move |h| w(Rec::Hotkey(h))), owner) {
         Ok(h) => h,
         Err(_) => return 1,
@@ -115,6 +122,13 @@ pub fn run_child() -> i32 {
     while matches!(stdin.read(&mut b), Ok(1)) {
         match b[0] {
             m @ 0..=2 => mode.store(m, Ordering::SeqCst),
+            SET_WINDOW => {
+                let mut h = [0u8; 8];
+                if stdin.read_exact(&mut h).is_err() {
+                    break;
+                }
+                window.store(i64::from_le_bytes(h) as isize, Ordering::SeqCst);
+            }
             ASK_STATS => {
                 let st = hook.stats();
                 write(Rec::Stats {
@@ -135,12 +149,22 @@ pub struct HookProcess {
     stdin: Option<ChildStdin>,
     reader: Option<JoinHandle<()>>,
     mode: u8,
+    /// The session window's handle last told to the child (0 = none yet).
+    window: isize,
     forwarded: Arc<AtomicU32>,
     stats: Arc<Mutex<Option<(u32, u32)>>>,
     /// Keys pressed on the remote PC and not released yet: released when this
     /// hook process ends (else a Shift held at that moment stays down there).
     held: Arc<Mutex<Vec<(u16, bool)>>>,
     tx: Sender<InputEvent>,
+}
+
+/// The stdin message telling the child the session window's handle.
+fn window_message(hwnd: isize) -> [u8; 9] {
+    let mut m = [0u8; 9];
+    m[0] = SET_WINDOW;
+    m[1..].copy_from_slice(&(hwnd as i64).to_le_bytes());
+    m
 }
 
 /// Updates `held` for one key record.
@@ -208,7 +232,7 @@ impl HookProcess {
                 }
             }
         })?;
-        Ok(HookProcess { child, stdin, reader: Some(reader), mode: 0, forwarded, stats, held, tx })
+        Ok(HookProcess { child, stdin, reader: Some(reader), mode: 0, window: 0, forwarded, stats, held, tx })
     }
 
     /// Tells the child the forwarding mode (0 off, 1 window, 2 full); sent
@@ -220,9 +244,21 @@ impl HookProcess {
         }
     }
 
+    /// Tells the child the session window's handle; sent only when it changes.
+    pub fn set_window(&mut self, hwnd: isize) {
+        if hwnd != 0 && hwnd != self.window {
+            self.window = hwnd;
+            self.write(&window_message(hwnd));
+        }
+    }
+
     fn send(&mut self, byte: u8) {
+        self.write(&[byte]);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
         if let Some(s) = &mut self.stdin {
-            if s.write_all(&[byte]).and_then(|_| s.flush()).is_err() {
+            if s.write_all(bytes).and_then(|_| s.flush()).is_err() {
                 self.stdin = None;
             }
         }
@@ -304,6 +340,13 @@ mod tests {
         assert_eq!(h, vec![(0x2A, false)]);
         track_held(&mut h, 0x2A, false, false);
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn window_message_carries_the_handle() {
+        let m = window_message(0x0012_3456);
+        assert_eq!(m[0], SET_WINDOW);
+        assert_eq!(i64::from_le_bytes(m[1..].try_into().unwrap()), 0x0012_3456);
     }
 
     #[test]

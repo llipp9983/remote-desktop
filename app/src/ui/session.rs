@@ -83,6 +83,20 @@ pub fn hook_missed(key: egui::Key) -> bool {
     !matches!(key, egui::Key::Tab | egui::Key::Escape | egui::Key::Delete)
 }
 
+/// The foreground window's handle, if it belongs to this process.
+fn own_foreground_window() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        (pid == std::process::id()).then_some(w.0 as isize)
+    }
+}
+
 /// Starts the keyboard hook process: keys go to `tx`, hotkeys set bits in
 /// `hotkeys` and wake the window.
 fn install_hook(
@@ -904,6 +918,13 @@ impl Inner {
             (true, true) => 2,
         };
         if let Some(h) = &mut self.hook {
+            if focused {
+                // This window has the focus now, so the foreground window of
+                // this process is this one: its hook takes keys only for it.
+                if let Some(hwnd) = own_foreground_window() {
+                    h.set_window(hwnd);
+                }
+            }
             h.set_mode(mode);
         }
         self.check_hook(ui, mode);
