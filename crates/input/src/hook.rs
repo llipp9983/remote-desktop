@@ -96,14 +96,28 @@ fn is_mod(vk: u32) -> bool {
     )
 }
 
-/// The keyboard's own "fake shift" (E0 2A / E0 AA around a navigation key
-/// pressed with Shift and NumLock on): Shift's scancode with the extended
-/// flag. Not a real key: it is never sent, nor counted as Shift held. Sent, its
-/// press would arrive without a matching release and Shift would stay down
-/// on the remote PC.
-pub fn is_fake_shift(vk: u32, scancode: u16, extended: bool) -> bool {
+/// A Shift with the extended flag. Two things look like this:
+/// - the keyboard's own "fake shift" (E0 2A / E0 AA, E0 36 / E0 B6) wrapped
+///   around a navigation key pressed with NumLock on or Shift held: not a real
+///   key, never to reach the remote (sent, Shift+Home would lose its Shift);
+/// - on some PCs, the real right Shift (the hook reports it extended).
+///
+/// [`KeyState`] tells them apart by what is next to it: a fake one comes
+/// right before or right after an extended navigation key ([`FAKE_GAP`]).
+pub fn is_extended_shift(vk: u32, scancode: u16, extended: bool) -> bool {
     extended && matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) && matches!(scancode, 0x2A | 0x36)
 }
+
+/// The keys the keyboard wraps in fake shifts (with the extended flag):
+/// PgUp, PgDn, End, Home, the arrows, Insert, Delete, numpad /.
+fn is_nav(vk: u32) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x6F)
+}
+
+/// Longest time (ms, the hook's clock) between a fake shift and its
+/// navigation key: the keyboard sends them together, a person never types
+/// Shift and an arrow this close. The clock ticks in about 16 ms steps.
+pub const FAKE_GAP: u32 = 16;
 
 fn is_cas(vk: u32) -> bool {
     is_mod(vk) && vk != VK_LWIN && vk != VK_RWIN
@@ -140,6 +154,21 @@ pub struct KeyState {
     /// An Alt was forwarded with nothing else held and no other key has been
     /// forwarded since: releasing it alone would open the remote window's menu bar.
     lone_alt: bool,
+    /// The previous event: (vk, extended, time).
+    prev: Option<(u32, bool, u32)>,
+    /// An extended Shift forwarded as real by the previous event: undone if a
+    /// navigation key follows at once (it was fake after all).
+    maybe_fake: Option<MaybeFake>,
+    /// Time for [`on_key`](Self::on_key) (no clock): 100 ms per event.
+    clock: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaybeFake {
+    vk: u32,
+    sc: u16,
+    down: bool,
+    time: u32,
 }
 
 fn is_alt(vk: u32) -> bool {
@@ -173,12 +202,52 @@ impl KeyState {
         v
     }
 
+    /// [`on_key_at`](Self::on_key_at) with events 100 ms apart (tests).
     pub fn on_key(&mut self, mode: u8, vk: u32, scancode: u16, extended: bool, down: bool) -> Decision {
-        let key = Fwd { sc: scancode, ext: extended, vk, swallowed: false };
-        let mut d = Decision { pass_local: true, ..Default::default() };
-        if is_fake_shift(vk, scancode, extended) {
+        self.clock = self.clock.wrapping_add(100);
+        self.on_key_at(mode, vk, scancode, extended, down, self.clock)
+    }
+
+    /// One keyboard event; `time` = the hook's timestamp (ms).
+    pub fn on_key_at(&mut self, mode: u8, vk: u32, scancode: u16, extended: bool, down: bool, time: u32) -> Decision {
+        let prev = self.prev.replace((vk, extended, time));
+        let maybe_fake = self.maybe_fake.take();
+        let close = |t: u32| time.wrapping_sub(t) <= FAKE_GAP;
+        if is_extended_shift(vk, scancode, extended) {
+            if prev.is_some_and(|(pvk, pext, pt)| pext && is_nav(pvk) && close(pt)) {
+                // Right after a navigation key: the keyboard's fake shift.
+                return Decision { pass_local: true, ..Default::default() };
+            }
+            // A real Shift (or a fake one before its navigation key, undone
+            // then). Sent as the plain key: the remote PC has no use for the flag.
+            let d = self.decide(mode, vk, scancode, false, down);
+            if mode != 0 && d.forward.last() == Some(&InputEvent::Key { scancode, extended: false, down }) {
+                self.maybe_fake = Some(MaybeFake { vk, sc: scancode, down, time });
+            }
             return d;
         }
+        let mut undo = Vec::new();
+        if let Some(f) = maybe_fake.filter(|f| extended && down && is_nav(vk) && close(f.time)) {
+            // The Shift just sent was the keyboard's fake one: take it back.
+            self.track(f.vk, !f.down);
+            if f.down {
+                self.forwarded.retain(|g| !(g.sc == f.sc && !g.ext));
+            } else {
+                self.forwarded.push(Fwd { sc: f.sc, ext: false, vk: f.vk, swallowed: false });
+            }
+            undo.push(InputEvent::Key { scancode: f.sc, extended: false, down: !f.down });
+        }
+        let mut d = self.decide(mode, vk, scancode, extended, down);
+        if !undo.is_empty() {
+            undo.append(&mut d.forward);
+            d.forward = undo;
+        }
+        d
+    }
+
+    fn decide(&mut self, mode: u8, vk: u32, scancode: u16, extended: bool, down: bool) -> Decision {
+        let key = Fwd { sc: scancode, ext: extended, vk, swallowed: false };
+        let mut d = Decision { pass_local: true, ..Default::default() };
         if mode == 0 {
             // Focus lost / forwarding off: don't leave the remote with held keys.
             d.forward = self.release_forwarded();
@@ -346,7 +415,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     };
                     let (sc, ext) = fill_scancode(kb.scanCode as u16, raw_ext, mapped);
                     let mode = effective_mode(st.mode.load(Ordering::Relaxed), st.owner, foreground_pid());
-                    let d = st.keys.on_key(mode, kb.vkCode, sc, ext, down);
+                    let d = st.keys.on_key_at(mode, kb.vkCode, sc, ext, down, kb.time);
                     if (is_mod(kb.vkCode) || kb.scanCode == 0)
                         && st.stats.logged.fetch_add(1, Ordering::Relaxed) < MOD_LOG_LIMIT
                     {
@@ -739,22 +808,54 @@ mod tests {
     }
 
     #[test]
-    fn fake_shift_is_never_sent_and_shift_comes_back_up() {
+    fn fake_shift_around_home_keeps_shift_held() {
         const VK_HOME: u32 = 0x24;
         let mut k = KeyState::default();
-        // Shift down, then Home with NumLock on: the keyboard wraps Home in a
-        // fake Shift up / fake Shift down (Shift's scancode, extended).
-        assert_eq!(k.on_key(1, VK_LSHIFT, 0x2A, false, true).forward, vec![key(0x2A, true)]);
-        let fake_up = k.on_key(1, VK_LSHIFT, 0x2A, true, false);
-        assert!(fake_up.forward.is_empty() && fake_up.pass_local);
-        let d = k.on_key(1, VK_HOME, 0x47, true, true);
-        assert_eq!(d.forward, vec![InputEvent::Key { scancode: 0x47, extended: true, down: true }]);
-        k.on_key(1, VK_HOME, 0x47, true, false);
-        let fake_down = k.on_key(1, VK_LSHIFT, 0x2A, true, true);
+        let home = |down| InputEvent::Key { scancode: 0x47, extended: true, down };
+        // Shift held, then Home with NumLock on: the keyboard wraps Home in a
+        // fake Shift up / fake Shift down (Shift's scancode, extended), all at once.
+        assert_eq!(k.on_key_at(1, VK_LSHIFT, 0x2A, false, true, 1000).forward, vec![key(0x2A, true)]);
+        let fake_up = k.on_key_at(1, VK_LSHIFT, 0x2A, true, false, 1200);
+        assert!(fake_up.pass_local);
+        // Home comes in the same tick: the release is taken back first.
+        let d = k.on_key_at(1, VK_HOME, 0x47, true, true, 1200);
+        assert_eq!(d.forward, vec![key(0x2A, true), home(true)]);
+        k.on_key_at(1, VK_HOME, 0x47, true, false, 1300);
+        let fake_down = k.on_key_at(1, VK_LSHIFT, 0x2A, true, true, 1300);
         assert!(fake_down.forward.is_empty() && fake_down.pass_local);
         // The real release reaches the remote; nothing stays held there.
-        assert_eq!(k.on_key(1, VK_LSHIFT, 0x2A, false, false).forward, vec![key(0x2A, false)]);
+        assert_eq!(k.on_key_at(1, VK_LSHIFT, 0x2A, false, false, 1500).forward, vec![key(0x2A, false)]);
         assert!(k.release_forwarded().is_empty());
+    }
+
+    #[test]
+    fn fake_shift_with_numlock_alone_leaves_nothing_held() {
+        const VK_END: u32 = 0x23;
+        let mut k = KeyState::default();
+        // No Shift held: fake Shift down, End, End up, fake Shift up.
+        k.on_key_at(1, VK_LSHIFT, 0x2A, true, true, 500);
+        let d = k.on_key_at(1, VK_END, 0x4F, true, true, 500);
+        assert_eq!(d.forward, vec![key(0x2A, false), InputEvent::Key { scancode: 0x4F, extended: true, down: true }]);
+        k.on_key_at(1, VK_END, 0x4F, true, false, 600);
+        assert!(k.on_key_at(1, VK_LSHIFT, 0x2A, true, false, 616).forward.is_empty());
+        assert!(k.release_forwarded().is_empty());
+    }
+
+    #[test]
+    fn extended_right_shift_is_sent() {
+        // Some PCs report the real right Shift with the extended flag: it is a
+        // real key, sent plain, and Shift+1 reaches the remote as Shift+1.
+        let mut k = KeyState::default();
+        assert_eq!(k.on_key_at(1, 0xA1, 0x36, true, true, 0).forward, vec![key(0x36, true)]);
+        assert_eq!(k.on_key_at(1, 0xA1, 0x36, true, true, 500).forward, vec![key(0x36, true)], "auto-repeat");
+        assert_eq!(k.on_key_at(1, 0x31, 0x02, false, true, 600).forward, vec![key(0x02, true)]);
+        k.on_key_at(1, 0x31, 0x02, false, false, 700);
+        assert_eq!(k.on_key_at(1, 0xA1, 0x36, true, false, 800).forward, vec![key(0x36, false)]);
+        assert!(k.release_forwarded().is_empty());
+        // Held Shift + arrow typed by a person (far apart): Shift stays down.
+        k.on_key_at(1, 0xA1, 0x36, true, true, 1000);
+        let d = k.on_key_at(1, 0x25, 0x4B, true, true, 1080);
+        assert_eq!(d.forward, vec![InputEvent::Key { scancode: 0x4B, extended: true, down: true }]);
     }
 
     #[test]
@@ -767,10 +868,10 @@ mod tests {
     }
 
     #[test]
-    fn right_shift_is_not_fake() {
-        assert!(!is_fake_shift(0xA1, 0x36, false));
-        assert!(is_fake_shift(0xA1, 0x36, true));
-        assert!(!is_fake_shift(0x24, 0x47, true), "Home itself is a real key");
+    fn extended_shift_is_recognised() {
+        assert!(!is_extended_shift(0xA1, 0x36, false));
+        assert!(is_extended_shift(0xA1, 0x36, true));
+        assert!(!is_extended_shift(0x24, 0x47, true), "Home itself is not a Shift");
     }
 
     #[test]
