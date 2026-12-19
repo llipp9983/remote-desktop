@@ -24,7 +24,9 @@ pub mod features {
     /// decode it and would end the stream).
     pub const CLIP_IMAGE: u32 = 32;
     /// Everything this build knows.
-    pub const ALL: u32 = PUSH | CLIP_TEXT | CLIP_FILES | AUDIO | SET_FPS | CLIP_IMAGE;
+    /// The host types `InputEvent::Text` (as Unicode keystrokes).
+    pub const TEXT_INPUT: u32 = 64;
+    pub const ALL: u32 = PUSH | CLIP_TEXT | CLIP_FILES | AUDIO | SET_FPS | CLIP_IMAGE | TEXT_INPUT;
 }
 
 /// What a side stream carries: its first byte.
@@ -186,6 +188,7 @@ mod tests {
                 | features::AUDIO
                 | features::SET_FPS
                 | features::CLIP_IMAGE
+                | features::TEXT_INPUT
         );
     }
 

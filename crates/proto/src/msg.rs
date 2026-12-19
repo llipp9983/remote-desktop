@@ -20,7 +20,15 @@ pub enum InputEvent {
     MouseButton { button: MouseBtn, down: bool },
     Wheel { dx: i16, dy: i16 },
     Key { scancode: u16, extended: bool, down: bool },
+    // New variants go at the end only (postcard variant index).
+    /// Typed text (a phone's keyboard, Korean included), up to
+    /// [`MAX_TEXT_INPUT`] chars; only to hosts with [`crate::features::TEXT_INPUT`].
+    Text(String),
 }
+
+/// Most chars in one [`InputEvent::Text`]; a host ignores longer ones, a
+/// viewer splits.
+pub const MAX_TEXT_INPUT: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ByeReason {
@@ -124,6 +132,16 @@ mod tests {
 
     fn rt<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(x: T) {
         assert_eq!(decode::<T>(&encode(&x)).unwrap(), x);
+    }
+
+    #[test]
+    fn text_input_on_the_wire() {
+        let b = encode(&InputEvent::Text("가".into()));
+        assert_eq!(&b[..2], [5, 3]);
+        rt(InputEvent::Text("가".into()));
+        assert_eq!(crate::MAX_TEXT_INPUT, 1000);
+        assert_eq!(crate::xfer::features::TEXT_INPUT, 64);
+        assert_ne!(crate::xfer::features::ALL & crate::xfer::features::TEXT_INPUT, 0);
     }
 
     #[test]
