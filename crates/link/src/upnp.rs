@@ -11,6 +11,10 @@ use tokio::time::timeout;
 
 /// How long a mapping lives if it is never removed (the router drops it then).
 const LEASE_SECS: u32 = 3600;
+/// How often a mapping in use is asked for again (half the lease).
+const RENEW: Duration = Duration::from_secs(LEASE_SECS as u64 / 2);
+/// Longest a removal may take.
+const REMOVE_BUDGET: Duration = Duration::from_secs(2);
 const DESCRIPTION: &str = "ONVIA";
 
 /// The router found by [`discover`], or none. Cheap to clone.
@@ -19,12 +23,35 @@ pub struct Upnp {
     gw: Option<Arc<Gateway<Tokio>>>,
 }
 
-/// One forwarded port; [`Mapping::remove`] takes it off the router.
+/// What a mapping needs from the router (a trait so tests use a fake).
+#[async_trait::async_trait]
+trait Forward: Send + Sync {
+    /// Forwards UDP `external` to `lan` (again: renews the lease).
+    async fn add(&self, external: u16, lan: SocketAddrV4) -> bool;
+    async fn remove(&self, external: u16);
+}
+
+#[async_trait::async_trait]
+impl Forward for Gateway<Tokio> {
+    async fn add(&self, external: u16, lan: SocketAddrV4) -> bool {
+        self.add_port(PortMappingProtocol::UDP, external, SocketAddr::V4(lan), LEASE_SECS, DESCRIPTION)
+            .await
+            .is_ok()
+    }
+    async fn remove(&self, external: u16) {
+        let _ = self.remove_port(PortMappingProtocol::UDP, external).await;
+    }
+}
+
+/// One forwarded port. It comes off the router when [`Mapping::remove`] or
+/// [`Mapping::hold_until`] ends, or when it is dropped (in the background).
 pub struct Mapping {
     /// The router's public address and the forwarded port: a candidate for the peer.
     pub public: SocketAddr,
-    gw: Arc<Gateway<Tokio>>,
+    /// `None` once removed.
+    fwd: Option<Arc<dyn Forward>>,
     external_port: u16,
+    lan: SocketAddrV4,
 }
 
 /// Finds the router on the local network, giving up after `budget`.
@@ -67,22 +94,61 @@ impl Upnp {
             if !usable_external(ext) {
                 return None;
             }
-            let local = SocketAddr::V4(lan);
-            let port = match gw.add_port(PortMappingProtocol::UDP, lan.port(), local, LEASE_SECS, DESCRIPTION).await {
-                Ok(()) => lan.port(),
-                Err(_) => gw.add_any_port(PortMappingProtocol::UDP, local, LEASE_SECS, DESCRIPTION).await.ok()?,
+            let port = if gw.add(lan.port(), lan).await {
+                lan.port()
+            } else {
+                gw.add_any_port(PortMappingProtocol::UDP, SocketAddr::V4(lan), LEASE_SECS, DESCRIPTION).await.ok()?
             };
-            Some(Mapping { public: SocketAddr::from((ext, port)), gw, external_port: port })
+            Some(Mapping::new(gw, SocketAddr::from((ext, port)), port, lan))
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|_| {
+            // Out of time, maybe after the router took the forward: take it
+            // back (nothing happens if it is not there).
+            if let Some(gw) = self.gw.clone() {
+                tokio::spawn(async move { timeout(REMOVE_BUDGET, Forward::remove(&*gw, lan.port())).await });
+            }
+            None
+        })
     }
 }
 
 impl Mapping {
-    pub async fn remove(self) {
-        let _ = timeout(Duration::from_secs(2), self.gw.remove_port(PortMappingProtocol::UDP, self.external_port)).await;
+    fn new(fwd: Arc<dyn Forward>, public: SocketAddr, external_port: u16, lan: SocketAddrV4) -> Mapping {
+        Mapping { public, fwd: Some(fwd), external_port, lan }
+    }
+
+    pub async fn remove(mut self) {
+        if let Some(f) = self.fwd.take() {
+            let _ = timeout(REMOVE_BUDGET, f.remove(self.external_port)).await;
+        }
+    }
+
+    /// Keeps the forward (renewing its lease) until `closed` finishes, then
+    /// removes it.
+    pub async fn hold_until(self, closed: impl std::future::Future<Output = ()>) {
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                () = &mut closed => break,
+                () = tokio::time::sleep(RENEW) => {
+                    if let Some(f) = &self.fwd {
+                        let _ = timeout(REMOVE_BUDGET, f.add(self.external_port, self.lan)).await;
+                    }
+                }
+            }
+        }
+        self.remove().await;
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let Some(f) = self.fwd.take() else { return };
+        let port = self.external_port;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { timeout(REMOVE_BUDGET, f.remove(port)).await });
+        }
     }
 }
 
@@ -106,6 +172,51 @@ mod tests {
                 other => println!("public address: {other:?}"),
             }
         }
+    }
+
+    #[derive(Default)]
+    struct FakeRouter {
+        adds: std::sync::Mutex<u32>,
+        removed: std::sync::Mutex<Vec<u16>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Forward for FakeRouter {
+        async fn add(&self, _external: u16, _lan: SocketAddrV4) -> bool {
+            *self.adds.lock().unwrap() += 1;
+            true
+        }
+        async fn remove(&self, external: u16) {
+            self.removed.lock().unwrap().push(external);
+        }
+    }
+
+    fn fake_mapping(r: &Arc<FakeRouter>) -> Mapping {
+        let lan = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 2), 4000);
+        Mapping::new(r.clone(), SocketAddr::from(([211, 234, 10, 5], 4000)), 4000, lan)
+    }
+
+    #[tokio::test]
+    async fn a_mapping_dropped_on_an_early_return_is_removed() {
+        let r = Arc::new(FakeRouter::default());
+        drop(fake_mapping(&r));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*r.removed.lock().unwrap(), [4000]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_mapping_is_renewed_until_the_connection_closes() {
+        let r = Arc::new(FakeRouter::default());
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(fake_mapping(&r).hold_until(async move {
+            let _ = closed.await;
+        }));
+        tokio::time::sleep(RENEW * 2 + Duration::from_secs(1)).await;
+        assert_eq!(*r.adds.lock().unwrap(), 2);
+        assert!(r.removed.lock().unwrap().is_empty());
+        close.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(*r.removed.lock().unwrap(), [4000], "removed once, not again on drop");
     }
 
     #[test]

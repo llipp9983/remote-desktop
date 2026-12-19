@@ -99,6 +99,9 @@ pub enum SignalMsg {
 pub enum RejectReason {
     NotTrusted,
     Denied,
+    // New variants go at the end only.
+    /// The host has no free session port (its fixed ports are all taken).
+    Busy,
 }
 
 /// Plaintext of `SignalMsg::Sealed.body`.

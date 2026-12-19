@@ -206,8 +206,10 @@ impl Store {
     }
 
     /// Host: the hand-forwarded port for sessions, if `settings.json` names one.
+    /// Ignored when 0 or too high to leave room for the sessions' ports
+    /// (`link::MAX_FIXED_SESSIONS`, 3).
     pub fn fixed_port(&self) -> Option<u16> {
-        self.settings.fixed_port
+        self.settings.fixed_port.filter(|&p| p != 0 && p <= u16::MAX - 2)
     }
 
     /// Saved first: if the write fails the setting keeps its old value.
@@ -476,5 +478,14 @@ mod tests {
         s.set_auto_accept_code(false).unwrap();
         let s = Store::open(dir.path()).unwrap();
         assert_eq!((s.upnp(), s.fixed_port()), (false, Some(47000)));
+    }
+
+    #[test]
+    fn fixed_port_that_leaves_no_room_is_ignored() {
+        for (v, want) in [("0", None), ("65535", None), ("65534", None), ("65533", Some(65533))] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("settings.json"), format!(r#"{{"fixed_port":{v}}}"#)).unwrap();
+            assert_eq!(Store::open(dir.path()).unwrap().fixed_port(), want, "{v}");
+        }
     }
 }

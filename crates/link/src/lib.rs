@@ -167,6 +167,8 @@ pub enum ConnectError {
     Denied,
     #[error("이 네트워크에선 직접 연결이 막혀 있습니다. 중계 서버를 설정하세요")]
     NoRoute,
+    #[error("상대 컴퓨터에 지금 접속할 자리가 없습니다. 잠시 후 다시 시도하세요")]
+    Busy,
     #[error("{0}")]
     Other(String),
 }
@@ -176,6 +178,7 @@ impl From<RejectReason> for ConnectError {
         match r {
             RejectReason::NotTrusted => ConnectError::NotTrusted,
             RejectReason::Denied => ConnectError::Denied,
+            RejectReason::Busy => ConnectError::Busy,
         }
     }
 }
@@ -244,9 +247,10 @@ async fn recv_until(rx: &mut Subscription, deadline: Instant) -> Option<SignalMs
 /// A fresh UDP socket for one session plus the candidates the peer should try:
 /// the STUN-mapped public address (if any) and the local candidates. Resolving the
 /// STUN names and querying them share `stun_budget`.
-/// Host sessions at once on a fixed port: it and the next ones (equal to the
-/// app's `MAX_HOST_SESSIONS`), so a hand-made forward covers this many ports.
-pub const MAX_FIXED_SESSIONS: u16 = 2;
+/// Ports a fixed-port host uses: the app's `MAX_HOST_SESSIONS` (2) plus one
+/// spare, so a viewer can reconnect while its old session is still timing
+/// out. A hand-made forward covers this many ports.
+pub const MAX_FIXED_SESSIONS: u16 = 3;
 
 /// A session socket: on any free port, or with `fixed = Some(p)` on the first
 /// free one of `p..p + MAX_FIXED_SESSIONS` (an error if all are taken).
@@ -804,8 +808,14 @@ impl Host {
             topic: reply_topic,
         } = to;
         let me = self.identity();
-        let Ok((sock, mut cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT, self.cfg.fixed_port).await else {
-            return;
+        let (sock, mut cands) = match session_socket(&self.cfg.stun_servers, STUN_TIMEOUT, self.cfg.fixed_port).await {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("host: no session socket (fixed_port={:?}): {e}", self.cfg.fixed_port));
+                let busy = SealedBody::Reject { reason: RejectReason::Busy };
+                self.reply(&reply_topic, &sealed(&key, session, None, None, &busy)).await;
+                return;
+            }
         };
         let mapping = self.map_port(&sock).await;
         if let Some(m) = &mapping {
@@ -836,12 +846,12 @@ impl Host {
             return;
         };
         if let Some(m) = mapping {
-            // The forward is needed while the connection lives.
+            // The forward is needed while the connection lives. (On the early
+            // returns above, dropping the mapping removes it.)
             let c = conn.clone();
-            tokio::spawn(async move {
+            tokio::spawn(m.hold_until(async move {
                 c.closed().await;
-                m.remove().await;
-            });
+            }));
         }
         if register
             && self

@@ -317,20 +317,64 @@ async fn ipv6_candidate_does_not_block_ipv4_viewer() {
 
 #[tokio::test]
 async fn fixed_port_sessions_take_the_next_free_port() {
-    // A port pair that is free now: take one, let it go.
-    let p = loop {
-        let probe = punch::bind_dual_stack(0).unwrap();
-        let p = probe.local_addr().unwrap().port();
-        drop(probe);
-        if p < u16::MAX - 2 && punch::bind_dual_stack(p + 1).is_ok() && punch::bind_dual_stack(p).is_ok() {
-            break p;
-        }
-    };
-    let a = bind_session(Some(p)).unwrap();
-    let b = bind_session(Some(p)).unwrap();
-    assert_eq!(a.local_addr().unwrap().port(), p);
-    assert_eq!(b.local_addr().unwrap().port(), p + 1);
-    assert!(bind_session(Some(p)).is_err(), "a third session has no port");
+    let (p, held) = port_run(MAX_FIXED_SESSIONS);
+    drop(held);
+    let socks: Vec<_> = (0..MAX_FIXED_SESSIONS).map(|_| bind_session(Some(p)).unwrap()).collect();
+    for (i, s) in socks.iter().enumerate() {
+        assert_eq!(s.local_addr().unwrap().port(), p + i as u16);
+    }
+    assert!(bind_session(Some(p)).is_err(), "no port left");
     assert_ne!(bind_session(None).unwrap().local_addr().unwrap().port(), 0);
-    assert_eq!(MAX_FIXED_SESSIONS, 2);
+    // Two sessions, plus one spare so a viewer can reconnect before its
+    // old session times out.
+    assert_eq!(MAX_FIXED_SESSIONS, 3);
+}
+
+/// A port p with p..p+n all held by the returned sockets (so tests running
+/// alongside cannot take them).
+fn port_run(n: u16) -> (u16, Vec<UdpSocket>) {
+    loop {
+        let first = punch::bind_dual_stack(0).unwrap();
+        let p = first.local_addr().unwrap().port();
+        if p >= u16::MAX - n {
+            continue;
+        }
+        let mut held = vec![first];
+        for i in 1..n {
+            match punch::bind_dual_stack(p + i) {
+                Ok(s) => held.push(s),
+                Err(_) => break,
+            }
+        }
+        if held.len() == n as usize {
+            return (p, held);
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_free_fixed_port_answers_busy() {
+    let (p, _held) = port_run(MAX_FIXED_SESSIONS);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let d = TrustedDevice { device_id: Uuid::new_v4(), name: "d".into(), fingerprint: [1; 32], pair_secret: [2; 32] };
+    store.add_trusted(d.clone()).unwrap();
+    let host_id = store.identity().device_id;
+    let signal = MemorySignal::new();
+    let cfg = LinkConfig { stun_servers: vec![], connect_timeout: Duration::from_secs(5), upnp: false, fixed_port: Some(p) };
+    let _h = host_listen(Arc::new(Mutex::new(store)), signal.clone(), Arc::new(Yes), cfg).await;
+
+    let rt = new_reply_topic();
+    let mut rx = signal.subscribe(&rt).await.unwrap();
+    let session: u64 = rand::random();
+    let key = key_from_pair_secret(&d.pair_secret, session);
+    let body = SealedBody::Offer { device_id: d.device_id, name: d.name.clone(), fingerprint: d.fingerprint, candidates: vec![] };
+    let msg = sealed(&key, session, Some(d.device_id), Some(rt.clone()), &body);
+    signal.publish(&device_topic(&host_id), encode(&msg)).await.unwrap();
+
+    let b = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await.unwrap().unwrap();
+    let SignalMsg::Sealed { body, .. } = decode::<SignalMsg>(&b).unwrap() else { panic!("not sealed") };
+    let reply = open_body(&key, session, None, None, &body).expect("opens");
+    assert_eq!(reply, SealedBody::Reject { reason: RejectReason::Busy });
+    assert!(matches!(ConnectError::from(RejectReason::Busy), ConnectError::Busy));
 }

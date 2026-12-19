@@ -390,8 +390,8 @@ pub(crate) mod tests {
         assert!(!cfg.upnp);
         assert_eq!(cfg.fixed_port, Some(47000));
         assert!(!cfg.stun_servers.is_empty());
-        // A hand-made forward must cover every session the host takes.
-        assert_eq!(link::MAX_FIXED_SESSIONS as usize, crate::hosts::MAX_HOST_SESSIONS);
+        // A hand-made forward covers every session the host takes, plus a reconnect.
+        assert_eq!(link::MAX_FIXED_SESSIONS as usize, crate::hosts::MAX_HOST_SESSIONS + 1);
     }
 
     #[test]
