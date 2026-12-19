@@ -16,7 +16,7 @@ use pairing::{
 use proto::{decode, device_topic, encode, DeviceCode, RejectReason, SealedBody, SignalMsg};
 use signal::{Signal, Subscription};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;

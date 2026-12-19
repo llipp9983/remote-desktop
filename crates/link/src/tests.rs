@@ -2,6 +2,7 @@
 use super::*;
 use pairing::TrustedDevice;
 use signal::MemorySignal;
+use std::net::Ipv4Addr;
 
 struct Yes;
 
@@ -286,4 +287,26 @@ async fn viewer_and_host_connect_over_dual_stack() {
     let (viewer, host) = crate::testutil::linked_pair().await;
     assert!(viewer.conn.remote_address().ip().to_canonical().is_loopback());
     assert!(host.conn.remote_address().ip().to_canonical().is_loopback());
+}
+
+#[tokio::test]
+async fn ipv6_candidate_does_not_block_ipv4_viewer() {
+    // A 0.2.13 host: dual-stack socket. A 0.2.12 viewer: IPv4-only socket,
+    // handed the host's IPv6 candidate first (unreachable for it).
+    let host = Identity::create("host");
+    let viewer = Identity::create("viewer");
+    let hsock = punch::bind_dual_stack(0).unwrap();
+    let port = hsock.local_addr().unwrap().port();
+    let server = quic::server_endpoint(hsock, quic::server_config(&host, viewer.fingerprint()).unwrap()).unwrap();
+    let vsock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let targets: Vec<SocketAddr> =
+        vec!["[2001:db8::1]:9".parse().unwrap(), SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+    let started = Instant::now();
+    let host_fp = host.fingerprint();
+    let (c, s) = tokio::join!(
+        viewer_quic(vsock, &viewer, host_fp, &targets),
+        quic::accept_chosen(&server, QUIC_TIMEOUT)
+    );
+    assert!(c.is_ok() && s.is_some(), "old viewer could not connect");
+    assert!(started.elapsed() < QUIC_TIMEOUT);
 }
