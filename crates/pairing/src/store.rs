@@ -71,6 +71,12 @@ struct Settings {
     /// A new device that knows the code connects without asking the user.
     #[serde(default = "default_true")]
     auto_accept_code: bool,
+    /// Host: forward session ports on the router with UPnP.
+    #[serde(default = "default_true")]
+    upnp: bool,
+    /// Host: a hand-forwarded port for sessions (see `link::LinkConfig`).
+    #[serde(default)]
+    fixed_port: Option<u16>,
 }
 
 fn default_true() -> bool {
@@ -81,6 +87,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             auto_accept_code: true,
+            upnp: true,
+            fixed_port: None,
         }
     }
 }
@@ -191,10 +199,22 @@ impl Store {
         self.settings.auto_accept_code
     }
 
+    /// Host: forward session ports on the router with UPnP (default on; set
+    /// by editing `settings.json`).
+    pub fn upnp(&self) -> bool {
+        self.settings.upnp
+    }
+
+    /// Host: the hand-forwarded port for sessions, if `settings.json` names one.
+    pub fn fixed_port(&self) -> Option<u16> {
+        self.settings.fixed_port
+    }
+
     /// Saved first: if the write fails the setting keeps its old value.
     pub fn set_auto_accept_code(&mut self, on: bool) -> Result<()> {
         let next = Settings {
             auto_accept_code: on,
+            ..self.settings.clone()
         };
         save_json(&self.dir.join("settings.json"), &next)?;
         self.settings = next;
@@ -434,5 +454,27 @@ mod tests {
         std::fs::write(dir.path().join("peers.json"), json).unwrap();
         let s = Store::open(dir.path()).unwrap();
         assert_eq!(s.peers()[0].display_name(), "A");
+    }
+
+    #[test]
+    fn old_settings_file_keeps_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"auto_accept_code":false}"#).unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        assert!(!s.auto_accept_code());
+        assert!(s.upnp());
+        assert_eq!(s.fixed_port(), None);
+    }
+
+    #[test]
+    fn hand_edited_port_settings_survive_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"upnp":false,"fixed_port":47000}"#).unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(!s.upnp());
+        assert_eq!(s.fixed_port(), Some(47000));
+        s.set_auto_accept_code(false).unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!((s.upnp(), s.fixed_port()), (false, Some(47000)));
     }
 }

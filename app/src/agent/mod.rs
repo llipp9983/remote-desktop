@@ -8,7 +8,6 @@ use crate::hostside::{self, FilesMode, HostSide};
 use crate::log;
 use async_trait::async_trait;
 use control::{pipe_name, ControlServer, HostCommand, NetState};
-use link::LinkConfig;
 use pairing::Store;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -158,11 +157,12 @@ async fn agent_main(dir: &std::path::Path, stop_handle: Option<isize>) -> i32 {
                 })
                 .await;
                 let approver = approver.clone();
+                let cfg = hostside::link_config(&side.store.lock().unwrap());
                 hostside::serve(
                     side.clone(),
                     signal,
                     approver,
-                    LinkConfig::default(),
+                    cfg,
                     &mut code_rx,
                 )
                 .await;

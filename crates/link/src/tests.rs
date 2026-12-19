@@ -280,7 +280,7 @@ fn peer_names_are_capped_and_sanitized() {
 
 #[tokio::test]
 async fn viewer_and_host_connect_over_dual_stack() {
-    let (sock, cands) = session_socket(&[], Duration::from_secs(1)).await.unwrap();
+    let (sock, cands) = session_socket(&[], Duration::from_secs(1), None).await.unwrap();
     let local = sock.local_addr().unwrap();
     if local.is_ipv6() {
         // Plain IPv4 candidates (never `::ffff:` forms) so old peers read them.
@@ -313,4 +313,24 @@ async fn ipv6_candidate_does_not_block_ipv4_viewer() {
     );
     assert!(c.is_ok() && s.is_some(), "old viewer could not connect");
     assert!(started.elapsed() < QUIC_TIMEOUT);
+}
+
+#[tokio::test]
+async fn fixed_port_sessions_take_the_next_free_port() {
+    // A port pair that is free now: take one, let it go.
+    let p = loop {
+        let probe = punch::bind_dual_stack(0).unwrap();
+        let p = probe.local_addr().unwrap().port();
+        drop(probe);
+        if p < u16::MAX - 2 && punch::bind_dual_stack(p + 1).is_ok() && punch::bind_dual_stack(p).is_ok() {
+            break p;
+        }
+    };
+    let a = bind_session(Some(p)).unwrap();
+    let b = bind_session(Some(p)).unwrap();
+    assert_eq!(a.local_addr().unwrap().port(), p);
+    assert_eq!(b.local_addr().unwrap().port(), p + 1);
+    assert!(bind_session(Some(p)).is_err(), "a third session has no port");
+    assert_ne!(bind_session(None).unwrap().local_addr().unwrap().port(), 0);
+    assert_eq!(MAX_FIXED_SESSIONS, 2);
 }

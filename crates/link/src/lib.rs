@@ -244,11 +244,30 @@ async fn recv_until(rx: &mut Subscription, deadline: Instant) -> Option<SignalMs
 /// A fresh UDP socket for one session plus the candidates the peer should try:
 /// the STUN-mapped public address (if any) and the local candidates. Resolving the
 /// STUN names and querying them share `stun_budget`.
+/// Host sessions at once on a fixed port: it and the next ones (equal to the
+/// app's `MAX_HOST_SESSIONS`), so a hand-made forward covers this many ports.
+pub const MAX_FIXED_SESSIONS: u16 = 2;
+
+/// A session socket: on any free port, or with `fixed = Some(p)` on the first
+/// free one of `p..p + MAX_FIXED_SESSIONS` (an error if all are taken).
+fn bind_session(fixed: Option<u16>) -> std::io::Result<UdpSocket> {
+    let Some(p) = fixed else { return punch::bind_dual_stack(0) };
+    let mut last = None;
+    for port in (p..p.saturating_add(MAX_FIXED_SESSIONS)).filter(|&port| port != 0) {
+        match punch::bind_dual_stack(port) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no fixed port")))
+}
+
 async fn session_socket(
     stun: &[String],
     stun_budget: Duration,
+    fixed: Option<u16>,
 ) -> Result<(UdpSocket, Vec<SocketAddr>), ConnectError> {
-    let sock = punch::bind_dual_stack(0).map_err(other)?;
+    let sock = bind_session(fixed).map_err(other)?;
     let local = sock.local_addr().map_err(other)?;
     let (port, dual) = (local.port(), local.is_ipv6());
     let mut cands = Vec::new();
@@ -785,7 +804,7 @@ impl Host {
             topic: reply_topic,
         } = to;
         let me = self.identity();
-        let Ok((sock, mut cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT).await else {
+        let Ok((sock, mut cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT, self.cfg.fixed_port).await else {
             return;
         };
         let mapping = self.map_port(&sock).await;
@@ -863,7 +882,7 @@ pub async fn viewer_connect_code(
     let reply_topic = new_reply_topic();
     // STUN and the reply-topic subscribe both wait on the network: run them together.
     let (sock, rx) = tokio::join!(
-        session_socket(&cfg.stun_servers, stun_budget(deadline)),
+        session_socket(&cfg.stun_servers, stun_budget(deadline), None),
         signal.subscribe(&reply_topic)
     );
     let (sock, cands) = sock?;
@@ -980,7 +999,7 @@ pub async fn viewer_connect_saved(
     let reply_topic = new_reply_topic();
     // STUN and the reply-topic subscribe both wait on the network: run them together.
     let (sock, rx) = tokio::join!(
-        session_socket(&cfg.stun_servers, stun_budget(deadline)),
+        session_socket(&cfg.stun_servers, stun_budget(deadline), None),
         signal.subscribe(&reply_topic)
     );
     let (sock, cands) = sock?;

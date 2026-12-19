@@ -661,7 +661,7 @@ async fn net_main(
     probe_now: Arc<Notify>,
     clip: Option<clip::Clipboard>,
 ) {
-    let cfg = LinkConfig::default();
+    let cfg = hostside::link_config(&store.lock().unwrap());
     let signal = hostside::connect_signal(|state| {
         if let NetState::Offline(e) = state {
             send(&tx, &ctx, AppEvent::SignalError(e));

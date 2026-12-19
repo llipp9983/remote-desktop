@@ -45,6 +45,9 @@ pub fn bind_dual_stack(port: u16) -> std::io::Result<UdpSocket> {
     })();
     let std_sock: StdUdpSocket = match dual {
         Ok(s) => s.into(),
+        // Taken: not a reason for an IPv4 socket on the same port (Windows
+        // would allow it, and two sessions would share the port).
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(e),
         Err(_) => StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?,
     };
     std_sock.set_nonblocking(true)?;

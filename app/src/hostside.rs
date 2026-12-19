@@ -71,6 +71,16 @@ pub async fn connect_signal(report: impl Fn(NetState)) -> Arc<dyn Signal> {
     }
 }
 
+/// Connection settings for this host: defaults, plus the port settings the
+/// owner may put in `settings.json` (`upnp`, `fixed_port`).
+pub fn link_config(store: &Store) -> LinkConfig {
+    LinkConfig {
+        upnp: store.upnp(),
+        fixed_port: store.fixed_port(),
+        ..LinkConfig::default()
+    }
+}
+
 /// Listens for viewers until the signaling side ends (or `code_rx` closes): every
 /// admitted connection becomes a host session; `code_rx` says the code was
 /// regenerated. Borrowed so the agent can listen again after a reconnect.
@@ -370,6 +380,18 @@ pub(crate) mod tests {
             fingerprint: [1; 32],
             pair_secret: [2; 32],
         }
+    }
+
+    #[test]
+    fn link_settings_come_from_the_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"upnp":false,"fixed_port":47000}"#).unwrap();
+        let cfg = link_config(&Store::open(dir.path()).unwrap());
+        assert!(!cfg.upnp);
+        assert_eq!(cfg.fixed_port, Some(47000));
+        assert!(!cfg.stun_servers.is_empty());
+        // A hand-made forward must cover every session the host takes.
+        assert_eq!(link::MAX_FIXED_SESSIONS as usize, crate::hosts::MAX_HOST_SESSIONS);
     }
 
     #[test]
