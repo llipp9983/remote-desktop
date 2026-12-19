@@ -6,6 +6,7 @@ pub trait Undo {
     fn delete_service(&mut self) -> Result<(), String>;
     /// Undoes the SAS policy; reads its marker from the apps entry.
     fn remove_sas_policy(&mut self);
+    fn remove_firewall(&mut self);
     fn remove_autostart(&mut self);
     fn remove_shortcuts(&mut self);
     fn unregister_uninstall(&mut self);
@@ -25,6 +26,7 @@ pub fn roll_back(u: &mut impl Undo) -> Vec<String> {
         problems.push(e);
     }
     u.remove_sas_policy(); // before unregister_uninstall: its marker lives there
+    u.remove_firewall();
     u.remove_autostart();
     u.remove_shortcuts();
     if problems.is_empty() {
@@ -60,6 +62,9 @@ mod tests {
         fn remove_sas_policy(&mut self) {
             self.log.push("sas");
         }
+        fn remove_firewall(&mut self) {
+            self.log.push("fw");
+        }
         fn remove_autostart(&mut self) {
             self.log.push("run");
         }
@@ -78,13 +83,13 @@ mod tests {
     fn undoes_everything_in_order() {
         let mut r = Rec::default();
         assert!(roll_back(&mut r).is_empty());
-        assert_eq!(r.log, ["stop", "delete", "sas", "run", "lnk", "entry", "files"]);
+        assert_eq!(r.log, ["stop", "delete", "sas", "fw", "run", "lnk", "entry", "files"]);
     }
 
     #[test]
     fn keeps_the_apps_entry_when_the_service_stays() {
         let mut r = Rec { delete_fails: true, ..Default::default() };
         assert_eq!(roll_back(&mut r), vec!["denied".to_string()]);
-        assert_eq!(r.log, ["stop", "delete", "sas", "run", "lnk"]);
+        assert_eq!(r.log, ["stop", "delete", "sas", "fw", "run", "lnk"]);
     }
 }

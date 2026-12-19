@@ -29,7 +29,7 @@
 
 use remote_pkg::paths::{self, MachineLayout, UserLayout};
 use remote_pkg::sys::RealInstallFs;
-use remote_pkg::{installdir, migrate, rollback, service, shell, sys, ui};
+use remote_pkg::{firewall, installdir, migrate, rollback, service, shell, sys, ui};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -239,6 +239,13 @@ fn install_machine(
     step(2);
     sys::set_sas_policy().map_err(|e| format!("Ctrl+Alt+Del 허용 정책을 설정할 수 없습니다.\n\n{e}"))?;
     service::install_or_update(&m.app_exe()).map_err(|e| format!("ONVIA 서비스를 등록할 수 없습니다.\n\n{e}"))?;
+    // Not fatal: without the rule ONVIA still works on the same network and
+    // wherever hole punching succeeds; setup.log says why it is missing.
+    if let Err(e) = firewall::allow(&m.app_exe()) {
+        migrate::append_setup_log(&m.data_dir, &format!("  firewall rule not added: {e}\n"), &mut |p: &Path| {
+            sys::own_by_admins(p)
+        });
+    }
     service::start().map_err(|e| format!("ONVIA 서비스를 시작할 수 없습니다.\n\n{e}"))?;
 
     step(3);
@@ -268,6 +275,9 @@ impl rollback::Undo for RealUndo<'_> {
     }
     fn remove_sas_policy(&mut self) {
         sys::remove_sas_policy();
+    }
+    fn remove_firewall(&mut self) {
+        firewall::remove();
     }
     fn remove_autostart(&mut self) {
         sys::remove_autostart();
@@ -335,6 +345,7 @@ fn uninstall_steps(
         let _ = std::fs::remove_file(old);
     }
     sys::remove_sas_policy(); // reads its marker from the apps entry: before unregistering
+    firewall::remove();
     sys::unregister_uninstall();
     if delete_data {
         let _ = std::fs::remove_dir_all(&m.data_dir);
