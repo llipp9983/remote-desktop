@@ -87,11 +87,13 @@ pub async fn stun_public_addr(
     servers: &[SocketAddr],
     timeout: Duration,
 ) -> Option<SocketAddr> {
-    let v4 = sock.local_addr().ok()?.is_ipv4();
+    // A dual-stack socket reaches IPv4 servers as `::ffff:a.b.c.d` (and its
+    // replies come from that form); an IPv4 socket only reaches IPv4 servers.
+    let dual = sock.local_addr().ok()?.is_ipv6();
     let servers: Vec<SocketAddr> = servers
         .iter()
-        .copied()
-        .filter(|s| s.is_ipv4() == v4)
+        .filter(|s| dual || s.is_ipv4())
+        .map(|s| crate::punch::to_socket_family(*s, dual))
         .collect();
     if servers.is_empty() {
         return None;
@@ -130,6 +132,35 @@ mod tests {
     const TXID: [u8; 12] = [
         0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
     ];
+
+    /// A Binding success response with XOR-MAPPED-ADDRESS = `a` (IPv4).
+    fn response_for(txid: &[u8], a: std::net::SocketAddrV4) -> Vec<u8> {
+        let mut r = vec![0x01, 0x01, 0x00, 0x0c];
+        r.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        r.extend_from_slice(txid);
+        r.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+        r.extend_from_slice(&(a.port() ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+        r.extend_from_slice(&(u32::from(*a.ip()) ^ MAGIC_COOKIE).to_be_bytes());
+        r
+    }
+
+    #[tokio::test]
+    async fn dual_stack_socket_asks_an_ipv4_stun_server() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let answer = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 20);
+            let public = "203.0.113.7:4000".parse().unwrap();
+            server.send_to(&response_for(&buf[8..20], public), from).await.unwrap();
+        });
+        let sock = crate::punch::bind_dual_stack(0).unwrap();
+        let got = stun_public_addr(&sock, &[addr], Duration::from_secs(2)).await;
+        let asked = tokio::time::timeout(Duration::from_millis(100), answer).await;
+        assert!(asked.is_ok(), "the IPv4 server was never asked");
+        assert_eq!(got, Some("203.0.113.7:4000".parse().unwrap()));
+    }
 
     #[test]
     fn binding_request_format() {

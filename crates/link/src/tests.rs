@@ -272,3 +272,18 @@ fn peer_names_are_capped_and_sanitized() {
     assert_eq!(sanitize_name(&long).chars().count(), MAX_NAME_CHARS);
     assert_eq!(sanitize_name("  \n "), UNNAMED_DEVICE);
 }
+
+#[tokio::test]
+async fn viewer_and_host_connect_over_dual_stack() {
+    let (sock, cands) = session_socket(&[], Duration::from_secs(1)).await.unwrap();
+    let local = sock.local_addr().unwrap();
+    if local.is_ipv6() {
+        // Plain IPv4 candidates (never `::ffff:` forms) so old peers read them.
+        assert!(cands.iter().all(|c| c.ip().to_canonical() == c.ip()), "{cands:?}");
+        assert!(cands.iter().any(|c| c.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+    // Both ends on such sockets still pair and connect.
+    let (viewer, host) = crate::testutil::linked_pair().await;
+    assert!(viewer.conn.remote_address().ip().to_canonical().is_loopback());
+    assert!(host.conn.remote_address().ip().to_canonical().is_loopback());
+}

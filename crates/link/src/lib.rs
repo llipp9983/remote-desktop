@@ -238,10 +238,9 @@ async fn session_socket(
     stun: &[String],
     stun_budget: Duration,
 ) -> Result<(UdpSocket, Vec<SocketAddr>), ConnectError> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .await
-        .map_err(other)?;
-    let port = sock.local_addr().map_err(other)?.port();
+    let sock = punch::bind_dual_stack(0).map_err(other)?;
+    let local = sock.local_addr().map_err(other)?;
+    let (port, dual) = (local.port(), local.is_ipv6());
     let mut cands = Vec::new();
     if !stun.is_empty() {
         let deadline = Instant::now() + stun_budget;
@@ -253,7 +252,7 @@ async fn session_socket(
             }
         }
     }
-    for c in local_candidates(port) {
+    for c in local_candidates(port, dual) {
         if !cands.contains(&c) {
             cands.push(c);
         }
