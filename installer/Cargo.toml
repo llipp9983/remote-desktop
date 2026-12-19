@@ -1,6 +1,6 @@
 [package]
 name = "remote-setup"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2021"
 
 # Built on its own (it embeds the release remote.exe): see build-installer.ps1.
