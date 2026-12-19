@@ -3,6 +3,7 @@
 pub mod punch;
 pub mod quic;
 pub mod stun;
+pub mod upnp;
 
 pub use punch::{local_candidates, punch};
 pub use quic::DATAGRAM_BUFFER;
@@ -84,6 +85,13 @@ pub trait Approver: Send + Sync {
 pub struct LinkConfig {
     pub stun_servers: Vec<String>,
     pub connect_timeout: Duration,
+    /// Host: ask the router to forward each session's port (UPnP), so phones
+    /// on LTE/5G can dial in.
+    pub upnp: bool,
+    /// Host: sessions use this port (and the next ones, see
+    /// [`MAX_FIXED_SESSIONS`]) instead of a random one, for a port forwarded
+    /// by hand when the router has no UPnP.
+    pub fixed_port: Option<u16>,
 }
 
 impl Default for LinkConfig {
@@ -92,6 +100,8 @@ impl Default for LinkConfig {
         LinkConfig {
             stun_servers: DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
             connect_timeout: Duration::from_secs(10),
+            upnp: true,
+            fixed_port: None,
         }
     }
 }
@@ -309,6 +319,8 @@ impl Drop for HostHandle {
 }
 
 struct Host {
+    /// The router for port mapping (none until found, or with `cfg.upnp` off).
+    upnp: Mutex<upnp::Upnp>,
     store: Arc<Mutex<Store>>,
     signal: Arc<dyn Signal>,
     approver: Arc<dyn Approver>,
@@ -394,6 +406,7 @@ pub async fn host_listen(
     let (tx, incoming) = mpsc::channel(8);
     let (code_changed, cmd_rx) = mpsc::unbounded_channel();
     let host = Arc::new(Host {
+        upnp: Mutex::new(upnp::Upnp::none()),
         store,
         signal,
         approver,
@@ -403,11 +416,49 @@ pub async fn host_listen(
         seen: Mutex::new(HashMap::new()),
         active: Mutex::new(HashMap::new()),
     });
+    if host.cfg.upnp {
+        tokio::spawn(upnp_loop(Arc::downgrade(&host)));
+    }
     let task = tokio::spawn(host.run(code_rx, dev_rx, cmd_rx));
     HostHandle {
         incoming,
         code_changed,
         task,
+    }
+}
+
+/// Router search budget, and how often the router is looked for again (it may
+/// restart, or the PC may move to another network).
+const UPNP_SEARCH: Duration = Duration::from_secs(3);
+const UPNP_REFRESH: Duration = Duration::from_secs(600);
+/// Longest a session's answer waits for its port mapping.
+const UPNP_MAP_BUDGET: Duration = Duration::from_secs(1);
+
+/// Keeps `Host::upnp` current while the host lives.
+async fn upnp_loop(host: std::sync::Weak<Host>) {
+    loop {
+        let found = upnp::discover(UPNP_SEARCH).await;
+        let Some(h) = host.upgrade() else { return };
+        let was = h.upnp.lock().unwrap().found();
+        if found.found() != was {
+            log(if found.found() { "upnp: router found" } else { "upnp: no router answers" });
+        }
+        *h.upnp.lock().unwrap() = found;
+        drop(h);
+        tokio::time::sleep(UPNP_REFRESH).await;
+    }
+}
+
+static LOG: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Where connection notes are written (default: nowhere). The first call wins.
+pub fn set_log(f: fn(&str)) {
+    let _ = LOG.set(f);
+}
+
+fn log(line: &str) {
+    if let Some(f) = LOG.get() {
+        f(line);
     }
 }
 
@@ -700,6 +751,23 @@ impl Host {
         }
     }
 
+    /// Forwards the session socket's port on the router, if one was found.
+    async fn map_port(&self, sock: &UdpSocket) -> Option<upnp::Mapping> {
+        let gw = self.upnp.lock().unwrap().clone();
+        if !gw.found() {
+            return None;
+        }
+        let port = sock.local_addr().ok()?.port();
+        let lan = punch::default_route_ipv4().filter(|ip| ip.is_private())?;
+        let lan = std::net::SocketAddrV4::new(lan, port);
+        let m = gw.map(lan, UPNP_MAP_BUDGET).await;
+        match &m {
+            Some(m) => log(&format!("upnp: mapped {} -> {lan}", m.public)),
+            None => log(&format!("upnp: could not map {lan}")),
+        }
+        m
+    }
+
     /// Opens the session socket, answers with our candidates, punches and accepts the
     /// viewer's pinned QUIC connection. A new registration is stored only once the
     /// connection is up.
@@ -717,9 +785,14 @@ impl Host {
             topic: reply_topic,
         } = to;
         let me = self.identity();
-        let Ok((sock, cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT).await else {
+        let Ok((sock, mut cands)) = session_socket(&self.cfg.stun_servers, STUN_TIMEOUT).await else {
             return;
         };
+        let mapping = self.map_port(&sock).await;
+        if let Some(m) = &mapping {
+            cands.retain(|c| *c != m.public);
+            cands.insert(0, m.public);
+        }
         let answer = SealedBody::Answer {
             device_id: me.device_id,
             name: me.name.clone(),
@@ -738,8 +811,19 @@ impl Host {
         // The viewer starts dialing after its own punch; give it its full window.
         let Some(conn) = quic::accept_chosen(&ep, QUIC_TIMEOUT + Duration::from_secs(2)).await
         else {
+            if let Some(m) = mapping {
+                m.remove().await;
+            }
             return;
         };
+        if let Some(m) = mapping {
+            // The forward is needed while the connection lives.
+            let c = conn.clone();
+            tokio::spawn(async move {
+                c.closed().await;
+                m.remove().await;
+            });
+        }
         if register
             && self
                 .store

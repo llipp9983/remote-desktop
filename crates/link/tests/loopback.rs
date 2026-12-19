@@ -17,6 +17,8 @@ fn cfg() -> LinkConfig {
     LinkConfig {
         stun_servers: vec![],
         connect_timeout: Duration::from_secs(5),
+        upnp: false,
+        fixed_port: None,
     }
 }
 

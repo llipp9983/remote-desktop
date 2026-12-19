@@ -67,6 +67,8 @@ static STDERR_TO_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Without a console (the installed program), what the libraries print to
 /// stderr (e.g. "session: decode failed") goes into the same file.
 pub fn init(dir: &Path, file_name: &str) {
+    // Connection notes (UPnP) from the link crate go here too.
+    link::set_log(write);
     if let Ok(f) = LogFile::open(dir, file_name, MAX_LOG_BYTES) {
         *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
         capture_stderr();

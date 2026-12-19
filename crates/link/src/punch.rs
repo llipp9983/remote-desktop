@@ -79,7 +79,7 @@ fn default_route_ipv6() -> Option<Ipv6Addr> {
     }
 }
 
-fn default_route_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn default_route_ipv4() -> Option<Ipv4Addr> {
     let s = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     s.connect((Ipv4Addr::new(8, 8, 8, 8), 53)).ok()?;
     match s.local_addr().ok()?.ip() {

@@ -41,6 +41,8 @@ pub async fn linked_pair() -> (Link, Link) {
     let cfg = LinkConfig {
         stun_servers: vec![],
         connect_timeout: Duration::from_secs(10),
+        upnp: false,
+        fixed_port: None,
     };
     let mut host = host_listen(
         Arc::new(Mutex::new(host_store)),

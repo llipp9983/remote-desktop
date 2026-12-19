@@ -41,6 +41,8 @@ async fn host_with_devices(
     let cfg = LinkConfig {
         stun_servers: vec![],
         connect_timeout: Duration::from_secs(5),
+        upnp: false,
+        fixed_port: None,
     };
     let h = host_listen(
         Arc::new(Mutex::new(store)),
@@ -144,6 +146,8 @@ async fn host_with_code() -> (Arc<MemorySignal>, HostHandle, DeviceCode, tempfil
     let cfg = LinkConfig {
         stun_servers: vec![],
         connect_timeout: Duration::from_secs(5),
+        upnp: false,
+        fixed_port: None,
     };
     let h = host_listen(
         Arc::new(Mutex::new(store)),
